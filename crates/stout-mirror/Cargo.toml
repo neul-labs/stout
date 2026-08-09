@@ -30,4 +30,4 @@ humansize.workspace = true
 
 # HTTP server for mirror serve
 axum = "0.8"
-tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
+tower-http = { version = "0.7", features = ["fs", "compression-gzip"] }
