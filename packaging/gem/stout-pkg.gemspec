@@ -2,7 +2,7 @@
 
 Gem::Specification.new do |spec|
   spec.name          = "stout-pkg"
-  spec.version       = "0.2.2"
+  spec.version       = "0.3.0"
   spec.authors       = ["Neul Labs"]
   spec.email         = ["hello@neul.com"]
 
