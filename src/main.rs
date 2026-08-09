@@ -18,6 +18,15 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    // Warn if running as root via sudo
+    if std::env::var("SUDO_USER").is_ok() {
+        eprintln!(
+            "warning: running stout with 'sudo' creates root-owned files in ~/.stout/,\n  \
+             Cellar formulas, and cask apps in /Applications.\n  \
+             Prefer running stout as your normal user to avoid permission errors."
+        );
+    }
+
     // Set STOUT_PREFIX environment variable if custom prefix is specified
     if let Some(ref prefix) = cli.prefix {
         std::env::set_var("STOUT_PREFIX", prefix);

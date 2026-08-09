@@ -1,5 +1,7 @@
 //! Path management
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// Standard paths for stout
@@ -65,7 +67,97 @@ impl Paths {
         std::fs::create_dir_all(self.stout_dir.join("state"))?;
         std::fs::create_dir_all(self.formula_cache())?;
         std::fs::create_dir_all(self.download_cache())?;
+        #[cfg(unix)]
+        self.fix_ownership_if_root();
         Ok(())
+    }
+
+    /// All paths stout manages for a user: the state directory, plus every
+    /// formula Cellar path and cask artifact path currently recorded as installed.
+    ///
+    /// Used by `fix_ownership_if_root` so that files accidentally created as
+    /// root by a `sudo stout` run can be returned to the owning user.
+    pub(crate) fn managed_paths(&self) -> Vec<PathBuf> {
+        let mut paths = vec![self.stout_dir.clone()];
+
+        // Formula installs live in the Cellar, keyed by package/version in state
+        if let Ok(installed) = crate::installed::InstalledPackages::load(self) {
+            for (name, pkg) in installed.iter() {
+                paths.push(self.package_path(name, &pkg.version));
+            }
+        }
+
+        // Cask artifacts are recorded in casks.json with an artifact_path
+        let casks_file = self.stout_dir.join("casks.json");
+        if let Ok(contents) = std::fs::read_to_string(&casks_file) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) {
+                if let Some(casks) = value.get("casks").and_then(|c| c.as_object()) {
+                    for cask in casks.values() {
+                        if let Some(artifact) = cask.get("artifact_path").and_then(|p| p.as_str()) {
+                            paths.push(PathBuf::from(artifact));
+                        }
+                    }
+                }
+            }
+        }
+
+        paths
+    }
+
+    /// If stout-created paths are owned by root, fix ownership.
+    ///
+    /// When running stout via sudo, its state files (~/.stout/) and anything
+    /// installed during that run (Cellar formulas, cask apps in /Applications)
+    /// become root-owned. Later runs without sudo then hit permission errors.
+    /// This detects that case, and either auto-fixes (if still root via sudo)
+    /// or warns, covering every path stout records as installed.
+    #[cfg(unix)]
+    fn fix_ownership_if_root(&self) {
+        let root_owned: Vec<PathBuf> = self
+            .managed_paths()
+            .into_iter()
+            .filter(|p| std::fs::metadata(p).map(|m| m.uid() == 0).unwrap_or(false))
+            .collect();
+
+        if root_owned.is_empty() {
+            return;
+        }
+
+        // Running as root — chown each root-owned path back to the original user
+        if let (Ok(sudo_uid), Ok(sudo_gid)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID"))
+        {
+            if let (Ok(uid), Ok(gid)) = (sudo_uid.parse::<u32>(), sudo_gid.parse::<u32>()) {
+                if uid != 0 {
+                    for path in &root_owned {
+                        let _ = std::process::Command::new("chown")
+                            .arg("-R")
+                            .arg(format!("{}:{}", uid, gid))
+                            .arg(path)
+                            .output();
+                        if path.exists() {
+                            eprintln!("  Fixed ownership of {}", path.display());
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Paths are root-owned but we're not root via sudo — warn for each
+        for path in &root_owned {
+            eprintln!("warning: {} is owned by root.", path.display());
+        }
+        if root_owned.len() == 1 {
+            eprintln!(
+                "  Run 'sudo chown -R $(whoami) {}' to restore ownership.",
+                root_owned[0].display()
+            );
+        } else {
+            eprintln!(
+                "  Run 'sudo chown -R $(whoami) <{}>...' to restore each path above.",
+                root_owned[0].display()
+            );
+        }
     }
 
     /// Get the install path for a package

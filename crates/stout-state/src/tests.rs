@@ -354,6 +354,60 @@ fn test_paths_ensure_dirs() {
 }
 
 #[test]
+fn test_paths_managed_paths_includes_state_dir_only() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    let managed = paths.managed_paths();
+
+    assert_eq!(managed, vec![paths.stout_dir.clone()]);
+}
+
+#[test]
+fn test_paths_managed_paths_includes_formula_cellar_paths() {
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path().join("homebrew");
+    let paths = Paths::new(tmp.path().to_path_buf(), prefix.clone());
+
+    // Record two installed formulas
+    let mut installed = InstalledPackages::default();
+    installed.add("wget", "1.24.5", 0, true);
+    installed.add("curl", "8.0.0", 0, true);
+    installed.save(&paths).unwrap();
+
+    let managed = paths.managed_paths();
+
+    assert!(managed.contains(&prefix.join("Cellar").join("wget").join("1.24.5")));
+    assert!(managed.contains(&prefix.join("Cellar").join("curl").join("8.0.0")));
+}
+
+#[test]
+fn test_paths_managed_paths_includes_cask_artifact_paths() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    // Create an installed cask state file pointing into /Applications
+    let app_dir = tmp.path().join("Applications").join("Firefox.app");
+    let casks_json = serde_json::json!({
+        "casks": {
+            "firefox": {
+                "version": "133.0",
+                "installed_at": "2026-08-08T00:00:00Z",
+                "artifact_path": app_dir,
+                "auto_updates": false,
+                "artifacts": []
+            }
+        }
+    });
+    std::fs::create_dir_all(paths.stout_dir.join("state")).unwrap();
+    std::fs::write(paths.stout_dir.join("casks.json"), casks_json.to_string()).unwrap();
+
+    let managed = paths.managed_paths();
+
+    assert!(managed.contains(&app_dir));
+}
+
+#[test]
 fn test_paths_package_path() {
     let tmp = tempdir().unwrap();
     let prefix = tmp.path().join("homebrew");

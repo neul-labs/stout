@@ -283,7 +283,7 @@ pub async fn run(args: Args) -> Result<()> {
             println!(
                 "  {:<name_w$}  {:<old_w$}  →  {}",
                 style(&candidate.name).green(),
-                &candidate.old_version,
+                candidate.old_version,
                 style(&candidate.new_version).cyan(),
                 name_w = max_name,
                 old_w = max_old,

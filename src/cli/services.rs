@@ -108,7 +108,7 @@ async fn list_services() -> Result<()> {
                 "  {} {} ({}) - {}",
                 style(if status.running { "●" } else { "○" }).dim(),
                 name,
-                &pkg.version,
+                pkg.version,
                 status_style
             );
         }
