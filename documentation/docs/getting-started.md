@@ -233,7 +233,7 @@ GitHub releases page, verifies the published SHA256 checksum, and unpacks the
 ```bash
 # Install a specific release into /opt/bin without touching PATH
 STOUT_INSTALL_DIR=/opt/bin \
-STOUT_VERSION=v0.2.2 \
+STOUT_VERSION=v0.3.0 \
 STOUT_NO_MODIFY_PATH=1 \
   curl -fsSL https://raw.githubusercontent.com/neul-labs/stout/main/install.sh | bash
 ```

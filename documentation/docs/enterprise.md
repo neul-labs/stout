@@ -432,7 +432,7 @@ For Ansible-style fleets, ship the binary and a templated `config.toml`:
   ansible.builtin.shell: |
     curl -fsSL https://raw.githubusercontent.com/neul-labs/stout/main/install.sh | bash
   environment:
-    STOUT_VERSION: "v0.2.2"
+    STOUT_VERSION: "v0.3.0"
     STOUT_INSTALL_DIR: "/usr/local/bin"
     STOUT_NO_MODIFY_PATH: "1"
 
