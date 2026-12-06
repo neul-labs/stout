@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
   "actor_id": "9ffa4b483e393479b1696bf9f34f8c71",
-  "chunk_hash": "808a7ae5ad7a524c570f04f17871ba7f8e6ff41e59206f33dc9a9aea4df60a6e",
-  "prev_wal": "a970a0f23da583830179982907f25a5e5678e706"
+  "chunk_hash": "05fea148478b26c9360f61690ff2507b0e2f37b44e8cd90d8766fcaf4652d7d4",
+  "prev_wal": "8e7173b4262d44b1faa6d814cd9c9eb1eff7ca93"
 }
