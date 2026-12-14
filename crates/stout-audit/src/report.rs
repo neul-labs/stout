@@ -176,3 +176,164 @@ impl AuditReport {
         findings
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding(id: &str, formula: &str, severity: Option<Severity>) -> Finding {
+        Finding {
+            id: id.to_string(),
+            formula: formula.to_string(),
+            installed_version: "1.0.0".to_string(),
+            summary: None,
+            severity,
+            fixed_version: None,
+            affected_versions: None,
+            references: Vec::new(),
+        }
+    }
+
+    /// A report with one finding of each severity, including unknown.
+    fn report_with_every_severity() -> AuditReport {
+        let mut report = AuditReport::new();
+        report.add_finding(finding("LOW-1", "pkg", Some(Severity::Low)));
+        report.add_finding(finding("MED-1", "pkg", Some(Severity::Medium)));
+        report.add_finding(finding("HIGH-1", "pkg", Some(Severity::High)));
+        report.add_finding(finding("CRIT-1", "pkg", Some(Severity::Critical)));
+        report.add_finding(finding("UNK-1", "pkg", None));
+        report
+    }
+
+    #[test]
+    fn parse_severity_accepts_each_level() {
+        assert_eq!(Severity::parse_severity("low"), Some(Severity::Low));
+        assert_eq!(Severity::parse_severity("medium"), Some(Severity::Medium));
+        assert_eq!(Severity::parse_severity("high"), Some(Severity::High));
+        assert_eq!(
+            Severity::parse_severity("critical"),
+            Some(Severity::Critical)
+        );
+    }
+
+    #[test]
+    fn parse_severity_accepts_moderate_as_medium() {
+        assert_eq!(Severity::parse_severity("moderate"), Some(Severity::Medium));
+    }
+
+    #[test]
+    fn parse_severity_is_case_insensitive() {
+        assert_eq!(Severity::parse_severity("HIGH"), Some(Severity::High));
+        assert_eq!(Severity::parse_severity("Moderate"), Some(Severity::Medium));
+        assert_eq!(
+            Severity::parse_severity("cRiTiCaL"),
+            Some(Severity::Critical)
+        );
+    }
+
+    #[test]
+    fn parse_severity_rejects_unknown_strings() {
+        assert_eq!(Severity::parse_severity("severe"), None);
+        assert_eq!(Severity::parse_severity(""), None);
+    }
+
+    #[test]
+    fn empty_report_exceeds_no_threshold() {
+        let report = AuditReport::new();
+        for threshold in [
+            Severity::Low,
+            Severity::Medium,
+            Severity::High,
+            Severity::Critical,
+        ] {
+            assert!(!report.exceeds_threshold(threshold), "{threshold}");
+        }
+    }
+
+    #[test]
+    fn report_with_every_severity_exceeds_every_threshold() {
+        let report = report_with_every_severity();
+        for threshold in [
+            Severity::Low,
+            Severity::Medium,
+            Severity::High,
+            Severity::Critical,
+        ] {
+            assert!(report.exceeds_threshold(threshold), "{threshold}");
+        }
+    }
+
+    #[test]
+    fn single_finding_exceeds_thresholds_at_or_below_its_severity() {
+        let levels = [
+            Severity::Low,
+            Severity::Medium,
+            Severity::High,
+            Severity::Critical,
+        ];
+        for found in levels {
+            let mut report = AuditReport::new();
+            report.add_finding(finding("ID", "pkg", Some(found)));
+            for threshold in levels {
+                assert_eq!(
+                    report.exceeds_threshold(threshold),
+                    found >= threshold,
+                    "finding {found}, threshold {threshold}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_severity_only_exceeds_the_low_threshold() {
+        let mut report = AuditReport::new();
+        report.add_finding(finding("UNK-1", "pkg", None));
+
+        assert!(report.exceeds_threshold(Severity::Low));
+        assert!(!report.exceeds_threshold(Severity::Medium));
+        assert!(!report.exceeds_threshold(Severity::High));
+        assert!(!report.exceeds_threshold(Severity::Critical));
+    }
+
+    #[test]
+    fn sorted_findings_puts_critical_first_and_unknown_with_low() {
+        let report = report_with_every_severity();
+
+        let sorted = report.sorted_findings();
+        let severities: Vec<Severity> = sorted
+            .iter()
+            .map(|f| f.severity.unwrap_or(Severity::Low))
+            .collect();
+
+        assert_eq!(sorted.len(), 5);
+        assert_eq!(sorted[0].id, "CRIT-1");
+        assert_eq!(sorted[1].id, "HIGH-1");
+        assert_eq!(sorted[2].id, "MED-1");
+        // The last two are the low and the unknown finding, in either order.
+        let mut tail: Vec<&str> = sorted[3..].iter().map(|f| f.id.as_str()).collect();
+        tail.sort_unstable();
+        assert_eq!(tail, ["LOW-1", "UNK-1"]);
+        assert!(severities.windows(2).all(|w| w[0] >= w[1]));
+    }
+
+    #[test]
+    fn counts_and_total_across_two_formulas() {
+        let mut report = AuditReport::new();
+        report.add_finding(finding("A-1", "openssl", Some(Severity::Critical)));
+        report.add_finding(finding("A-2", "openssl", Some(Severity::High)));
+        report.add_finding(finding("B-1", "curl", Some(Severity::High)));
+        report.add_finding(finding("B-2", "curl", None));
+
+        let counts = &report.severity_counts;
+        assert_eq!(counts.critical, 1);
+        assert_eq!(counts.high, 2);
+        assert_eq!(counts.medium, 0);
+        assert_eq!(counts.low, 0);
+        assert_eq!(counts.unknown, 1);
+        assert_eq!(counts.total(), 4);
+        assert_eq!(report.total_findings(), 4);
+        assert!(report.has_findings());
+        assert_eq!(report.findings["openssl"].len(), 2);
+        assert_eq!(report.findings["curl"].len(), 2);
+    }
+}
