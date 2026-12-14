@@ -413,28 +413,10 @@ fn set_default_prefix(path: &std::path::Path) -> Result<()> {
 
 // Simple timestamp for marker file
 mod chrono_lite {
-    use std::time::SystemTime;
-
     pub fn now() -> String {
-        let duration = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        let secs = duration.as_secs();
-
-        // Simple formatting: YYYY-MM-DD HH:MM:SS UTC
-        let days_since_epoch = secs / 86400;
-        let remaining_secs = secs % 86400;
-        let hours = remaining_secs / 3600;
-        let minutes = (remaining_secs % 3600) / 60;
-        let seconds = remaining_secs % 60;
-
-        // Approximate year calculation (ignoring leap years for simplicity)
-        let years = 1970 + (days_since_epoch / 365);
-
-        format!(
-            "{}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-            years, 1, 1, hours, minutes, seconds
-        )
+        jiff::Timestamp::now()
+            .strftime("%Y-%m-%d %H:%M:%S UTC")
+            .to_string()
     }
 }
 
@@ -445,9 +427,9 @@ mod tests {
     #[test]
     fn test_chrono_lite_now() {
         let timestamp = chrono_lite::now();
-        // Should be in format "YYYY-01-01 HH:MM:SS UTC"
-        assert!(timestamp.contains("UTC"));
-        assert!(timestamp.len() > 10);
+        // Should be in format "YYYY-MM-DD HH:MM:SS UTC"
+        let iso = timestamp.replacen(' ', "T", 1).replace(" UTC", "Z");
+        assert!(stout_state::timestamp::is_iso8601_utc(&iso), "{timestamp}");
     }
 
     #[test]

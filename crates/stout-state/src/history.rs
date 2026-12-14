@@ -238,36 +238,18 @@ impl PackageHistory {
 
 /// Simple timestamp without pulling in chrono
 fn chrono_lite_now() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-
-    let secs = duration.as_secs();
-
-    // Simple ISO 8601 format
-    let days_since_epoch = secs / 86400;
-    let remaining_secs = secs % 86400;
-    let hours = remaining_secs / 3600;
-    let minutes = (remaining_secs % 3600) / 60;
-    let seconds = remaining_secs % 60;
-
-    // Approximate year calculation (doesn't account for leap years perfectly)
-    let years = 1970 + (days_since_epoch / 365);
-    let day_of_year = days_since_epoch % 365;
-    let month = (day_of_year / 30).min(11) + 1;
-    let day = (day_of_year % 30) + 1;
-
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        years, month, day, hours, minutes, seconds
-    )
+    crate::timestamp::now_utc()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chrono_lite_now_is_iso8601_utc() {
+        let now = chrono_lite_now();
+        assert!(crate::timestamp::is_iso8601_utc(&now), "{now}");
+    }
 
     #[test]
     fn test_record_history() {
