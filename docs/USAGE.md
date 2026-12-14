@@ -629,6 +629,10 @@ stout uninstall --cask firefox
 stout uninstall --cask --zap firefox
 ```
 
+> **Note**: `--zap` is accepted but not fully implemented yet. It removes the
+> app only; preferences, caches and support files are left in place, and stout
+> prints a warning saying so.
+
 ### Searching for Applications
 
 ```bash

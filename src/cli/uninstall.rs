@@ -33,7 +33,7 @@ pub struct Args {
     #[arg(long, conflicts_with = "cask")]
     pub formula: bool,
 
-    /// Remove all associated files (casks only)
+    /// Remove all associated files (casks only; currently removes only the app)
     #[arg(long)]
     pub zap: bool,
 }
@@ -283,6 +283,11 @@ fn uninstall_formula(
     Ok(())
 }
 
+/// What `--zap` does not do yet. Shown whenever `--zap` is used so users know
+/// preferences, caches and support files are left behind.
+const ZAP_LIMITATION: &str =
+    "only removes the app; preferences, caches and support files are not removed yet";
+
 async fn uninstall_cask(
     name: &str,
     cask_state_path: &std::path::Path,
@@ -300,12 +305,18 @@ async fn uninstall_cask(
                     style(name).green(),
                     style(&cask.version).dim(),
                     if zap {
-                        style(" (zap)").yellow().to_string()
+                        style(format!(" (zap: {})", ZAP_LIMITATION))
+                            .yellow()
+                            .to_string()
                     } else {
                         String::new()
                     }
                 );
                 return Ok(());
+            }
+
+            if zap {
+                eprintln!("{} --zap {}", style("warning:").yellow(), ZAP_LIMITATION);
             }
 
             println!(
@@ -336,4 +347,16 @@ async fn uninstall_cask(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod zap_tests {
+    use super::ZAP_LIMITATION;
+
+    #[test]
+    fn zap_limitation_names_what_is_left_behind() {
+        for left_behind in ["preferences", "caches", "support files"] {
+            assert!(ZAP_LIMITATION.contains(left_behind), "{ZAP_LIMITATION}");
+        }
+    }
 }
