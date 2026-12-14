@@ -15,6 +15,7 @@ mod installed;
 mod lockfile;
 mod paths;
 mod tap;
+pub mod timestamp;
 
 #[cfg(test)]
 mod tests;
