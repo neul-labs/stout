@@ -61,7 +61,7 @@ pub struct UninstallArgs {
     /// Casks to uninstall
     pub casks: Vec<String>,
 
-    /// Remove preferences and caches (zap)
+    /// Zap: currently removes only the app, not preferences or caches
     #[arg(long)]
     pub zap: bool,
 
