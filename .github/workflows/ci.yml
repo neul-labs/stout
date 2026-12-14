@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -48,16 +49,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact: stout-linux-x86_64
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: stout-macos-arm64
-          - os: macos-15
-            target: x86_64-apple-darwin
-            artifact: stout-macos-x86_64
+        # macOS runners are scarce for this org and PR runs sit queued or get
+        # cancelled, so the macOS entries run on pushes to main and manual runs only.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","artifact":"stout-linux-x86_64"}]' || '[{"os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","artifact":"stout-linux-x86_64"},{"os":"macos-latest","target":"aarch64-apple-darwin","artifact":"stout-macos-arm64"},{"os":"macos-15","target":"x86_64-apple-darwin","artifact":"stout-macos-x86_64"}]') }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
