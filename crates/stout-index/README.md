@@ -18,7 +18,7 @@ This crate powers the search, info, and dependency resolution in [stout](https:/
 
 - **FTS5 Full-Text Search** — Search package names, descriptions, and tags with stemming and prefix matching
 - **Tiny Footprint** — ~3MB compressed index vs 700MB+ git repository
-- **Cryptographic Integrity** — Ed25519 signature verification on every index update
+- **Cryptographic Integrity** — Ed25519 signature verification for index updates (signing of the published stout index is in progress)
 - **Zero-Copy Queries** — Read-optimized schema with covering indexes for common lookups
 - **Async Update Support** — Download and verify index updates without blocking
 - **Formula & Cask Metadata** — Versions, dependencies, URLs, checksums, caveats, and more
@@ -206,7 +206,7 @@ index_metadata    — Version, checksum, signature
 
 ## Security
 
-Index updates are cryptographically signed with Ed25519. The crate verifies signatures before applying updates, preventing tampering with package metadata.
+The crate provides Ed25519 signature verification for index data, to protect package metadata from tampering. Signing of the published stout index is in progress.
 
 ```rust
 use stout_index::SignatureVerifier;

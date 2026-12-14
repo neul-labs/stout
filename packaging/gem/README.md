@@ -1,6 +1,6 @@
 # stout
 
-A fast, Rust-based Homebrew-compatible package manager - **10-100x faster** than brew.
+A fast, Rust-based Homebrew-compatible package manager - **much faster** than brew.
 
 ## Installation
 
@@ -28,6 +28,8 @@ stout list
 ```
 
 ## Performance
+
+Indicative timings; a reproducible benchmark with hardware and versions recorded is in progress ([#31](https://github.com/neul-labs/stout/issues/31)).
 
 | Operation | Homebrew | stout | Speedup |
 |-----------|----------|-------|---------|

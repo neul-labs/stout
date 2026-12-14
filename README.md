@@ -1,6 +1,6 @@
 # stout
 
-**stout is a drop-in replacement for the Homebrew CLI that's 10-100x faster.** A fast, Rust-based package manager that eliminates Ruby entirely for instant search, info, and parallel installs — fully compatible with your existing `brew` setup.
+**stout is a much faster drop-in replacement for the Homebrew CLI.** A fast, Rust-based package manager that eliminates Ruby entirely for instant search, info, and parallel installs — fully compatible with your existing `brew` setup.
 
 [![Build](https://github.com/neul-labs/stout/actions/workflows/ci.yml/badge.svg)](https://github.com/neul-labs/stout/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -13,7 +13,7 @@
 
 ## Why stout?
 
-stout is a drop-in replacement for the Homebrew CLI that's **10-100x faster** for common operations:
+stout is a drop-in replacement for the Homebrew CLI that's **much faster** for common operations. Indicative timings; a reproducible benchmark with hardware and versions recorded is in progress ([#31](https://github.com/neul-labs/stout/issues/31)).
 
 | Operation | brew | stout | Speedup |
 |-----------|------|-------|---------|
@@ -31,7 +31,7 @@ Beyond speed, stout is designed for real-world workflows:
 - **Offline & Air-Gapped Support** - Create local mirrors for environments without internet access
 - **Private Index Hosting** - Host your own package index at [neul-labs/stout-index](https://github.com/neul-labs/stout-index) or fork it for internal use
 - **Multi-Prefix Environments** - Isolated package installations per project, no conflicts
-- **Signed Index Updates** - Ed25519 cryptographic signatures on all index data
+- **Signed Index Updates (in progress)** - Ed25519 signing of index data is being rolled out
 - **Vulnerability Scanning** - Built-in `stout audit` checks packages against known CVEs
 - **Full Homebrew Compatibility** - Drop-in replacement, works alongside existing brew installations
 
@@ -420,7 +420,7 @@ stout/
 
 stout implements a defense-in-depth security model:
 
-- **Ed25519 Signatures**: All index updates are cryptographically signed
+- **Ed25519 Signatures (in progress)**: Signing of index updates is being rolled out
 - **HTTPS Required**: TLS 1.2+ enforced for all connections
 - **SHA256 Verification**: Every download is checksum-verified
 - **Vulnerability Scanning**: Built-in `stout audit` command
@@ -443,7 +443,7 @@ See [Security Model](docs/SECURITY.md) for full details.
 stout is designed for enterprise environments:
 
 - **Private Index Hosting**: Host your own curated package index
-- **Custom Signing Keys**: Use your own Ed25519 keys for trust chain control
+- **Custom Signing Keys (planned)**: Use your own Ed25519 keys for trust chain control
 - **Air-Gapped Support**: Full offline operation with mirror support
 - **CI/CD Integration**: GitHub Actions, GitLab CI, Jenkins examples
 - **Multi-Prefix**: Isolated environments per project or team

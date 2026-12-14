@@ -1,6 +1,6 @@
 # stout
 
-**A drop-in replacement for the Homebrew CLI that's 10-100x faster than brew.** stout is a fast, Rust-based package manager that eliminates Ruby entirely — instant search, info, and parallel installs, fully compatible with your existing `brew` setup.
+**A much faster drop-in replacement for the Homebrew CLI.** stout is a fast, Rust-based package manager that eliminates Ruby entirely — instant search, info, and parallel installs, fully compatible with your existing `brew` setup.
 
 [![npm](https://img.shields.io/npm/v/stout-pkg)](https://www.npmjs.com/package/stout-pkg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/neul-labs/stout/blob/main/LICENSE)
@@ -34,6 +34,8 @@ stout list
 ```
 
 ## Performance
+
+Indicative timings; a reproducible benchmark with hardware and versions recorded is in progress ([#31](https://github.com/neul-labs/stout/issues/31)).
 
 | Operation | Homebrew | stout | Speedup |
 |-----------|----------|-------|---------|
