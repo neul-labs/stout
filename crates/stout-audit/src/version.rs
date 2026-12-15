@@ -114,17 +114,11 @@ fn parse_version(v: &str) -> Vec<VersionPart> {
         } else {
             // Check for pre-release indicators
             let lower = segment.to_lowercase();
-            if lower.starts_with("alpha") || lower.starts_with("a") {
-                parts.push(VersionPart::PreRelease(PreRelease::Alpha));
-                if let Some(num_str) = lower.strip_prefix("alpha") {
-                    if let Ok(num) = num_str.parse::<u64>() {
-                        parts.push(VersionPart::Number(num));
-                    }
+            if let Some((kind, num)) = parse_pre_release(&lower) {
+                parts.push(VersionPart::PreRelease(kind));
+                if let Some(num) = num {
+                    parts.push(VersionPart::Number(num));
                 }
-            } else if lower.starts_with("beta") || lower.starts_with("b") {
-                parts.push(VersionPart::PreRelease(PreRelease::Beta));
-            } else if lower.starts_with("rc") || lower.starts_with("pre") {
-                parts.push(VersionPart::PreRelease(PreRelease::RC));
             } else if lower == "dev" || lower == "snapshot" {
                 parts.push(VersionPart::PreRelease(PreRelease::Dev));
             } else {
@@ -134,6 +128,43 @@ fn parse_version(v: &str) -> Vec<VersionPart> {
     }
 
     parts
+}
+
+/// Recognise a pre-release segment such as `alpha`, `beta2`, `rc10` or `b1`.
+///
+/// Returns the pre-release kind and its number, if the segment has one.
+/// The long forms (`alpha`, `beta`, `rc`, `pre`) match as a prefix, as before;
+/// a number right after them is kept (`rc1 < rc2 < rc10`). The single-letter
+/// forms (`a`, `b`) only match when the rest of the segment is empty or numeric,
+/// so words like `build`, `armv7` or a git hash such as `a1b2c3` are not
+/// mistaken for pre-releases.
+fn parse_pre_release(lower: &str) -> Option<(PreRelease, Option<u64>)> {
+    const LONG: [(&str, PreRelease); 4] = [
+        ("alpha", PreRelease::Alpha),
+        ("beta", PreRelease::Beta),
+        ("rc", PreRelease::RC),
+        ("pre", PreRelease::RC),
+    ];
+    const SHORT: [(&str, PreRelease); 2] = [("a", PreRelease::Alpha), ("b", PreRelease::Beta)];
+
+    for (prefix, kind) in LONG {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return Some((kind, rest.parse::<u64>().ok()));
+        }
+    }
+
+    for (prefix, kind) in SHORT {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.is_empty() {
+                return Some((kind, None));
+            }
+            if rest.bytes().all(|b| b.is_ascii_digit()) {
+                return Some((kind, rest.parse::<u64>().ok()));
+            }
+        }
+    }
+
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +296,42 @@ mod tests {
         assert_eq!(compare_versions("1.0-rc1", "1.0-beta"), Greater);
 
         assert_eq!(compare_versions("v1.0", "1.0"), Equal);
+    }
+
+    #[test]
+    fn test_pre_release_numbers() {
+        use std::cmp::Ordering::*;
+
+        assert_eq!(compare_versions("1.0-rc1", "1.0-rc2"), Less);
+        assert_eq!(compare_versions("1.0-rc2", "1.0-rc10"), Less);
+        assert_eq!(compare_versions("2.0-beta2", "2.0-beta10"), Less);
+        assert_eq!(compare_versions("2.0-b1", "2.0-b2"), Less);
+        assert_eq!(compare_versions("1.0-alpha1", "1.0-alpha2"), Less);
+        assert_eq!(compare_versions("1.0-a1", "1.0-a2"), Less);
+        assert_eq!(compare_versions("1.0-pre1", "1.0-pre2"), Less);
+        assert_eq!(compare_versions("1.0-rc2", "1.0-rc2"), Equal);
+
+        assert_eq!(compare_versions("1.0-alpha", "1.0-beta1"), Less);
+        assert_eq!(compare_versions("1.0-beta10", "1.0-rc1"), Less);
+        assert_eq!(compare_versions("1.0-rc10", "1.0"), Less);
+    }
+
+    #[test]
+    fn test_words_are_not_pre_releases() {
+        use std::cmp::Ordering::*;
+
+        // "build5" is not "beta 5": it must not sort below the plain release.
+        assert_eq!(compare_versions("1.0-build5", "1.0"), Greater);
+        assert_eq!(compare_versions("1.0-build5", "1.0-beta1"), Greater);
+        assert_eq!(compare_versions("1.0-armv7", "1.0"), Greater);
+        // A git short hash starting with "a" is not an alpha.
+        assert_eq!(compare_versions("1.0-a1b2c3", "1.0"), Greater);
+
+        assert_eq!(parse_pre_release("build"), None);
+        assert_eq!(parse_pre_release("a1b2c3"), None);
+        assert_eq!(parse_pre_release("a"), Some((PreRelease::Alpha, None)));
+        assert_eq!(parse_pre_release("b2"), Some((PreRelease::Beta, Some(2))));
+        assert_eq!(parse_pre_release("rc10"), Some((PreRelease::RC, Some(10))));
     }
 
     #[test]
