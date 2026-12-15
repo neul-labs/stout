@@ -22,3 +22,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 dirs.workspace = true
+
+[dev-dependencies]
+# Proptest 1.12 raises its MSRV above the workspace Rust 1.85.
+proptest = { version = "~1.11.0", default-features = false, features = ["std"] }
