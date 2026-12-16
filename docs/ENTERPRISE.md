@@ -249,33 +249,14 @@ brew "hadolint"
 
 ### Lock Files
 
-Generate and commit lock files for reproducibility:
+Use `stout.lock` to record and inspect installed package versions and revisions:
 
 ```bash
-# Generate lock file from installed packages
 stout lock generate
-
-# Install exact versions from lock file
-stout lock install
-
-# Show lock file contents
 stout lock show
 ```
 
-**Brewfile.lock format:**
-```json
-{
-  "generated_at": "2024-11-27T12:00:00Z",
-  "stout_version": "0.1.0",
-  "packages": {
-    "jq": {
-      "version": "1.7.1",
-      "bottle_sha256": "abc123...",
-      "dependencies": ["oniguruma"]
-    }
-  }
-}
-```
+`stout lock install` currently lists packages without installing them. Use `stout bundle install` to install packages from a Brewfile; it does not enforce versions from `stout.lock`.
 
 ## Air-Gapped Installations
 

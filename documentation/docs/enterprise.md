@@ -71,7 +71,7 @@ stout install node@20  # Installs to custom prefix
 - **Project isolation:** Each project has its own dependencies
 - **Team environments:** Shared dependencies for a team
 - **Version testing:** Test different versions side-by-side
-- **Reproducible builds:** Lock down exact package versions
+- **Package inventory:** Record versions from an installed environment
 
 ---
 
@@ -125,20 +125,14 @@ stout mirror verify /mnt/usb/stout-mirror
 
 ### Lock Files
 
-Create reproducible builds with lock files:
+Record and inspect installed package versions and revisions:
 
 ```bash
-# Generate lock file
 stout lock generate
-
-# Install from lock file
-stout lock install
+stout lock show
 ```
 
-Lock files include:
-- Exact package versions
-- SHA256 checksums
-- Dependency tree
+The generator does not populate artifact URLs, checksums, or a dependency tree. `stout lock install` lists packages without installing them.
 
 ### Brewfile Support
 
@@ -215,7 +209,7 @@ Stout does not enforce package allowlists or denylists through a `[policy]` conf
 
 1. Provide base configuration template
 2. Allow project-specific prefixes
-3. Require lock files for production
+3. Record installed versions for production audits
 4. Audit via CI/CD pipelines
 
 ---
@@ -232,26 +226,25 @@ For enterprise support inquiries:
 ## Lockfiles and Reproducible Rollouts
 
 `stout lock generate` writes installed package versions and revisions to `stout.lock`.
-It does not populate artifact URLs or checksums. Use `stout lock install` with an
-index or mirror that still provides the pinned packages.
+It does not populate artifact URLs or checksums. `stout lock install` only lists packages; it does not install them or enforce those versions.
 
 A typical CI shape for fleet-wide rollouts:
 
 ```bash
-# Once, on a maintainer's machine — commit Brewfile + stout.lock together
+# On a maintainer's machine: commit the Brewfile and version snapshot
 stout bundle dump --stdout > Brewfile
 stout lock generate
-git add Brewfile stout.lock && git commit -m "Pin dev environment"
+git add Brewfile stout.lock && git commit -m "Record dev environment"
 ```
 
 ```bash
 # In CI / on every workstation
-stout update                  # refresh the index (no version drift; lock pins versions)
-stout lock install            # install the exact pinned set
-stout doctor                  # validate the install before declaring success
+stout update                  # refresh the index
+stout bundle install          # install packages listed in the Brewfile
+stout bundle check            # check that the listed packages are installed
 ```
 
-Validate a lock file with the target stout version and platform before rollout. Keep required artifacts available in your index or mirror.
+Use the committed lockfile to compare installed versions. If a rollout requires exact versions, verify them separately on the target platform; the Brewfile workflow above does not enforce the lockfile.
 
 ---
 
@@ -276,7 +269,6 @@ For Ansible-style fleets, ship the binary and a templated `config.toml`:
   ansible.builtin.shell: |
     curl -fsSL https://raw.githubusercontent.com/neul-labs/stout/main/install.sh | bash
   environment:
-    STOUT_VERSION: "v0.3.0"
     STOUT_INSTALL_DIR: "/usr/local/bin"
     STOUT_NO_MODIFY_PATH: "1"
 
