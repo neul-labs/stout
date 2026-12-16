@@ -36,58 +36,23 @@ stout is designed for enterprise environments with features for private hosting,
 
 ### Air-Gapped Environments
 
-- **Offline operation**: Full functionality without internet access
-- **Controlled updates**: Manual mirror synchronization
-- **Security compliance**: No external network dependencies
+- **Offline operation**: Prepare and verify package artifacts before transfer
+- **Controlled updates**: Rebuild and verify replacement mirrors
+- **Deployment controls**: Validate artifact availability for the target environment
 
 ## Private Index Hosting
 
 Host your own stout index for complete control over available packages.
 
-### Option 1: GitHub (Private Repository)
+### Option 1: GitHub-hosted Index
 
-The simplest approach for teams already using GitHub:
-
-```bash
-# Fork the stout-index repository to your organization
-# Make it private
-# Update stout configuration
-```
-
-**~/.stout/config.toml:**
-```toml
-[index]
-base_url = "https://raw.githubusercontent.com/YOUR_ORG/stout-index/main"
-```
-
-For authentication, set a GitHub token:
-```bash
-export STOUT_GITHUB_TOKEN="ghp_xxxxx"
-```
+Public GitHub-hosted indexes can use a raw content base URL. For private index hosting, use an internal endpoint reachable by the stout client; do not assume a GitHub token environment variable is supported.
 
 ### Option 2: Static File Server
 
 Host the index on any web server (nginx, Apache, S3, etc.):
 
-```bash
-# Sync the index locally
-cd /path/to/index
-./scripts/sync_all.sh
-
-# Structure:
-# /path/to/index/
-# ├── manifest.json
-# ├── index.db.zst
-# ├── formulas/
-# │   ├── manifest.json
-# │   ├── index.db.zst
-# │   └── data/
-# │       ├── a/
-# │       │   └── ack.json.zst
-# │       └── ...
-# └── casks/
-#     └── ...
-```
+Publish the generated index, manifest, and referenced artifacts with their original layout. Serve the directory over HTTPS.
 
 **nginx configuration:**
 ```nginx
@@ -117,7 +82,6 @@ For AWS S3:
 ```bash
 # Sync index to S3
 aws s3 sync /path/to/index s3://company-stout-index/ \
-    --content-encoding zstd \
     --cache-control "max-age=300"
 
 # Configure CloudFront for HTTPS
@@ -126,39 +90,15 @@ aws s3 sync /path/to/index s3://company-stout-index/ \
 **~/.stout/config.toml:**
 ```toml
 [index]
-base_url = "https://stout.company.cloudfront.net"
+base_url = "https://packages.example.com/stout-index"
 ```
 
 ### Curating Packages
 
-Create a custom index with only approved packages:
-
-```python
-#!/usr/bin/env python3
-"""Sync only approved formulas to private index."""
-
-import json
-from pathlib import Path
-
-APPROVED_FORMULAS = [
-    "git", "curl", "jq", "yq", "python@3.11", "node@20",
-    "go", "rust", "cmake", "make", "gcc",
-    # Add your approved packages
-]
-
-def filter_index(source_dir: Path, dest_dir: Path):
-    """Copy only approved formulas to destination."""
-    for formula in APPROVED_FORMULAS:
-        first_char = formula[0]
-        src = source_dir / "formulas" / "data" / first_char / f"{formula}.json.zst"
-        if src.exists():
-            dst = dest_dir / "formulas" / "data" / first_char / f"{formula}.json.zst"
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(src, dst)
-
-    # Rebuild the SQLite index with only approved formulas
-    # (Use the sync scripts with a filter)
-```
+Build a compatible index containing the packages you intend to distribute.
+Regenerate the index database and signed manifest when the package set changes;
+copying individual formula files is not sufficient. This controls what the
+hosted index offers, not what clients may install from other sources.
 
 ## Custom Signing Keys
 
@@ -166,33 +106,9 @@ Generate and use your own signing keys for complete trust chain control.
 
 ### Generate a Keypair
 
-```bash
-cd /path/to/stout-index/scripts
-
-# Install dependencies
-uv sync
-
-# Generate new keypair
-uv run python sign_index.py generate --output ../keys
-
-# Output:
-# Generated keypair:
-#   Private key: ../keys/stout-index.key
-#   Public key:  ../keys/stout-index.pub
-#
-# Public key (hex): abc123...
-```
+Generate an Ed25519 key pair using the signing tooling for your index. Give clients only the raw public key encoded as hex.
 
 ### Configure stout to Trust Your Key
-
-**Option 1: Replace the default key** (requires building from source)
-
-Edit `crates/stout-index/src/signature.rs`:
-```rust
-pub const DEFAULT_PUBLIC_KEY_HEX: &str = "YOUR_PUBLIC_KEY_HEX";
-```
-
-**Option 2: Add as additional trusted key** (runtime configuration)
 
 **~/.stout/config.toml:**
 ```toml
@@ -204,18 +120,7 @@ additional_trusted_keys = [
 
 ### Sign Your Index
 
-```bash
-# Using key file
-uv run python sign_index.py sign \
-    --key ./keys/stout-index.key \
-    --index-dir /path/to/index
-
-# Using environment variable (for CI)
-export STOUT_SIGNING_KEY="private_key_hex"
-uv run python sign_index.py sign \
-    --key '$STOUT_SIGNING_KEY' \
-    --index-dir /path/to/index
-```
+Sign the index using the signing workflow for the index format you publish. Keep the private key out of client configuration and source control.
 
 ### Key Management Best Practices
 
@@ -249,9 +154,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/.stout/downloads
             ~/.stout/cache
-          key: stout-${{ runner.os }}-${{ hashFiles('Brewfile.lock') }}
+          key: stout-${{ runner.os }}-${{ hashFiles('Brewfile') }}
           restore-keys: |
             stout-${{ runner.os }}-
 
@@ -271,24 +175,14 @@ stages:
   - setup
   - build
 
-variables:
-  STOUT_CACHE_DIR: ${CI_PROJECT_DIR}/.stout-cache
-
 install-deps:
   stage: setup
   image: ubuntu:22.04
-  cache:
-    key: stout-${CI_COMMIT_REF_SLUG}
-    paths:
-      - .stout-cache/
   script:
     - curl -fsSL https://raw.githubusercontent.com/neul-labs/stout/main/install.sh | bash
     - export PATH="$HOME/.local/bin:$PATH"
     - stout update
     - stout bundle install
-  artifacts:
-    paths:
-      - /opt/homebrew/Cellar/
 
 build:
   stage: build
@@ -302,10 +196,6 @@ build:
 ```groovy
 pipeline {
     agent any
-
-    environment {
-        STOUT_CACHE = "${WORKSPACE}/.stout-cache"
-    }
 
     stages {
         stage('Setup') {
@@ -326,12 +216,6 @@ pipeline {
         }
     }
 
-    post {
-        always {
-            // Cache cleanup
-            sh 'stout cleanup --prune=7'
-        }
-    }
 }
 ```
 
@@ -374,8 +258,8 @@ stout lock generate
 # Install exact versions from lock file
 stout lock install
 
-# Verify lock file matches installed
-stout lock verify
+# Show lock file contents
+stout lock show
 ```
 
 **Brewfile.lock format:**
@@ -403,14 +287,9 @@ For environments without internet access.
 # Create mirror with specific packages
 stout mirror create /path/to/mirror jq curl git python@3.11
 
-# Include all dependencies
-stout mirror create /path/to/mirror --with-deps jq curl
-
-# Mirror everything in a Brewfile
-stout mirror create /path/to/mirror --from-brewfile ./Brewfile
-
-# Include casks
-stout mirror create /path/to/mirror --casks firefox visual-studio-code
+# Dependencies are included by default. Use --no-deps to skip them.
+# Add a cask to a mirror that includes an explicit package:
+stout mirror create /path/to/mirror jq --cask firefox
 ```
 
 ### Transfer to Air-Gapped System
@@ -426,94 +305,24 @@ tar -xzvf stout-mirror.tar.gz -C /opt/
 
 ### Configure for Offline Use
 
-**~/.stout/config.toml:**
-```toml
-[index]
-# Point to local mirror
-base_url = "file:///opt/stout-mirror"
-
-[security]
-# May need to adjust for offline use
-allow_unsigned = true  # Or use your own signing key
-```
+Validate the platform, package set, and network access in your deployment before relying on a mirror offline. The mirror HTTP server is useful for inspecting or serving the mirror; its loopback HTTP URL is not a supported remote index configuration under the standard HTTPS requirement.
 
 ### Serve Mirror on Internal Network
 
 ```bash
 # Start HTTP server
-stout mirror serve /opt/stout-mirror --port 8080 --bind 0.0.0.0
+stout mirror serve /opt/stout-mirror --port 8080 --bind 127.0.0.1
 
 # Or use nginx/Apache for production
 ```
 
 ### Update Mirror
 
-```bash
-# On internet-connected system
-stout mirror update /path/to/mirror
-
-# Verify integrity
-stout mirror verify /path/to/mirror
-
-# Transfer updated files
-rsync -av /path/to/mirror/ user@airgapped:/opt/stout-mirror/
-```
+Recreate a fresh mirror on a connected host, verify it with `stout mirror verify`, and transfer the verified replacement. Do not rely on `stout mirror update` to refresh the downloaded artifacts and manifest.
 
 ### Mirror Security Options
 
-Mirrors support two security models:
-
-**Option 1: Preserve Upstream Signatures (Recommended)**
-
-The mirror preserves the original official signature:
-
-```bash
-# Create mirror - upstream signature is automatically preserved
-stout mirror create /path/to/mirror jq curl git
-
-# The manifest.json will include:
-# {
-#   "upstream_signature": {
-#     "signature": "original_ed25519_sig...",
-#     "index_sha256": "original_hash...",
-#     "signed_at": 1732723200
-#   }
-# }
-```
-
-Clients verify against the official stout public key.
-
-**Option 2: Enterprise Re-signing**
-
-Sign the mirror with your own key for full control:
-
-```bash
-# Generate enterprise keypair (one-time)
-cd /path/to/signing-tools
-uv run python sign_index.py generate --output ./keys
-# Save keys/stout-index.key securely (e.g., HashiCorp Vault)
-# Distribute keys/stout-index.pub to clients
-
-# Sign the mirror
-uv run python sign_index.py sign \
-    --key ./keys/stout-index.key \
-    --index-dir /path/to/mirror
-
-# Configure clients
-# ~/.stout/config.toml
-[security]
-additional_trusted_keys = ["YOUR_ENTERPRISE_PUBLIC_KEY"]
-```
-
-**Comparison:**
-
-| Aspect | Preserve Upstream | Enterprise Re-sign |
-|--------|-------------------|-------------------|
-| Setup complexity | None | Requires key management |
-| Trust chain | Official → Mirror → Client | Enterprise → Client |
-| Key rotation | Handled by stout team | Self-managed |
-| Custom packages | Not supported | Fully supported |
-| Audit trail | Traceable to official | Internal only |
+Keep signature verification enabled and verify the mirror before transferring it. Trust an additional index signing key only if your organization distributes that public key through a trusted channel.
 
 ## Multi-Prefix Environments
 
@@ -574,121 +383,31 @@ CMD ["./start.sh"]
 
 ## Audit Logging
 
-Track package operations for compliance and debugging.
+Stout does not emit a centralized package-operation audit log. Structured operation logs are tracked in [issue #55](https://github.com/neul-labs/stout/issues/55).
 
-### Enable Audit Logging
-
-**~/.stout/config.toml:**
-```toml
-[audit]
-enabled = true
-log_file = "/var/log/stout/audit.log"
-log_format = "json"  # or "text"
-include_user = true
-include_timestamp = true
-```
-
-### Log Format
-
-**JSON format:**
-```json
-{
-  "timestamp": "2024-11-27T12:00:00Z",
-  "user": "developer",
-  "action": "install",
-  "packages": ["jq@1.7.1"],
-  "success": true,
-  "duration_ms": 1234,
-  "source": "bottle"
-}
-```
-
-### Centralized Logging
-
-Send logs to your SIEM or log aggregator:
-
-```bash
-# Syslog
-logger -t stout "$(cat /var/log/stout/audit.log)"
-
-# Fluent Bit / Fluentd
-# Configure to tail /var/log/stout/audit.log
-
-# Datadog
-# Use the Datadog agent with log collection
-```
+`stout audit` checks for known package vulnerabilities; it is not an operation log.
 
 ## Compliance
 
-### SOC 2
-
-stout supports SOC 2 compliance through:
-
-1. **Access controls**: Package installation requires appropriate permissions
-2. **Audit trails**: All operations logged with timestamps and users
-3. **Change management**: Version control via lock files
-4. **Vulnerability management**: Built-in `stout audit` command
-
-### HIPAA
-
-For HIPAA-regulated environments:
-
-1. **Air-gapped operation**: No external network access required
-2. **Encrypted storage**: Compatible with encrypted filesystems
-3. **Access logging**: Track who installed what and when
-
-### FedRAMP
-
-Federal deployments can use:
-
-1. **Private hosting**: No dependency on external services
-2. **Custom signing**: Own cryptographic keys
-3. **FIPS compliance**: Uses standard cryptographic algorithms
+Private index hosting, additional trusted signing keys, offline mirrors, lock files,
+and `stout audit` can support internal controls. These capabilities do not certify
+SOC 2, HIPAA, FedRAMP, or FIPS compliance.
 
 ## Performance at Scale
 
 ### Caching Strategies
 
-**Shared Cache for Build Agents:**
-```bash
-# NFS mount
-mount -t nfs cache-server:/stout-cache /opt/stout-cache
-
-# Configure stout
-export STOUT_CACHE_DIR=/opt/stout-cache
-```
-
-**Redis Cache for Metadata:**
-```toml
-[cache]
-backend = "redis"
-redis_url = "redis://cache-server:6379/0"
-```
+Stout stores its formula and download caches under its state directory. Cache
+size and expiration can be configured with `cache.max_size`, `cache.formula_ttl`,
+and `cache.download_ttl`. A Redis cache backend is not available.
 
 ### Parallel Operations
 
-```bash
-# Increase parallel downloads
-stout config set install.parallel_downloads 8
-
-# Parallel builds (source installation)
-stout install -s --jobs=16 large-package
-```
+Set `install.parallel_downloads` to control download concurrency.
 
 ### Monitoring
 
-Export metrics for monitoring:
-
-```bash
-# Prometheus metrics endpoint
-stout metrics serve --port 9090
-
-# Metrics available:
-# - stout_packages_installed
-# - stout_cache_hit_ratio
-# - stout_download_duration_seconds
-# - stout_install_duration_seconds
-```
+Stout does not expose a Prometheus metrics endpoint.
 
 ## Quick Reference
 
@@ -696,14 +415,7 @@ stout metrics serve --port 9090
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `STOUT_PREFIX` | Installation prefix | `/opt/homebrew` |
-| `STOUT_CACHE_DIR` | Cache directory | `~/.stout/cache` |
-| `STOUT_CONFIG` | Config file path | `~/.stout/config.toml` |
-| `STOUT_INDEX_URL` | Index URL override | (from config) |
-| `STOUT_GITHUB_TOKEN` | GitHub auth token | (none) |
-| `STOUT_SIGNING_KEY` | Signing key (CI) | (none) |
-| `STOUT_LOG_LEVEL` | Log verbosity | `info` |
-| `STOUT_NO_COLOR` | Disable colors | `false` |
+| `STOUT_PREFIX` | Installation prefix | Platform-dependent |
 
 ### CLI Flags for Enterprise
 
@@ -713,10 +425,6 @@ stout --prefix=/custom/path install pkg
 
 # Verbose output for debugging
 stout -v install pkg
-stout -vv install pkg  # More verbose
-
-# Skip signature verification (development only)
-stout update --insecure
 
 # Dry run (show what would happen)
 stout install --dry-run pkg
