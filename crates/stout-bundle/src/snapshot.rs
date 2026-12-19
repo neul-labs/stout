@@ -133,17 +133,30 @@ impl SnapshotManager {
     }
 
     /// Get path for a snapshot file
-    fn snapshot_path(&self, name: &str) -> PathBuf {
-        self.snapshots_dir.join(format!("{}.json", name))
+    ///
+    /// Snapshot names are untrusted (they can come from imported JSON), so a
+    /// name containing a path separator or `..` is rejected rather than joined
+    /// into the snapshots directory.
+    fn snapshot_path(&self, name: &str) -> Result<PathBuf> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains('\0')
+        {
+            return Err(Error::InvalidSnapshotName(name.to_string()));
+        }
+        Ok(self.snapshots_dir.join(format!("{}.json", name)))
     }
 
     /// Save a snapshot to disk
     pub fn save(&self, snapshot: &Snapshot) -> Result<PathBuf> {
         self.ensure_dir()?;
 
-        let path = self.snapshot_path(&snapshot.name);
+        let path = self.snapshot_path(&snapshot.name)?;
         let json = serde_json::to_string_pretty(snapshot)?;
-        std::fs::write(&path, json)?;
+        stout_state::write_atomic(&path, json)?;
 
         info!("Saved snapshot '{}' to {}", snapshot.name, path.display());
         Ok(path)
@@ -151,7 +164,7 @@ impl SnapshotManager {
 
     /// Load a snapshot from disk
     pub fn load(&self, name: &str) -> Result<Snapshot> {
-        let path = self.snapshot_path(name);
+        let path = self.snapshot_path(name)?;
 
         if !path.exists() {
             return Err(Error::SnapshotNotFound(name.to_string()));
@@ -201,7 +214,7 @@ impl SnapshotManager {
 
     /// Delete a snapshot
     pub fn delete(&self, name: &str) -> Result<()> {
-        let path = self.snapshot_path(name);
+        let path = self.snapshot_path(name)?;
 
         if !path.exists() {
             return Err(Error::SnapshotNotFound(name.to_string()));
@@ -214,7 +227,9 @@ impl SnapshotManager {
 
     /// Check if a snapshot exists
     pub fn exists(&self, name: &str) -> bool {
-        self.snapshot_path(name).exists()
+        self.snapshot_path(name)
+            .map(|path| path.exists())
+            .unwrap_or(false)
     }
 
     /// Export a snapshot to a writer
@@ -241,7 +256,7 @@ pub struct SnapshotInfo {
     pub cask_count: usize,
 }
 
-/// Generate current timestamp
+/// Generate current timestamp as a sortable RFC 3339 UTC string.
 fn current_timestamp() -> String {
     stout_state::timestamp::now_utc()
 }
@@ -294,5 +309,35 @@ mod tests {
         // Delete
         manager.delete("test").unwrap();
         assert!(!manager.exists("test"));
+    }
+
+    #[test]
+    fn test_timestamp_is_sortable_rfc3339() {
+        let ts = current_timestamp();
+        assert_eq!(ts.len(), 20, "got {ts}");
+        assert!(ts.ends_with('Z'), "got {ts}");
+        assert!(ts.contains('T'), "got {ts}");
+        // Lexicographic ordering must match chronological ordering.
+        assert!("2000-01-01T00:00:00Z" < ts.as_str());
+        assert!(ts.as_str() < "2100-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn test_list_sorts_newest_first_by_created_at() {
+        let dir = tempdir().unwrap();
+        let manager = SnapshotManager::new(dir.path());
+
+        let mut older = Snapshot::new("older", None);
+        older.created_at = "2020-01-01T00:00:00Z".to_string();
+        let mut newer = Snapshot::new("newer", None);
+        newer.created_at = "2030-01-01T00:00:00Z".to_string();
+
+        // Save out of order.
+        manager.save(&older).unwrap();
+        manager.save(&newer).unwrap();
+
+        let list = manager.list().unwrap();
+        assert_eq!(list[0].name, "newer");
+        assert_eq!(list[1].name, "older");
     }
 }

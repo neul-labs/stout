@@ -249,12 +249,11 @@ impl Config {
     pub fn save(&self, paths: &Paths) -> Result<()> {
         let config_path = paths.config_file();
 
-        if let Some(parent) = config_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        // Serialise concurrent writers against this file.
+        let _lock = crate::io::StateLock::acquire(&config_path)?;
 
         let contents = toml::to_string_pretty(self)?;
-        std::fs::write(&config_path, contents)?;
+        crate::io::write_atomic(&config_path, contents)?;
         Ok(())
     }
 }

@@ -76,12 +76,11 @@ impl InstalledPackages {
     pub fn save(&self, paths: &Paths) -> Result<()> {
         let file_path = paths.installed_file();
 
-        if let Some(parent) = file_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        // Serialise concurrent read-modify-write cycles against this file.
+        let _lock = crate::io::StateLock::acquire(&file_path)?;
 
         let contents = toml::to_string_pretty(self)?;
-        std::fs::write(&file_path, contents)?;
+        crate::io::write_atomic(&file_path, contents)?;
         Ok(())
     }
 
@@ -258,7 +257,7 @@ impl InstalledPackages {
     }
 }
 
-/// Current time as ISO 8601 UTC string.
+/// Current time as a sortable ISO 8601 UTC string.
 fn chrono_lite_now() -> String {
     crate::timestamp::now_utc()
 }

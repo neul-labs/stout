@@ -4,6 +4,26 @@
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+/// Directories owned by root as a matter of OS policy. Their ownership is
+/// expected and must never be "fixed", nor used to suggest a recursive chown.
+#[cfg(unix)]
+fn is_os_owned_root(path: &Path) -> bool {
+    const OS_ROOTS: &[&str] = &[
+        "/",
+        "/Applications",
+        "/Applications/Utilities",
+        "/Library",
+        "/System",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/private",
+        "/var",
+        "/opt/homebrew",
+    ];
+    OS_ROOTS.iter().any(|root| path == Path::new(root))
+}
+
 /// Standard paths for stout
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -83,7 +103,10 @@ impl Paths {
         // Formula installs live in the Cellar, keyed by package/version in state
         if let Ok(installed) = crate::installed::InstalledPackages::load(self) {
             for (name, pkg) in installed.iter() {
-                paths.push(self.package_path(name, &pkg.version));
+                // Use the composed bare-version+revision name so rehydrated
+                // (`_N`) kegs are found rather than a nonexistent bare path.
+                let version = crate::version_string(&pkg.version, pkg.revision);
+                paths.push(self.package_path(name, &version));
             }
         }
 
@@ -104,6 +127,32 @@ impl Paths {
         paths
     }
 
+    /// Paths stout manages that are owned by root (and so unusable by the
+    /// current user), deduplicated and with OS-owned roots filtered out.
+    ///
+    /// `/Applications` and similar directories are root-owned by design on
+    /// macOS, so they are never reported; only the individual artifacts stout
+    /// recorded inside them are.
+    #[cfg(unix)]
+    pub fn root_owned_paths(&self) -> Vec<PathBuf> {
+        use std::collections::HashSet;
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for path in self.managed_paths() {
+            if is_os_owned_root(&path) {
+                continue;
+            }
+            let owned_by_root = std::fs::metadata(&path)
+                .map(|m| m.uid() == 0)
+                .unwrap_or(false);
+            if owned_by_root && seen.insert(path.clone()) {
+                out.push(path);
+            }
+        }
+        out
+    }
+
     /// If stout-created paths are owned by root, fix ownership.
     ///
     /// When running stout via sudo, its state files (~/.stout/) and anything
@@ -113,11 +162,7 @@ impl Paths {
     /// or warns, covering every path stout records as installed.
     #[cfg(unix)]
     fn fix_ownership_if_root(&self) {
-        let root_owned: Vec<PathBuf> = self
-            .managed_paths()
-            .into_iter()
-            .filter(|p| std::fs::metadata(p).map(|m| m.uid() == 0).unwrap_or(false))
-            .collect();
+        let root_owned = self.root_owned_paths();
 
         if root_owned.is_empty() {
             return;
@@ -143,19 +188,20 @@ impl Paths {
             }
         }
 
-        // Paths are root-owned but we're not root via sudo — warn for each
+        // Paths are root-owned but we're not root via sudo — warn, and point the
+        // user at `stout doctor --fix` (which can run the chown with sudo).
         for path in &root_owned {
             eprintln!("warning: {} is owned by root.", path.display());
         }
         if root_owned.len() == 1 {
             eprintln!(
-                "  Run 'sudo chown -R $(whoami) {}' to restore ownership.",
+                "  Run 'sudo chown -R $(whoami) {}' or 'stout doctor --fix' to restore ownership.",
                 root_owned[0].display()
             );
         } else {
             eprintln!(
-                "  Run 'sudo chown -R $(whoami) <{}>...' to restore each path above.",
-                root_owned[0].display()
+                "  Run 'stout doctor --fix' to restore ownership of the {} paths above.",
+                root_owned.len()
             );
         }
     }

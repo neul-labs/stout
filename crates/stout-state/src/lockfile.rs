@@ -52,7 +52,7 @@ impl Lockfile {
     pub fn new() -> Self {
         let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
 
-        let created_at = chrono_lite_timestamp();
+        let created_at = crate::time::now_rfc3339();
 
         Self {
             version: LOCKFILE_VERSION,
@@ -71,8 +71,13 @@ impl Lockfile {
 
     /// Save the lockfile to disk
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+
+        // Serialise concurrent writers against this file.
+        let _lock = crate::io::StateLock::acquire(path)?;
+
         let contents = toml::to_string_pretty(self)?;
-        std::fs::write(path, contents)?;
+        crate::io::write_atomic(path, contents)?;
         Ok(())
     }
 
@@ -156,15 +161,6 @@ impl LockedPackage {
     }
 }
 
-/// Simple timestamp without external dependencies
-fn chrono_lite_timestamp() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{}", duration.as_secs())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +170,9 @@ mod tests {
         let lockfile = Lockfile::new();
         assert_eq!(lockfile.version, LOCKFILE_VERSION);
         assert!(lockfile.packages.is_empty());
+        // created_at is a sortable RFC 3339 UTC timestamp, not raw epoch seconds
+        assert!(lockfile.created_at.ends_with('Z'));
+        assert!(lockfile.created_at.contains('T'));
     }
 
     #[test]

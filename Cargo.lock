@@ -2321,6 +2321,7 @@ name = "stout-audit"
 version = "0.3.0"
 dependencies = [
  "dirs",
+ "hex",
  "proptest",
  "reqwest",
  "rusqlite",
@@ -2329,6 +2330,7 @@ dependencies = [
  "sha2 0.11.0",
  "stout-index",
  "stout-state",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
@@ -2369,9 +2371,11 @@ dependencies = [
  "stout-index",
  "stout-state",
  "tar",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "walkdir",
  "zstd",
 ]
 
@@ -2455,6 +2459,7 @@ dependencies = [
  "stout-resolve",
  "stout-state",
  "tar",
+ "tempfile",
  "thiserror",
  "tokio",
  "tower-http 0.7.0",

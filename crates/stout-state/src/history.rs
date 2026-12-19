@@ -68,12 +68,11 @@ impl PackageHistory {
     pub fn save(&self, paths: &Paths) -> Result<()> {
         let file_path = paths.history_file();
 
-        if let Some(parent) = file_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        // Serialise concurrent read-modify-write cycles against this file.
+        let _lock = crate::io::StateLock::acquire(&file_path)?;
 
         let contents = serde_json::to_string_pretty(self)?;
-        std::fs::write(&file_path, contents)?;
+        crate::io::write_atomic(&file_path, contents)?;
         Ok(())
     }
 
@@ -236,7 +235,11 @@ impl PackageHistory {
     }
 }
 
-/// Simple timestamp without pulling in chrono
+/// Current time as a sortable RFC 3339 UTC string.
+///
+/// Delegates to the shared [`crate::time::now_rfc3339`] helper; the previous
+/// hand-rolled implementation used an approximate 365-day year and 30-day month
+/// and produced incorrect dates.
 fn chrono_lite_now() -> String {
     crate::timestamp::now_utc()
 }

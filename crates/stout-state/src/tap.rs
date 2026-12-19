@@ -60,12 +60,11 @@ impl TapManager {
     pub fn save(&self, paths: &Paths) -> Result<()> {
         let taps_file = paths.stout_dir.join("taps.toml");
 
-        if let Some(parent) = taps_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        // Serialise concurrent writers against this file.
+        let _lock = crate::io::StateLock::acquire(&taps_file)?;
 
         let contents = toml::to_string_pretty(self)?;
-        std::fs::write(&taps_file, contents)?;
+        crate::io::write_atomic(&taps_file, contents)?;
         Ok(())
     }
 

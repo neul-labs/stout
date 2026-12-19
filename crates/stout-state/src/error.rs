@@ -16,6 +16,9 @@ pub enum Error {
     #[error("JSON parse error: {0}")]
     JsonParse(#[from] serde_json::Error),
 
+    #[error("state file is locked by another process: {0}")]
+    LockBusy(String),
+
     #[error("Config not found: {0}")]
     ConfigNotFound(String),
 

@@ -10,6 +10,99 @@ use std::process::Command;
 use stout_index::Cask;
 use tracing::{debug, warn};
 
+/// Detect Homebrew prefix (same logic as stout-state)
+fn homebrew_prefix() -> PathBuf {
+    for p in ["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"] {
+        let path = Path::new(p);
+        if path.join("Caskroom").exists() || path.join("bin/brew").exists() {
+            return PathBuf::from(p);
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return PathBuf::from("/opt/homebrew");
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        return PathBuf::from("/usr/local");
+    }
+}
+
+/// Expand `$HOMEBREW_PREFIX` / `${HOMEBREW_PREFIX}` / `#{HOMEBREW_PREFIX}` and `$HOME`
+fn expand_vars(s: &str, prefix: &Path) -> String {
+    let mut out = s.to_string();
+    let prefix_str = prefix.to_string_lossy().to_string();
+    for pat in ["$HOMEBREW_PREFIX", "${HOMEBREW_PREFIX}", "#{HOMEBREW_PREFIX}"] {
+        out = out.replace(pat, &prefix_str);
+    }
+    if out.contains("$HOME") || out.contains("${HOME}") || out.contains("#{HOME}") {
+        if let Some(home) = dirs::home_dir() {
+            let home_str = home.to_string_lossy().to_string();
+            for pat in ["$HOME", "${HOME}", "#{HOME}"] {
+                out = out.replace(pat, &home_str);
+            }
+        }
+    }
+    out = out.replace("#{appdir}", "/Applications");
+    // staged_path is the extraction dir — empty for expanded targets
+    out = out.replace("#{staged_path}", "");
+    // Clean double slashes
+    while out.contains("//") {
+        out = out.replace("//", "/");
+    }
+    out
+}
+
+fn extract_target_from_stanza(
+    stanza: &Option<Vec<serde_json::Value>>,
+) -> Option<String> {
+    let vals = stanza.as_ref()?;
+    for v in vals {
+        if let Some(obj) = v.as_object() {
+            if let Some(t) = obj.get("target").and_then(|x| x.as_str()) {
+                return Some(t.to_string());
+            }
+        }
+        // Also handle case where stanza is array of strings? not needed
+    }
+    None
+}
+
+/// Infer the generic artifact target from binary sources that share a common
+/// prefix like `$HOMEBREW_PREFIX/share/.../latest/bin/X`.
+fn infer_share_target(cask: &Cask, prefix: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for artifact in &cask.artifacts {
+        if artifact.artifact_type != "binary" {
+            continue;
+        }
+        if let Some(src) = &artifact.source {
+            if src.contains("share/") || src.contains("/share") {
+                let expanded = expand_vars(src, prefix);
+                let p = PathBuf::from(&expanded);
+                // Expect pattern .../bin/<file> → target is grandparent of bin
+                if let Some(parent) = p.parent() {
+                    if parent.file_name().map(|n| n == "bin").unwrap_or(false) {
+                        if let Some(grand) = parent.parent() {
+                            candidates.push(grand.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    // Check all candidates agree; otherwise pick first
+    let first = &candidates[0];
+    if candidates.iter().all(|c| c == first) {
+        return Some(first.clone());
+    }
+    // Fallback: longest common prefix among candidates (parent dirs)
+    Some(first.clone())
+}
+
 /// RAII guard for temporary directory cleanup
 struct TempDirGuard(PathBuf);
 
@@ -273,91 +366,334 @@ fn install_cask_artifacts(
         .clone()
         .unwrap_or_else(|| PathBuf::from("/Applications"));
     let bindir = PathBuf::from("/opt/homebrew/bin");
+    let prefix = homebrew_prefix();
 
     let mut last_installed: Option<PathBuf> = None;
+    let mut generic_install_path: Option<PathBuf> = None;
 
-    // Process each artifact from cask metadata
+    // Phase 1: handle generic artifacts (artifact, suite, font, etc.) before binaries.
+    // These move files/dirs from the extracted archive to their final locations
+    // (typically under $HOMEBREW_PREFIX/share/...). Binaries often point inside
+    // those moved locations, so this must happen first.
     for artifact in &cask.artifacts {
         match artifact.artifact_type.as_str() {
-            "app" => {
-                // Install .app bundle
+            "artifact" | "suite" => {
                 if let Some(source) = &artifact.source {
-                    let app_path = extracted_dir.join(source);
-                    if app_path.exists() {
-                        let app_name = app_path.file_name().unwrap().to_string_lossy().to_string();
-                        let dest = appdir.join(&app_name);
-
-                        // Remove existing if force
-                        if dest.exists() && options.force {
-                            debug!("Removing existing {}", dest.display());
-                            std::fs::remove_dir_all(&dest)?;
-                        }
-
-                        if dest.exists() && !options.force {
-                            debug!("{} already exists, skipping", dest.display());
-                        } else {
-                            debug!("Installing {} to {}", app_name, appdir.display());
-                            copy_dir_all(&app_path, &dest)?;
-                            remove_quarantine(&dest)?;
-                        }
-                        last_installed = Some(dest);
+                    let src_path = extracted_dir.join(source);
+                    if !src_path.exists() {
+                        debug!("Generic artifact source not found: {}", src_path.display());
+                        continue;
                     }
+                    // Resolve target path from stanza if present
+                    let target_str = extract_target_from_stanza(&artifact.stanza)
+                        .or_else(|| {
+                            // Fallback: infer from binary common prefix for casks like
+                            // android-commandlinetools where the index omits artifact data
+                            infer_share_target(cask, &prefix).map(|p| p.to_string_lossy().to_string())
+                        });
+                    let target_str = match target_str {
+                        Some(t) => t,
+                        None => {
+                            debug!("No target for generic artifact {}", source);
+                            continue;
+                        }
+                    };
+                    let expanded = expand_vars(&target_str, &prefix);
+                    let dest = PathBuf::from(&expanded);
+
+                    // If dest is the target directory itself (e.g. .../latest), move src there
+                    // Create parent dirs
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    if dest.exists() {
+                        if options.force {
+                            debug!("Removing existing {}", dest.display());
+                            if dest.is_dir() {
+                                std::fs::remove_dir_all(&dest)?;
+                            } else {
+                                std::fs::remove_file(&dest)?;
+                            }
+                        } else {
+                            debug!("{} already exists, skipping", dest.display());
+                            last_installed = Some(dest.clone());
+                            continue;
+                        }
+                    }
+                    debug!("Installing generic artifact {} -> {}", src_path.display(), dest.display());
+                    if src_path.is_dir() {
+                        copy_dir_all(&src_path, &dest)?;
+                    } else {
+                        if let Some(parent) = dest.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::copy(&src_path, &dest)?;
+                    }
+                    remove_quarantine(&dest)?;
+                    last_installed = Some(dest.clone());
+                    generic_install_path = Some(dest);
                 }
             }
-            "binary" => {
-                // Install binary to /opt/homebrew/bin
+            "font" => {
                 if let Some(source) = &artifact.source {
-                    // Source paths from the Homebrew cask index often carry a full
-                    // Caskroom-style prefix:
-                    //   $HOMEBREW_PREFIX/Caskroom/<token>/<version>/<archive-relative-path>
-                    // Strip everything up through "<token>/<version>/" to get the path
-                    // that actually exists inside the extracted archive.
-                    let relative = strip_cask_source_prefix(source, &cask.token, &cask.version);
-                    let binary_path = extracted_dir.join(relative);
-                    if binary_path.exists() {
-                        let binary_name = binary_path
-                            .file_name()
-                            .unwrap()
-                            .to_string_lossy()
-                            .to_string();
-                        let dest = bindir.join(&binary_name);
-
-                        // Remove existing if force
-                        if dest.exists() && options.force {
-                            std::fs::remove_file(&dest)?;
+                    let src_path = extracted_dir.join(source);
+                    if !src_path.exists() {
+                        // Search recursively for font file
+                        if let Some(found) = find_file_recursive(extracted_dir, source)? {
+                            let font_dir = dirs::home_dir()
+                                .unwrap_or_else(|| PathBuf::from("~"))
+                                .join("Library/Fonts");
+                            std::fs::create_dir_all(&font_dir)?;
+                            let dest = font_dir.join(found.file_name().unwrap());
+                            if dest.exists() && options.force {
+                                std::fs::remove_file(&dest)?;
+                            }
+                            if !dest.exists() {
+                                std::fs::copy(&found, &dest)?;
+                            }
+                            last_installed = Some(dest);
                         }
-
-                        if dest.exists() {
-                            debug!("{} already exists, skipping", dest.display());
-                        } else {
-                            debug!("Installing binary {} to {}", binary_name, bindir.display());
-                            std::fs::copy(&binary_path, &dest)?;
-
-                            // Make executable
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                std::fs::set_permissions(
-                                    &dest,
-                                    std::fs::Permissions::from_mode(0o755),
-                                )?;
+                        continue;
+                    }
+                    let font_dir = dirs::home_dir()
+                        .unwrap_or_else(|| PathBuf::from("~"))
+                        .join("Library/Fonts");
+                    std::fs::create_dir_all(&font_dir)?;
+                    let dest = font_dir.join(src_path.file_name().unwrap());
+                    if dest.exists() && options.force {
+                        std::fs::remove_file(&dest)?;
+                    }
+                    if dest.exists() {
+                        debug!("{} already exists, skipping", dest.display());
+                    } else {
+                        debug!("Installing font {} to {}", source, font_dir.display());
+                        std::fs::copy(&src_path, &dest)?;
+                    }
+                    last_installed = Some(dest);
+                }
+            }
+            "prefpane" | "qlplugin" | "mdimporter" | "dictionary" | "colorpicker"
+            | "input_method" | "internet_plugin" | "audio_unit_plugin" | "vst_plugin"
+            | "vst3_plugin" | "screen_saver" | "service" | "keyboard_layout" => {
+                if let Some(source) = &artifact.source {
+                    let src_path = extracted_dir.join(source);
+                    if !src_path.exists() {
+                        continue;
+                    }
+                    // Generic fallback: move to appropriate system location.
+                    // Use Homebrew's default destinations where possible.
+                    let dest_base: Option<PathBuf> = match artifact.artifact_type.as_str() {
+                        "prefpane" => dirs::home_dir().map(|h| h.join("Library/PreferencePanes")),
+                        "qlplugin" => dirs::home_dir().map(|h| h.join("Library/QuickLook")),
+                        "mdimporter" => dirs::home_dir().map(|h| h.join("Library/Spotlight")),
+                        "dictionary" => dirs::home_dir().map(|h| h.join("Library/Dictionaries")),
+                        "screen_saver" => dirs::home_dir().map(|h| h.join("Library/Screen Savers")),
+                        "colorpicker" => dirs::home_dir().map(|h| h.join("Library/ColorPickers")),
+                        _ => None,
+                    };
+                    if let Some(base) = dest_base {
+                        std::fs::create_dir_all(&base)?;
+                        let dest = base.join(src_path.file_name().unwrap());
+                        if dest.exists() && options.force {
+                            if dest.is_dir() {
+                                std::fs::remove_dir_all(&dest)?;
+                            } else {
+                                std::fs::remove_file(&dest)?;
                             }
                         }
+                        if src_path.is_dir() {
+                            copy_dir_all(&src_path, &dest)?;
+                        } else {
+                            std::fs::copy(&src_path, &dest)?;
+                        }
                         last_installed = Some(dest);
+                        continue;
+                    }
+                    // Unknown generic type — treat like artifact with inferred share
+                    debug!("Generic artifact type {} source {}", artifact.artifact_type, source);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Phase 1b: fallback for casks where generic artifact metadata is missing
+    // (e.g. android-commandlinetools index omits artifact stanza). If we still
+    // haven't installed anything and the cask has share-targeted binaries, infer
+    // the artifact target and move the top-level directory.
+    if last_installed.is_none() {
+        if let Some(share_target) = infer_share_target(cask, &prefix) {
+            let entries: Vec<_> = std::fs::read_dir(extracted_dir)
+                .map(|rd| rd.filter_map(|e| e.ok()).collect())
+                .unwrap_or_default();
+            // Filter to real dirs/files, skip resource forks
+            let candidates: Vec<_> = entries
+                .iter()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .get(0..2)
+                        .map(|s| s != "._")
+                        .unwrap_or(true)
+                })
+                .collect();
+            // The artifact source is typically the single top-level dir in the zip
+            let src_opt: Option<PathBuf> = if candidates.len() == 1 && candidates[0].path().is_dir() {
+                Some(candidates[0].path())
+            } else {
+                // Try to find a dir matching the last component of a binary-expanded path
+                // e.g. for android-commandlinetools, binaries point to .../latest/bin/X,
+                // the top-level dir is "cmdline-tools" which after move becomes "latest"
+                candidates
+                    .iter()
+                    .find(|e| e.path().is_dir())
+                    .map(|e| e.path())
+            };
+            if let Some(src_path) = src_opt {
+                if src_path.exists() && !share_target.exists() {
+                    // Destination for android-commandlinetools is .../latest; src is .../cmdline-tools
+                    // Copy src dir to share_target
+                    debug!(
+                        "Fallback: moving generic dir {} -> {}",
+                        src_path.display(),
+                        share_target.display()
+                    );
+                    if let Some(parent) = share_target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    if src_path.is_dir() {
+                        copy_dir_all(&src_path, &share_target)?;
+                    } else {
+                        std::fs::copy(&src_path, &share_target)?;
+                    }
+                    remove_quarantine(&share_target)?;
+                    last_installed = Some(share_target.clone());
+                    generic_install_path = Some(share_target);
+                } else if share_target.exists() {
+                    last_installed = Some(share_target.clone());
+                    generic_install_path = Some(share_target);
+                }
+            }
+        }
+    }
+
+    // Phase 2: handle app bundles
+    for artifact in &cask.artifacts {
+        if artifact.artifact_type != "app" {
+            continue;
+        }
+        if let Some(source) = &artifact.source {
+            let app_path = extracted_dir.join(source);
+            if app_path.exists() {
+                let app_name = app_path.file_name().unwrap().to_string_lossy().to_string();
+                let dest = appdir.join(&app_name);
+
+                // Remove existing if force
+                if dest.exists() && options.force {
+                    debug!("Removing existing {}", dest.display());
+                    std::fs::remove_dir_all(&dest)?;
+                }
+
+                if dest.exists() && !options.force {
+                    debug!("{} already exists, skipping", dest.display());
+                } else {
+                    debug!("Installing {} to {}", app_name, appdir.display());
+                    copy_dir_all(&app_path, &dest)?;
+                    remove_quarantine(&dest)?;
+                }
+                last_installed = Some(dest);
+            }
+        }
+    }
+
+    // Phase 3: handle binaries (after generic artifacts have been moved)
+    for artifact in &cask.artifacts {
+        if artifact.artifact_type != "binary" {
+            continue;
+        }
+        if let Some(source) = &artifact.source {
+            // Try 1: expanded $HOMEBREW_PREFIX path (share or staged after move)
+            let expanded_str = expand_vars(source, &prefix);
+            let expanded_path = PathBuf::from(&expanded_str);
+            let mut binary_path: Option<PathBuf> = None;
+
+            if expanded_path.is_absolute() && expanded_path.exists() {
+                binary_path = Some(expanded_path);
+            } else {
+                // Try 2: Caskroom-style stripped prefix → archive-relative
+                let relative = strip_cask_source_prefix(source, &cask.token, &cask.version);
+                let candidate = extracted_dir.join(relative);
+                if candidate.exists() {
+                    binary_path = Some(candidate);
+                } else {
+                    // Try 3: treat source as archive-relative directly (handles staged_path stripped)
+                    let candidate2 = extracted_dir.join(source.trim_start_matches('/'));
+                    if candidate2.exists() {
+                        binary_path = Some(candidate2);
+                    } else {
+                        // Try 4: expand_vars result may be inside extracted_dir after stripping prefix
+                        // e.g. "$HOMEBREW_PREFIX/share/..." trimmed after prefix
+                        let rel_from_prefix = expanded_str
+                            .trim_start_matches(&prefix.to_string_lossy().to_string())
+                            .trim_start_matches('/');
+                        let candidate3 = extracted_dir.join(rel_from_prefix);
+                        if candidate3.exists() {
+                            binary_path = Some(candidate3);
+                        } else {
+                            // Try 5: search for binary by name anywhere in extracted_dir or share target
+                            if let Some(share_target) = infer_share_target(cask, &prefix) {
+                                if share_target.exists() {
+                                    let name = Path::new(source).file_name().unwrap_or_default();
+                                    if let Some(found) = find_file_recursive(&share_target, &name.to_string_lossy())? {
+                                        binary_path = Some(found);
+                                    }
+                                }
+                            }
+                            if binary_path.is_none() {
+                                let name = Path::new(source).file_name().unwrap_or_default().to_string_lossy().to_string();
+                                if let Some(found) = find_file_recursive(extracted_dir, &name)? {
+                                    binary_path = Some(found);
+                                }
+                            }
+                        }
                     }
                 }
             }
-            "pkg" => {
-                // PKG artifacts are handled separately via install_from_pkg
-                // This shouldn't normally be reached for ZIP containers
-            }
-            "zap" | "uninstall" | "postflight" | "preflight" => {
-                // Skip non-install artifacts
-                continue;
-            }
-            _ => {
-                // Unknown artifact type - try to find .app as fallback
-                debug!("Unknown artifact type: {}", artifact.artifact_type);
+
+            if let Some(bin_path) = binary_path {
+                if bin_path.exists() {
+                    let binary_name = bin_path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string();
+                    let dest = bindir.join(&binary_name);
+
+                    // Remove existing if force
+                    if dest.exists() && options.force {
+                        std::fs::remove_file(&dest)?;
+                    }
+
+                    if dest.exists() {
+                        debug!("{} already exists, skipping", dest.display());
+                    } else {
+                        // Ensure bindir exists (may not exist on clean installs)
+                        let _ = std::fs::create_dir_all(&bindir);
+                        debug!("Installing binary {} to {}", binary_name, bindir.display());
+                        std::fs::copy(&bin_path, &dest)?;
+
+                        // Make executable
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            std::fs::set_permissions(
+                                &dest,
+                                std::fs::Permissions::from_mode(0o755),
+                            )?;
+                        }
+                    }
+                    last_installed = Some(dest);
+                }
             }
         }
     }
@@ -384,6 +720,12 @@ fn install_cask_artifacts(
                 last_installed = Some(dest);
             }
         }
+    }
+
+    // Prefer generic artifact target as the primary install path (e.g. share dir)
+    // for casks that have both a generic artifact and binaries.
+    if let Some(generic) = generic_install_path {
+        return Ok(generic);
     }
 
     last_installed.ok_or_else(|| {
@@ -705,4 +1047,16 @@ fn strip_cask_source_prefix<'a>(source: &'a str, token: &str, version: &str) -> 
         return &source[pos + marker.len()..];
     }
     source
+}
+
+/// Recursively find a file by name somewhere under `dir`
+fn find_file_recursive(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+    for entry in walkdir::WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if entry.file_type().is_file() {
+            if entry.file_name().to_string_lossy() == name {
+                return Ok(Some(entry.path().to_path_buf()));
+            }
+        }
+    }
+    Ok(None)
 }

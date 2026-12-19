@@ -7,15 +7,31 @@
 //! - Lockfile support (stout.lock)
 //! - Package history tracking (history.json)
 //! - Directory paths and defaults
+//!
+//! ## Shared helpers
+//!
+//! Two cross-cutting helpers are exposed for use by CLI and sibling crates so
+//! that persisted state stays crash-safe and correctly timestamped:
+//!
+//! - [`write_atomic`] writes a state file via a same-directory temp file +
+//!   rename, and [`StateLock`] provides a dependency-free advisory lock for
+//!   serialising read-modify-write cycles. Every state file written by this
+//!   crate already goes through both.
+//! - [`now_rfc3339`] / [`now_timestamp`] produce a correct, lexicographically
+//!   sortable RFC 3339 UTC timestamp (use these instead of hand-rolled epoch
+//!   arithmetic).
 
 mod config;
 mod error;
 mod history;
 mod installed;
+mod io;
 mod lockfile;
 mod paths;
 mod tap;
 pub mod timestamp;
+mod time;
+mod version;
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +40,9 @@ pub use config::{Config, SyncConfig};
 pub use error::{Error, Result};
 pub use history::{HistoryAction, HistoryEntry, PackageHistory};
 pub use installed::{InstalledPackage, InstalledPackages};
+pub use io::{write_atomic, StateLock, DEFAULT_LOCK_TIMEOUT, STALE_LOCK_AGE};
 pub use lockfile::{LockedPackage, Lockfile};
 pub use paths::Paths;
 pub use tap::{Tap, TapManager};
+pub use time::{now_rfc3339, now_timestamp, now_unix_secs, rfc3339_from_unix};
+pub use version::{bare_version, split_version_revision, version_string};
