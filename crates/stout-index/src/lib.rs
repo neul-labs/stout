@@ -14,6 +14,7 @@ mod delta;
 mod error;
 mod formula;
 mod query;
+mod ruby_cask;
 mod ruby_formula;
 mod schema;
 mod signature;
@@ -28,6 +29,7 @@ pub use delta::{DeltaManifest, DeltaSync, SyncMetadata, SyncStats, UpdateStatus}
 pub use error::{Error, Result};
 pub use formula::{Bottle, Dependency, DependencyType, Dependent, Formula, FormulaInfo};
 pub use query::Query;
+pub use ruby_cask::parse_ruby_cask;
 pub use ruby_formula::parse_ruby_formula;
 pub use signature::{
     compute_file_sha256, compute_sha256, SignatureVerifier, SignedManifest, TrustedKeys,

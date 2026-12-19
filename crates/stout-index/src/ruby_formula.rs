@@ -78,7 +78,7 @@ pub fn parse_ruby_formula(content: &str, tap: &str, name: &str) -> Result<Formul
 
 /// Remove content inside `do ... end` blocks and `def ... end` methods
 /// to avoid matching fields inside install/test/etc. methods.
-fn strip_block_bodies(content: &str) -> String {
+pub(crate) fn strip_block_bodies(content: &str) -> String {
     let mut result = String::new();
     let mut depth = 0i32;
     let mut i = 0;
@@ -147,7 +147,7 @@ fn is_word_boundary(c: u8) -> bool {
 }
 
 /// Extract a quoted string value for a given key, e.g. `key "value"`.
-fn extract_quoted(content: &str, key: &str) -> Option<String> {
+pub(crate) fn extract_quoted(content: &str, key: &str) -> Option<String> {
     let pattern = format!(r#"{} "#, key);
     let mut search_start = 0;
     loop {
@@ -315,7 +315,7 @@ fn extract_bottles(content: &str, _name: &str) -> HashMap<String, Bottle> {
 }
 
 /// Find the position of the `end` matching a `do` block, starting from pos 0.
-fn find_matching_end(content: &str) -> Option<usize> {
+pub(crate) fn find_matching_end(content: &str) -> Option<usize> {
     let mut depth = 1i32; // start at 1 since we're inside the block
     let mut i = 0;
     let bytes = content.as_bytes();

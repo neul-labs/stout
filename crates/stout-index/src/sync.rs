@@ -39,7 +39,9 @@ pub fn validate_cask_token(token: &str) -> Result<()> {
             "cask token cannot be empty".to_string(),
         ));
     }
-    if token.contains("..") || token.contains('/') || token.contains('\0') {
+    // Reject path traversal and null characters, but allow slashes for
+    // tap-qualified cask names (e.g., user/tap/cask).
+    if token.contains("..") || token.contains('\0') {
         return Err(Error::InvalidInput(format!(
             "cask token '{}' contains invalid characters for file path",
             token
@@ -684,8 +686,19 @@ impl IndexSync {
     /// Fetch a cask's full JSON data
     ///
     /// Tries the stout-index first, then falls back to Homebrew's official API
-    /// if the cask is not found in the index.
+    /// if the cask is not found in the index. Tap-qualified names
+    /// (`user/tap/cask`) are fetched directly from the tap's GitHub repo.
     pub async fn fetch_cask(&self, token: &str) -> Result<Cask> {
+        // Check if this is a tap cask (format: user/tap/cask)
+        let parts: Vec<&str> = token.split('/').collect();
+        if parts.len() == 3 {
+            debug!("Fetching tap cask: {}", token);
+            let tap_user = parts[0];
+            let tap_repo = parts[1];
+            let cask_name = parts[2];
+            return self.fetch_tap_cask(tap_user, tap_repo, cask_name).await;
+        }
+
         // Try stout-index first
         match self.fetch_cask_from_index(token).await {
             Ok(cask) => Ok(cask),
@@ -761,7 +774,9 @@ impl IndexSync {
         // Validate cask token to prevent path traversal
         validate_cask_token(token)?;
 
-        let cache_path = self.cache_dir.join("casks").join(format!("{}.json", token));
+        // Convert slashes to dashes for safe cache filenames (tap casks: user/tap/cask → user-tap-cask)
+        let safe_token = token.replace('/', "-");
+        let cache_path = self.cache_dir.join("casks").join(format!("{}.json", safe_token));
 
         // Check cache
         if let Some(hash) = expected_hash {
@@ -789,6 +804,55 @@ impl IndexSync {
         std::fs::write(&cache_path, &json)?;
 
         Ok(cask)
+    }
+
+    /// Fetch a cask from a third-party tap by downloading and parsing
+    /// its Ruby cask file from GitHub.
+    pub async fn fetch_tap_cask(
+        &self,
+        tap_user: &str,
+        tap_repo: &str,
+        name: &str,
+    ) -> Result<Cask> {
+        // Validate cask name to prevent path traversal
+        validate_package_name(name)?;
+
+        // Try different repository naming conventions and branches
+        // Homebrew taps use the convention: user/homebrew-repo
+        // But some taps may use user/repo directly
+        let repo_patterns = vec![
+            format!("homebrew-{}", tap_repo), // Standard: homebrew-repo
+            tap_repo.to_string(),             // Fallback: repo directly
+        ];
+
+        // Casks live in a `Casks` directory (rarely `HomebrewCasks`)
+        let dir_names = vec!["Casks", "HomebrewCasks"];
+
+        for repo_name in &repo_patterns {
+            for branch in &["main", "master"] {
+                for dir_name in &dir_names {
+                    let url = format!(
+                        "https://raw.githubusercontent.com/{}/{}/{}/{}/{}.rb",
+                        tap_user, repo_name, branch, dir_name, name
+                    );
+
+                    debug!("Trying to fetch tap cask from {}", url);
+
+                    let response = self.client.get(&url).send().await?;
+
+                    if response.status().is_success() {
+                        let content = response.text().await?;
+                        let tap_name = format!("{}/{}", tap_user, tap_repo);
+                        return crate::ruby_cask::parse_ruby_cask(&content, &tap_name, name);
+                    }
+                }
+            }
+        }
+
+        Err(Error::CaskNotFound(format!(
+            "{}/{} cask '{}' not found on GitHub",
+            tap_user, tap_repo, name
+        )))
     }
 
     /// Validate that a tap's GitHub repository exists.
