@@ -199,12 +199,16 @@ fn add_directory_to_tar<W: Write>(
     Ok(count)
 }
 
-/// Get the file mode from metadata
+/// Get the file mode from metadata.
+///
+/// Only permission bits are recorded. Setuid/setgid/sticky bits must never be
+/// embedded in a bottle: consumers that extract with elevated privileges would
+/// otherwise create privileged files.
 fn get_mode(metadata: &std::fs::Metadata) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode()
+        metadata.permissions().mode() & 0o777
     }
     #[cfg(not(unix))]
     {

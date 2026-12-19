@@ -3,14 +3,15 @@
 use crate::error::{Error, Result};
 use crate::manifest::MirrorManifest;
 use axum::{
-    extract::State,
+    extract::{Request, State},
     http::StatusCode,
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
     Router,
 };
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tower_http::services::ServeDir;
 use tracing::{info, warn};
@@ -47,6 +48,8 @@ impl Default for ServeConfig {
 /// Shared state for the server
 struct ServerState {
     manifest: MirrorManifest,
+    /// Canonical mirror root, used to reject symlink escapes.
+    root: PathBuf,
 }
 
 /// Serve a mirror via HTTP
@@ -59,12 +62,20 @@ pub async fn serve_mirror(config: ServeConfig) -> Result<()> {
 
     let manifest = MirrorManifest::load(&manifest_path)?;
 
+    let root = std::fs::canonicalize(&config.mirror_path).map_err(|e| {
+        Error::Server(format!(
+            "failed to resolve mirror path {}: {}",
+            config.mirror_path.display(),
+            e
+        ))
+    })?;
+
     info!(
         "Serving mirror with {} formulas, {} casks",
         manifest.formulas.count, manifest.casks.count
     );
 
-    let state = Arc::new(ServerState { manifest });
+    let state = Arc::new(ServerState { manifest, root });
 
     // Build router
     let app = Router::new()
@@ -73,6 +84,13 @@ pub async fn serve_mirror(config: ServeConfig) -> Result<()> {
         .route("/api/v1/health", get(health_check))
         // Static file serving for the mirror content
         .nest_service("/", ServeDir::new(&config.mirror_path))
+        // `ServeDir` follows symlinks and serves dotfiles. Guard every static
+        // request by resolving it for real and requiring it to stay inside
+        // the mirror root.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard_static_files,
+        ))
         .with_state(state);
 
     // Parse bind address
@@ -116,4 +134,97 @@ async fn get_manifest(State(state): State<Arc<ServerState>>) -> Response {
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
         }
     }
+}
+
+/// Reject static requests that resolve outside the mirror root or touch
+/// dotfiles. `ServeDir` only performs lexical path validation and follows
+/// symlinks, so a symlink inside the mirror could otherwise publish
+/// `~/.ssh/id_ed25519` or `/etc/passwd`.
+async fn guard_static_files(
+    State(state): State<Arc<ServerState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    if path.starts_with("/api/") {
+        return next.run(req).await;
+    }
+
+    let decoded = percent_decode(path);
+    if decoded.contains('\0') {
+        return not_found();
+    }
+
+    let mut target = state.root.clone();
+    for component in Path::new(decoded.trim_start_matches('/')).components() {
+        match component {
+            Component::Normal(name) => {
+                let name = name.to_string_lossy();
+                if name.starts_with('.') {
+                    return not_found();
+                }
+                target.push(name.as_ref());
+            }
+            Component::CurDir => {}
+            // ParentDir / RootDir / Prefix are never legitimate here.
+            _ => return not_found(),
+        }
+    }
+
+    match std::fs::canonicalize(&target) {
+        Ok(real) if real.starts_with(&state.root) => next.run(req).await,
+        Ok(_) => not_found(),
+        Err(_) => {
+            // Missing path: let ServeDir answer 404, but only when the
+            // deepest existing ancestor is still inside the mirror root.
+            if existing_ancestor(&target).starts_with(&state.root) {
+                next.run(req).await
+            } else {
+                not_found()
+            }
+        }
+    }
+}
+
+fn not_found() -> Response {
+    StatusCode::NOT_FOUND.into_response()
+}
+
+fn existing_ancestor(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&current) {
+            return real;
+        }
+        if !current.pop() {
+            return PathBuf::from("/");
+        }
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

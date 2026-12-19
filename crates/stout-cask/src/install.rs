@@ -358,9 +358,24 @@ fn remove_path_safely(path: &Path, prefix: &Path) -> Result<()> {
     // Refuse to remove a root itself or anything outside the allow-list. This
     // prevents a placeholder such as `/Applications` stored as an artifact
     // path from wiping an entire system directory.
-    let allowed = removal_roots(prefix)
-        .iter()
-        .any(|root| path.starts_with(root) && path != root.as_path());
+    //
+    // Resolve the parent for real: a symlinked ancestor could otherwise make a
+    // dangerous target appear to live under an allowlisted root. The final
+    // component is deliberately not followed, so a symlink artifact removes the
+    // link itself rather than its target.
+    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+    let parent_real =
+        std::fs::canonicalize(parent).unwrap_or_else(|_| crate::normalize_lexical(parent));
+    let Some(name) = path.file_name() else {
+        warn!("Refusing to remove path without a name: {}", path.display());
+        return Ok(());
+    };
+    let candidate = parent_real.join(name);
+    let allowed = removal_roots(prefix).iter().any(|root| {
+        let root_real =
+            std::fs::canonicalize(root).unwrap_or_else(|_| crate::normalize_lexical(root));
+        candidate.starts_with(&root_real) && candidate != root_real
+    });
     if !allowed {
         warn!(
             "Refusing to remove {} - outside managed locations",

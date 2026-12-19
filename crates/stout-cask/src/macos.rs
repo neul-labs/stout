@@ -92,15 +92,32 @@ fn confine_dest(dest: &Path, allowed: &[PathBuf]) -> Result<()> {
             dest.display()
         )));
     }
+    // Resolve the parent for real: a symlinked ancestor could otherwise make a
+    // path outside the allowlist appear to be inside it.
+    let parent = dest.parent().unwrap_or_else(|| Path::new("/"));
+    let parent_real =
+        std::fs::canonicalize(parent).unwrap_or_else(|_| crate::normalize_lexical(parent));
+    let Some(name) = dest.file_name() else {
+        return Err(Error::InvalidInput(format!(
+            "refusing path without a name: {}",
+            dest.display()
+        )));
+    };
+    let candidate = parent_real.join(name);
+
     // Never treat an allowlisted root itself as a removable/copyable target:
     // a cask `target` stanza of `/Applications` must not delete the directory.
-    if allowed.iter().any(|r| dest == r.as_path()) {
+    let roots: Vec<PathBuf> = allowed
+        .iter()
+        .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| crate::normalize_lexical(root)))
+        .collect();
+    if roots.contains(&candidate) {
         return Err(Error::InvalidInput(format!(
             "refusing to operate on allowlist root itself: {}",
             dest.display()
         )));
     }
-    if !allowed.iter().any(|r| is_within(dest, r)) {
+    if !roots.iter().any(|root| candidate.starts_with(root)) {
         return Err(Error::InvalidInput(format!(
             "refusing to install outside allowed directories: {}",
             dest.display()
@@ -1119,21 +1136,16 @@ fn install_from_archive_sync(
     debug!("Extracting archive for {}...", token);
 
     if artifact_type == ArtifactType::TarGz {
-        // In-process extraction with the `tar` crate. `Archive::unpack`
-        // sanitizes member paths, and we additionally verify the resulting
-        // tree for escaping symlinks.
-        let file = std::fs::File::open(archive_path)?;
-        let decoder = flate2::read::GzDecoder::new(file);
-        let mut archive = tar::Archive::new(decoder);
-        archive
-            .unpack(&temp_dir)
-            .map_err(|e| Error::InstallFailed(format!("Extract failed: {}", e)))?;
+        // In-process, symlink-aware extraction (see
+        // `extract_tar_gz_safely`); `Archive::unpack` alone does not validate
+        // symlink targets.
+        crate::extract_tar_gz_safely(archive_path, &temp_dir)?;
         verify_extracted_tree(&temp_dir)?;
     } else {
         // tar.bz2: validate member names before extracting, then verify the
         // extracted tree afterwards.
         validate_archive_members("tar", &["-tf"], archive_path, &temp_dir)?;
-        let output = Command::new("tar")
+        let output = stout_util::tool_command("tar")
             .args(["-xf"])
             .arg(archive_path)
             .args(["-C"])

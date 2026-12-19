@@ -62,6 +62,17 @@ pub async fn download_cask_artifact(
     // Shared download stack: streaming, size cap, checksum verification,
     // truncation detection, atomic publish, and retry/backoff on transient
     // failures (the cask path previously had none of the retry behaviour).
+    // An empty hash is malformed metadata, not "no checksum": refuse it
+    // rather than silently downloading an unverified artifact.
+    let expected_sha256 = match expected_sha256 {
+        Some("") => {
+            return Err(Error::InstallFailed(format!(
+                "cask '{token}' has an empty sha256; refusing unverified download"
+            )))
+        }
+        other => other.filter(|s| *s != "no_check"),
+    };
+
     let downloader = stout_fetch::FileDownloader::new()?;
     let progress = stout_fetch::ProgressReporter::new();
     downloader
@@ -69,7 +80,7 @@ pub async fn download_cask_artifact(
             label: token,
             url,
             dest: &dest_path,
-            expected_sha256: expected_sha256.filter(|s| *s != "no_check"),
+            expected_sha256,
             max_bytes: MAX_CASK_DOWNLOAD_BYTES,
             progress: Some(&progress),
             bearer_token: None,

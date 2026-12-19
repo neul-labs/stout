@@ -110,9 +110,17 @@ pub async fn build_from_source(
         bail!("Refusing to build package with unsafe name '{}'", name);
     }
 
+    // A source tarball is executed by the build system, so it must be
+    // authenticated. Refuse to build if the formula does not pin a checksum.
+    let source_sha256 = source
+        .sha256
+        .clone()
+        .filter(|sha| !sha.is_empty())
+        .with_context(|| format!("Refusing to build {name} from source: formula has no sha256"))?;
+
     let config = BuildConfig {
         source_url: source.url.clone(),
-        sha256: source.sha256.clone().unwrap_or_default(),
+        sha256: source_sha256,
         name: name.to_string(),
         version: version.to_string(),
         revision,

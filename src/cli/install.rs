@@ -940,11 +940,13 @@ async fn install_formulas(
             let fresh_db =
                 Database::open(paths.index_db()).context("Failed to re-open index after update")?;
 
-            // Re-fetch the formula — the cached JSON may also be stale
-            let fresh_formula = sync
-                .fetch_formula(&step.name)
-                .await
-                .context(format!("Failed to re-fetch formula {}", step.name))?;
+            // Re-fetch the formula — the cached JSON may also be stale. Use
+            // the hash from the freshly re-opened signed index so a hostile
+            // mirror cannot substitute `bottle.url`/`bottle.sha256`.
+            let fresh_formula =
+                super::pipeline::fetch_indexed_formula(&fresh_db, &sync, &step.name)
+                    .await
+                    .context(format!("Failed to re-fetch formula {}", step.name))?;
 
             if version_string(&fresh_formula.version, fresh_formula.revision)
                 != fresh_db

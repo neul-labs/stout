@@ -342,8 +342,12 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
         for cask in casks_to_install {
             println!("  {} {}...", style("Installing").cyan(), cask.name);
 
-            // Fetch full cask data
-            let full_cask = match sync.fetch_cask_cached(&cask.name, None).await {
+            // Fetch full cask data, bound to the hash recorded in the index.
+            let expected_hash = db.get_cask(&cask.name)?.and_then(|info| info.json_hash);
+            let full_cask = match sync
+                .fetch_cask_cached(&cask.name, expected_hash.as_deref())
+                .await
+            {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!(

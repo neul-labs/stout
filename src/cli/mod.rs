@@ -195,7 +195,7 @@ define_commands! {
     /// Manage taps (custom formula repositories)
     Tap(tap) => "tap", true,
     /// Manage lockfiles for reproducible environments
-    Lock(lock) => "lock", false,
+    Lock(lock) => "lock", true,
     /// Manage background services
     Services(services) => "services", false,
     /// Check system health

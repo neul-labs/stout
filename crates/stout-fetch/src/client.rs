@@ -463,7 +463,15 @@ impl FileDownloader {
 
         let actual_sha256 = hex::encode(hasher.finalize());
         match req.expected_sha256 {
-            Some(expected) if !expected.is_empty() && expected != "no_check" => {
+            // An empty expected hash means the metadata was malformed. Never
+            // silently accept the body in that case.
+            Some("") => {
+                return Err(Error::DownloadFailed(format!(
+                    "{}: empty expected sha256",
+                    req.label
+                )))
+            }
+            Some(expected) if expected != "no_check" => {
                 if actual_sha256 != expected {
                     return Err(Error::ChecksumMismatch {
                         path: req.url.to_string(),

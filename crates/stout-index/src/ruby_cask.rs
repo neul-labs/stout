@@ -259,6 +259,11 @@ fn extract_cask_sha256(content: &str, arch: &str) -> Result<CaskSha256> {
             return Ok(CaskSha256::NoCheck);
         }
         if let Some(value) = symbol_value(trimmed, arch) {
+            if value.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "empty sha256 stanza: {trimmed}"
+                )));
+            }
             return Ok(CaskSha256::Hash(value));
         }
         // If the stanza is arch-specific, never fall back to the bare quoted
@@ -267,6 +272,11 @@ fn extract_cask_sha256(content: &str, arch: &str) -> Result<CaskSha256> {
         let arch_specific = trimmed.contains("arm:") || trimmed.contains("intel:");
         if !arch_specific {
             if let Some(value) = extract_quoted(trimmed, "sha256") {
+                if value.is_empty() {
+                    return Err(Error::InvalidInput(format!(
+                        "empty sha256 stanza: {trimmed}"
+                    )));
+                }
                 return Ok(CaskSha256::Hash(value));
             }
         }
