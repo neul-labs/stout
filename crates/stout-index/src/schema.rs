@@ -127,4 +127,8 @@ CREATE INDEX IF NOT EXISTS idx_cask_dependencies_dep ON cask_dependencies(dep_na
 /// Meta keys
 pub mod meta_keys {
     pub const VERSION: &str = "version";
+    /// `signed_at` of the manifest that produced this database (signed field).
+    pub const SIGNED_AT: &str = "signed_at";
+    /// `index_version` of the manifest that produced this database (signed field).
+    pub const INDEX_VERSION: &str = "index_version";
 }

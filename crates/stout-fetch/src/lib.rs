@@ -16,7 +16,7 @@ mod verify;
 mod tests;
 
 pub use cache::DownloadCache;
-pub use client::{BottleSpec, DownloadClient};
+pub use client::{BottleSpec, DownloadClient, FileDownload, FileDownloader};
 pub use error::{Error, Result};
 pub use progress::{DownloadProgress, ProgressReporter};
 pub use verify::verify_sha256;

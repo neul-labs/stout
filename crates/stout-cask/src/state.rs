@@ -23,6 +23,10 @@ pub struct InstalledArtifact {
     pub artifact_type: String,
     pub source: String,
     pub installed_path: PathBuf,
+    /// True when the path already existed and was left untouched (no `--force`).
+    /// Such paths must never be removed on uninstall: stout did not create them.
+    #[serde(default)]
+    pub preexisting: bool,
 }
 
 /// Collection of installed casks

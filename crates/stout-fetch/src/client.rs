@@ -9,7 +9,7 @@ use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{RwLock, Semaphore};
@@ -28,10 +28,17 @@ const MAX_DOWNLOAD_ATTEMPTS: u32 = 3;
 /// Whether an error is worth retrying.
 fn is_transient_error(error: &Error) -> bool {
     match error {
-        Error::Http(e) => e.is_timeout() || e.is_connect() || e.is_request() || e.is_body(),
+        // `is_decode()` covers a body cut short by the server (reqwest wraps
+        // the underlying `Body` error in a `Decode` error).
+        Error::Http(e) => {
+            e.is_timeout() || e.is_connect() || e.is_request() || e.is_body() || e.is_decode()
+        }
         Error::Io(_) => true,
         Error::DownloadFailed(msg) => {
-            msg.contains("HTTP 5") || msg.contains("timed out") || msg.contains("connection")
+            msg.contains("HTTP 5")
+                || msg.contains("timed out")
+                || msg.contains("connection")
+                || msg.contains("truncated")
         }
         _ => false,
     }
@@ -196,185 +203,51 @@ impl DownloadClient {
                 .remove_bottle(name, version, platform, revision)?;
         }
 
-        let mut last_error: Option<Error> = None;
-        for attempt in 1..=MAX_DOWNLOAD_ATTEMPTS {
-            if attempt > 1 {
-                // Exponential-ish backoff: 500ms, 1000ms, ...
-                let backoff = Duration::from_millis(500 * (1 << (attempt - 2)));
-                warn!(
-                    "Retrying download of {} (attempt {}/{}) after {}ms",
-                    name,
-                    attempt,
-                    MAX_DOWNLOAD_ATTEMPTS,
-                    backoff.as_millis()
-                );
-                sleep(backoff).await;
-            }
+        // Use the shared download stack for streaming/retry/verification.
+        // ghcr credentials are resolved here (and refreshed once on a 401)
+        // because they are bottle-specific.
+        let scope = Self::get_ghcr_scope(url);
+        let mut token = match &scope {
+            Some(scope) => Some(self.get_ghcr_token(scope).await?),
+            None => None,
+        };
+        let mut refreshed = false;
+        let dest = self.cache.bottle_path(name, version, platform, revision)?;
+        let label = format!("{name}-{version}");
+        let downloader = FileDownloader::from_client(self.client.clone());
 
-            match self
-                .download_once(
-                    name,
-                    version,
-                    platform,
-                    revision,
-                    url,
-                    expected_sha256,
-                    progress,
-                )
-                .await
-            {
+        loop {
+            let request = FileDownload {
+                label: &label,
+                url,
+                dest: &dest,
+                expected_sha256: if expected_sha256.is_empty() {
+                    None
+                } else {
+                    Some(expected_sha256)
+                },
+                max_bytes: MAX_DOWNLOAD_SIZE,
+                progress,
+                bearer_token: token.as_deref(),
+            };
+
+            match downloader.download(request).await {
                 Ok(path) => {
                     info!("Downloaded {}-{}", name, version);
                     return Ok(path);
                 }
-                Err(e) => {
-                    if is_transient_error(&e) && attempt < MAX_DOWNLOAD_ATTEMPTS {
-                        warn!("Transient error downloading {}: {}", name, e);
-                        last_error = Some(e);
-                    } else {
-                        return Err(e);
-                    }
+                Err(Error::DownloadFailed(message))
+                    if !refreshed && message.contains("HTTP 401") && scope.is_some() =>
+                {
+                    let scope = scope.as_ref().expect("checked above");
+                    debug!("ghcr.io token rejected for {}, refreshing", scope);
+                    self.token_cache.write().await.remove(scope);
+                    token = Some(self.get_ghcr_token(scope).await?);
+                    refreshed = true;
                 }
+                Err(e) => return Err(e),
             }
         }
-
-        Err(last_error.unwrap_or_else(|| {
-            Error::DownloadFailed(format!("failed to download {} after retries", name))
-        }))
-    }
-
-    /// Perform a single download attempt, streaming to a temp file.
-    ///
-    /// The body is streamed in chunks (never buffered whole), the size is
-    /// capped, the SHA256 is computed incrementally, and the temp file is only
-    /// moved into the cache after checksum verification succeeds.
-    #[allow(clippy::too_many_arguments)]
-    async fn download_once(
-        &self,
-        name: &str,
-        version: &str,
-        platform: &str,
-        revision: u32,
-        url: &str,
-        expected_sha256: &str,
-        progress: Option<&ProgressReporter>,
-    ) -> Result<PathBuf> {
-        // Download with authentication if needed
-        debug!("Downloading {} from {}", name, url);
-
-        // Check if this is a ghcr.io URL that needs authentication
-        let response = if let Some(scope) = Self::get_ghcr_scope(url) {
-            let token = self.get_ghcr_token(&scope).await?;
-            let mut response = self
-                .client
-                .get(url)
-                .header("Authorization", format!("Bearer {}", token))
-                .send()
-                .await?;
-
-            // A token can expire between caching and use; drop it and retry
-            // once with a freshly fetched token before treating it as final.
-            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-                debug!("ghcr.io token rejected for {}, refreshing", scope);
-                self.token_cache.write().await.remove(&scope);
-                let token = self.get_ghcr_token(&scope).await?;
-                response = self
-                    .client
-                    .get(url)
-                    .header("Authorization", format!("Bearer {}", token))
-                    .send()
-                    .await?;
-            }
-
-            response
-        } else {
-            self.client.get(url).send().await?
-        };
-
-        if !response.status().is_success() {
-            return Err(Error::DownloadFailed(format!(
-                "HTTP {} {}: {}",
-                response.status().as_u16(),
-                response.status().canonical_reason().unwrap_or("Unknown"),
-                url
-            )));
-        }
-
-        let total_size = response.content_length().unwrap_or(0);
-        if total_size > MAX_DOWNLOAD_SIZE {
-            return Err(Error::DownloadFailed(format!(
-                "{} is {} bytes, exceeding the {} byte download limit",
-                url, total_size, MAX_DOWNLOAD_SIZE
-            )));
-        }
-
-        let pb = progress.map(|p| p.new_download(name, total_size));
-
-        // Stream into a unique temp file in the cache directory.
-        let downloads_dir = self.cache.downloads_dir();
-        std::fs::create_dir_all(&downloads_dir)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&downloads_dir).map_err(Error::Io)?;
-
-        let mut stream = response.bytes_stream();
-        let mut hasher = Sha256::new();
-        let mut downloaded: u64 = 0;
-
-        loop {
-            // Bound the gap between chunks so a stalled connection cannot
-            // occupy a download slot for the full 1-hour client timeout.
-            let next = tokio::time::timeout(std::time::Duration::from_secs(120), stream.next())
-                .await
-                .map_err(|_| {
-                    Error::DownloadFailed(format!("download stalled for 120s: {}", url))
-                })?;
-            let Some(chunk) = next else { break };
-            let chunk = chunk?;
-            downloaded += chunk.len() as u64;
-            if downloaded > MAX_DOWNLOAD_SIZE {
-                return Err(Error::DownloadFailed(format!(
-                    "download of {} exceeded the {} byte limit",
-                    url, MAX_DOWNLOAD_SIZE
-                )));
-            }
-            hasher.update(&chunk);
-            tmp.write_all(&chunk).map_err(Error::Io)?;
-            if let Some(ref pb) = pb {
-                pb.set_position(downloaded);
-            }
-        }
-
-        tmp.as_file().sync_all().map_err(Error::Io)?;
-
-        let actual_sha256 = hex::encode(hasher.finalize());
-
-        // Verify checksum when one is available. Some sources (e.g. tap
-        // formulas indexed without a sha256) provide an empty expected hash;
-        // in that case we record the actual hash for traceability and accept
-        // the download rather than failing with a meaningless "expected ,
-        // got ..." error.
-        if expected_sha256.is_empty() {
-            warn!(
-                "No checksum available for {} ({}); accepting download with sha256 {}",
-                name, url, actual_sha256
-            );
-        } else if actual_sha256 != expected_sha256 {
-            return Err(Error::ChecksumMismatch {
-                path: url.to_string(),
-                expected: expected_sha256.to_string(),
-                actual: actual_sha256,
-            });
-        }
-
-        // Atomically move the verified temp file into the cache.
-        let path = self
-            .cache
-            .commit_bottle(name, version, platform, revision, tmp)?;
-
-        if let Some(pb) = pb {
-            pb.finish();
-        }
-
-        Ok(path)
     }
 
     /// Download a single bottle with semaphore (for use in parallel downloads)
@@ -438,6 +311,187 @@ impl DownloadClient {
     /// Get the cache
     pub fn cache(&self) -> &DownloadCache {
         &self.cache
+    }
+}
+
+/// A generic file download (not tied to the bottle cache).
+pub struct FileDownload<'a> {
+    /// Short label used in progress output and logs.
+    pub label: &'a str,
+    pub url: &'a str,
+    /// Final path; the body is written to a temp file in this directory and
+    /// atomically renamed into place.
+    pub dest: &'a Path,
+    /// `None` or `"no_check"` skips checksum verification.
+    pub expected_sha256: Option<&'a str>,
+    /// Hard cap on the number of bytes accepted.
+    pub max_bytes: u64,
+    pub progress: Option<&'a ProgressReporter>,
+    /// Optional bearer token (e.g. a ghcr.io pull token).
+    pub bearer_token: Option<&'a str>,
+}
+
+/// Reusable HTTP downloader with retry/backoff, streaming, size caps and
+/// checksum verification.
+///
+/// This is the shared implementation used by non-bottle downloads (casks).
+/// `DownloadClient` keeps its bottle-specific cache/auth logic on top.
+pub struct FileDownloader {
+    client: Client,
+}
+
+impl FileDownloader {
+    /// Reuse an existing HTTP client (connection pool, timeouts, UA).
+    pub(crate) fn from_client(client: Client) -> Self {
+        Self { client }
+    }
+
+    pub fn new() -> Result<Self> {
+        let client = Client::builder()
+            .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(Error::Http)?;
+        Ok(Self { client })
+    }
+
+    /// Download `req.url` to `req.dest`, retrying transient failures.
+    pub async fn download(&self, req: FileDownload<'_>) -> Result<PathBuf> {
+        let mut last_error: Option<Error> = None;
+        for attempt in 1..=MAX_DOWNLOAD_ATTEMPTS {
+            if attempt > 1 {
+                let backoff = Duration::from_millis(500 * (1 << (attempt - 2)));
+                warn!(
+                    "Retrying download of {} (attempt {}/{}) after {}ms",
+                    req.label,
+                    attempt,
+                    MAX_DOWNLOAD_ATTEMPTS,
+                    backoff.as_millis()
+                );
+                sleep(backoff).await;
+            }
+
+            match self.download_once(&req).await {
+                Ok(path) => return Ok(path),
+                Err(e) => {
+                    if is_transient_error(&e) && attempt < MAX_DOWNLOAD_ATTEMPTS {
+                        warn!("Transient error downloading {}: {}", req.label, e);
+                        last_error = Some(e);
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            Error::DownloadFailed(format!("failed to download {} after retries", req.label))
+        }))
+    }
+
+    async fn download_once(&self, req: &FileDownload<'_>) -> Result<PathBuf> {
+        debug!("Downloading {} from {}", req.label, req.url);
+
+        let mut request = self.client.get(req.url);
+        if let Some(token) = req.bearer_token {
+            request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            return Err(Error::DownloadFailed(format!(
+                "HTTP {} {}: {}",
+                response.status().as_u16(),
+                response.status().canonical_reason().unwrap_or("Unknown"),
+                req.url
+            )));
+        }
+
+        let total_size = response.content_length().unwrap_or(0);
+        if total_size > req.max_bytes {
+            return Err(Error::DownloadFailed(format!(
+                "{} is {} bytes, exceeding the {} byte limit",
+                req.url, total_size, req.max_bytes
+            )));
+        }
+
+        let parent = req
+            .dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(Error::Io)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(Error::Io)?;
+
+        let pb = req.progress.map(|p| p.new_download(req.label, total_size));
+        let mut stream = response.bytes_stream();
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(120), stream.next())
+                .await
+                .map_err(|_| {
+                    Error::DownloadFailed(format!("download stalled for 120s: {}", req.url))
+                })?;
+            let Some(chunk) = next else { break };
+            let chunk = chunk?;
+            downloaded += chunk.len() as u64;
+            if downloaded > req.max_bytes {
+                return Err(Error::DownloadFailed(format!(
+                    "download of {} exceeded the {} byte limit",
+                    req.url, req.max_bytes
+                )));
+            }
+            hasher.update(&chunk);
+            tmp.write_all(&chunk).map_err(Error::Io)?;
+            if let Some(ref pb) = pb {
+                pb.set_position(downloaded);
+            }
+        }
+
+        tmp.as_file().sync_all().map_err(Error::Io)?;
+
+        if total_size > 0 && downloaded != total_size {
+            return Err(Error::DownloadFailed(format!(
+                "{}: truncated download (expected {} bytes, got {})",
+                req.label, total_size, downloaded
+            )));
+        }
+
+        let actual_sha256 = hex::encode(hasher.finalize());
+        match req.expected_sha256 {
+            Some(expected) if !expected.is_empty() && expected != "no_check" => {
+                if actual_sha256 != expected {
+                    return Err(Error::ChecksumMismatch {
+                        path: req.url.to_string(),
+                        expected: expected.to_string(),
+                        actual: actual_sha256,
+                    });
+                }
+            }
+            _ => warn!(
+                "No checksum available for {} ({}); accepting download with sha256 {}",
+                req.label, req.url, actual_sha256
+            ),
+        }
+
+        // NamedTempFile is 0600; downloaded artifacts should be readable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o644))
+                .map_err(Error::Io)?;
+        }
+
+        tmp.persist(req.dest).map_err(|e| Error::Io(e.error))?;
+
+        if let Some(pb) = pb {
+            pb.finish();
+        }
+
+        Ok(req.dest.to_path_buf())
     }
 }
 

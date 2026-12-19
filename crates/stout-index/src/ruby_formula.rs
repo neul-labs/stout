@@ -83,8 +83,52 @@ pub(crate) fn strip_block_bodies(content: &str) -> String {
     let mut depth = 0i32;
     let mut i = 0;
     let bytes = content.as_bytes();
+    // Ruby keywords inside strings or comments are not block openers. Without
+    // tracking them, `desc "tool to do things"` would open a phantom `do`
+    // block and discard every later top-level declaration.
+    let mut in_string: Option<u8> = None;
+    let mut escaped = false;
 
     while i < bytes.len() {
+        if let Some(quote) = in_string {
+            let ch = content[i..].chars().next().unwrap_or('\u{fffd}');
+            let byte = bytes[i];
+            if depth == 0 {
+                result.push(ch);
+            }
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == quote {
+                in_string = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // Comments run to the end of the line.
+        if bytes[i] == b'#' {
+            let end = content[i..]
+                .find('\n')
+                .map(|n| i + n + 1)
+                .unwrap_or(bytes.len());
+            if depth == 0 {
+                result.push_str(&content[i..end]);
+            }
+            i = end;
+            continue;
+        }
+
+        if matches!(bytes[i], b'"' | b'\'' | b'`') {
+            in_string = Some(bytes[i]);
+            if depth == 0 {
+                result.push(bytes[i] as char);
+            }
+            i += 1;
+            continue;
+        }
+
         if let Some(len) = block_opener(bytes, i) {
             depth += 1;
             i += len;
@@ -650,6 +694,58 @@ depends_on "cmake"
         assert!(stripped.contains(r#"depends_on "cmake""#));
         assert!(!stripped.contains("def install"));
         assert!(!stripped.contains(r#"system "make""#));
+    }
+
+    #[test]
+    fn test_strip_block_bodies_ignores_keywords_in_strings_and_comments() {
+        // `do`/`case`/`def` inside a string or comment must not open a block,
+        // otherwise all later top-level metadata is discarded.
+        let content = r#"
+desc "tool to do things, case by case"
+homepage "https://example.com/do/thing"
+url "https://example.com/pkg-1.0.tar.gz"
+# def not_a_method
+sha256 "abc123"
+version "1.0"
+def install
+  system "make"
+end
+depends_on "cmake"
+"#;
+        let stripped = strip_block_bodies(content);
+        assert!(stripped.contains(r#"desc "tool to do things, case by case""#));
+        assert!(stripped.contains(r#"url "https://example.com/pkg-1.0.tar.gz""#));
+        assert!(stripped.contains(r#"sha256 "abc123""#));
+        assert!(stripped.contains(r#"version "1.0""#));
+        assert!(stripped.contains(r#"depends_on "cmake""#));
+        assert!(!stripped.contains("def install"));
+    }
+
+    #[test]
+    fn test_parse_formula_with_do_in_desc() {
+        let content = r#"
+class Foo < Formula
+  desc "tool to do things"
+  homepage "https://example.com"
+  url "https://example.com/foo-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  version "1.2.3"
+end
+"#;
+        let formula = parse_ruby_formula(content, "user/tap", "foo").unwrap();
+        assert_eq!(formula.version, "1.2.3");
+        assert_eq!(
+            formula.urls.stable.as_ref().map(|u| u.url.as_str()),
+            Some("https://example.com/foo-1.2.3.tar.gz")
+        );
+        assert_eq!(
+            formula
+                .urls
+                .stable
+                .as_ref()
+                .and_then(|u| u.sha256.as_deref()),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
     }
 
     #[test]

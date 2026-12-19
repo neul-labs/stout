@@ -1,12 +1,11 @@
 //! Cask artifact downloading
 
 use crate::error::{Error, Result};
-use indicatif::{ProgressBar, ProgressStyle};
-use reqwest::Client;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncWriteExt;
 use tracing::debug;
+
+/// Maximum size of a single cask artifact (8 GiB).
+const MAX_CASK_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 /// Artifact type detected from URL
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,136 +55,26 @@ pub async fn download_cask_artifact(
         return Err(Error::InstallFailed(format!("unsafe cask token: {token}")));
     }
 
-    let client = Client::builder()
-        .user_agent(format!("stout/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .timeout(std::time::Duration::from_secs(600)) // 10 min total
-        .build()
-        .map_err(Error::Http)?;
-
     let filename = format!("{}.{}", token, artifact_type.extension());
     let dest_path = dest_dir.join(&filename);
-
     debug!("Downloading {} to {}", url, dest_path.display());
 
-    // Start download
-    let response = client.get(url).send().await.map_err(Error::Http)?;
-
-    if !response.status().is_success() {
-        return Err(Error::DownloadFailed(format!(
-            "HTTP {}: {}",
-            response.status(),
-            url
-        )));
-    }
-
-    const MAX_CASK_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-
-    let total_size = response.content_length().unwrap_or(0);
-    if total_size > MAX_CASK_DOWNLOAD_BYTES {
-        return Err(Error::DownloadFailed(format!(
-            "{}: declared size {} exceeds the {} byte limit",
-            token, total_size, MAX_CASK_DOWNLOAD_BYTES
-        )));
-    }
-
-    // Ensure parent directory exists
-    if let Some(parent) = dest_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-
-    // A unique temp file in the destination directory prevents two concurrent
-    // downloads from unlinking each other's partial data (and then verifying
-    // one file while publishing another). `tempfile` also guarantees 0600 and
-    // automatic cleanup on every error path.
-    let tmp = tempfile::Builder::new()
-        .prefix(".stout-download-")
-        .suffix(".part")
-        .tempfile_in(dest_dir)?;
-    let (std_file, tmp_path) = tmp.into_parts();
-
-    // Create progress bar
-    let pb = ProgressBar::new(total_size);
-    pb.set_style(
-        ProgressStyle::default_bar()
-            .template("{spinner:.green} [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta})")
-            .unwrap()
-            .progress_chars("#>-"),
-    );
-
-    // Perform the streaming download into the temp file. Any error removes the
-    // partial file before it is surfaced.
-    let result: Result<()> = async {
-        let mut file = tokio::fs::File::from_std(std_file);
-        let mut hasher = Sha256::new();
-        let mut downloaded = 0u64;
-
-        // Throttle progress bar redraws to ~10 fps to avoid screen flashing.
-        let mut last_draw = std::time::Instant::now();
-        const DRAW_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-
-        let mut stream = response.bytes_stream();
-        use futures_util::StreamExt;
-
-        while let Some(chunk) =
-            tokio::time::timeout(std::time::Duration::from_secs(120), stream.next())
-                .await
-                .map_err(|_| {
-                    Error::DownloadFailed(format!(
-                        "download timed out for {} (no data for 120s)",
-                        token
-                    ))
-                })?
-        {
-            let chunk = chunk.map_err(Error::Http)?;
-            downloaded += chunk.len() as u64;
-            if downloaded > MAX_CASK_DOWNLOAD_BYTES {
-                return Err(Error::DownloadFailed(format!(
-                    "{}: download exceeds the {} byte limit",
-                    token, MAX_CASK_DOWNLOAD_BYTES
-                )));
-            }
-            file.write_all(&chunk).await?;
-            hasher.update(&chunk);
-            if last_draw.elapsed() >= DRAW_INTERVAL {
-                pb.set_position(downloaded);
-                last_draw = std::time::Instant::now();
-            }
-        }
-        pb.set_position(downloaded); // ensure final value is shown
-        file.flush().await?;
-        file.sync_all().await?;
-
-        // Verify checksum if provided
-        if let Some(expected) = expected_sha256 {
-            if expected != "no_check" {
-                let actual = hex::encode(hasher.finalize());
-                if actual != expected {
-                    return Err(Error::ChecksumMismatch {
-                        expected: expected.to_string(),
-                        actual,
-                    });
-                }
-                debug!("Checksum verified: {}", actual);
-            }
-        }
-
-        Ok(())
-    }
-    .await;
-
-    pb.finish_and_clear();
-
-    // On error, `tmp_path` is a TempPath and removes the partial file on drop.
-    result?;
-
-    // Atomically publish the completed download.
-    tmp_path.persist(&dest_path).map_err(|e| {
-        Error::InstallFailed(format!(
-            "Failed to move downloaded artifact into place: {}",
-            e.error
-        ))
-    })?;
+    // Shared download stack: streaming, size cap, checksum verification,
+    // truncation detection, atomic publish, and retry/backoff on transient
+    // failures (the cask path previously had none of the retry behaviour).
+    let downloader = stout_fetch::FileDownloader::new()?;
+    let progress = stout_fetch::ProgressReporter::new();
+    downloader
+        .download(stout_fetch::FileDownload {
+            label: token,
+            url,
+            dest: &dest_path,
+            expected_sha256: expected_sha256.filter(|s| *s != "no_check"),
+            max_bytes: MAX_CASK_DOWNLOAD_BYTES,
+            progress: Some(&progress),
+            bearer_token: None,
+        })
+        .await?;
 
     debug!("Downloaded {} to {}", token, dest_path.display());
     Ok(dest_path)

@@ -110,12 +110,21 @@ fn confine_dest(dest: &Path, allowed: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// Build the per-token temp directory, validating the token first.
+/// Build a unique per-token temp directory, validating the token first.
+///
+/// The directory name is random rather than `stout-<token>` so another local
+/// user cannot pre-create it (as a symlink or with planted contents) and
+/// influence what gets installed. Callers wrap the returned path in
+/// [`TempDirGuard`] for cleanup.
 fn token_temp_dir(token: &str) -> Result<PathBuf> {
     validate_token(token)?;
     let base = std::env::temp_dir();
-    let path = base.join(format!("stout-{}", token));
+    let path = tempfile::Builder::new()
+        .prefix(&format!("stout-{}-", token))
+        .tempdir_in(&base)?
+        .keep();
     if !is_within(&path, &base) || path == base {
+        let _ = remove_temp_dir(&path);
         return Err(Error::InvalidInput(format!(
             "unsafe temp directory for token '{}'",
             token
@@ -384,6 +393,7 @@ fn install_from_pkg_sync(
                         artifact_type: artifact.artifact_type.clone(),
                         source: source.clone(),
                         installed_path: dest.clone(),
+                        preexisting: false,
                     });
                     last_installed = Some(dest);
                 }
@@ -419,6 +429,7 @@ fn install_from_pkg_sync(
                     artifact_type: "app".to_string(),
                     source: app_name.clone(),
                     installed_path: dest.clone(),
+                    preexisting: false,
                 });
                 last_installed = Some(dest);
                 break;
@@ -544,6 +555,7 @@ fn install_cask_artifacts(
                             artifact_type: artifact.artifact_type.clone(),
                             source: source.clone(),
                             installed_path: dest.clone(),
+                            preexisting: true,
                         });
                         last_installed = Some(dest.clone());
                         generic_install_path = Some(dest);
@@ -575,6 +587,7 @@ fn install_cask_artifacts(
                         artifact_type: artifact.artifact_type.clone(),
                         source: source.clone(),
                         installed_path: dest.clone(),
+                        preexisting: false,
                     });
                     last_installed = Some(dest.clone());
                     generic_install_path = Some(dest);
@@ -591,6 +604,7 @@ fn install_cask_artifacts(
                                 .join("Library/Fonts");
                             std::fs::create_dir_all(&font_dir)?;
                             let dest = font_dir.join(found.file_name().unwrap());
+                            let preexisting = dest.exists() && !options.force;
                             if dest.exists() && options.force {
                                 std::fs::remove_file(&dest)?;
                             }
@@ -601,6 +615,7 @@ fn install_cask_artifacts(
                                 artifact_type: artifact.artifact_type.clone(),
                                 source: source.clone(),
                                 installed_path: dest.clone(),
+                                preexisting,
                             });
                             last_installed = Some(dest);
                         }
@@ -611,6 +626,7 @@ fn install_cask_artifacts(
                         .join("Library/Fonts");
                     std::fs::create_dir_all(&font_dir)?;
                     let dest = font_dir.join(src_path.file_name().unwrap());
+                    let preexisting = dest.exists() && !options.force;
                     if dest.exists() && options.force {
                         std::fs::remove_file(&dest)?;
                     }
@@ -624,6 +640,7 @@ fn install_cask_artifacts(
                         artifact_type: artifact.artifact_type.clone(),
                         source: source.clone(),
                         installed_path: dest.clone(),
+                        preexisting,
                     });
                     last_installed = Some(dest);
                 }
@@ -667,6 +684,7 @@ fn install_cask_artifacts(
                             artifact_type: artifact.artifact_type.clone(),
                             source: source.clone(),
                             installed_path: dest.clone(),
+                            preexisting: false,
                         });
                         last_installed = Some(dest);
                         continue;
@@ -738,6 +756,7 @@ fn install_cask_artifacts(
                         artifact_type: "artifact".to_string(),
                         source: cask.token.clone(),
                         installed_path: share_target.clone(),
+                        preexisting: false,
                     });
                     last_installed = Some(share_target.clone());
                     generic_install_path = Some(share_target);
@@ -746,6 +765,7 @@ fn install_cask_artifacts(
                         artifact_type: "artifact".to_string(),
                         source: cask.token.clone(),
                         installed_path: share_target.clone(),
+                        preexisting: true,
                     });
                     last_installed = Some(share_target.clone());
                     generic_install_path = Some(share_target);
@@ -767,6 +787,7 @@ fn install_cask_artifacts(
                 confine_dest(&dest, &allowed)?;
 
                 // Remove existing if force
+                let preexisting = dest.exists() && !options.force;
                 if dest.exists() && options.force {
                     debug!("Removing existing {}", dest.display());
                     std::fs::remove_dir_all(&dest)?;
@@ -783,6 +804,7 @@ fn install_cask_artifacts(
                     artifact_type: artifact.artifact_type.clone(),
                     source: source.clone(),
                     installed_path: dest.clone(),
+                    preexisting,
                 });
                 last_installed = Some(dest);
             }
@@ -859,6 +881,7 @@ fn install_cask_artifacts(
                     confine_dest(&dest, &allowed)?;
 
                     // Remove existing if force
+                    let preexisting = dest.exists() && !options.force;
                     if dest.exists() && options.force {
                         std::fs::remove_file(&dest)?;
                     }
@@ -885,6 +908,7 @@ fn install_cask_artifacts(
                         artifact_type: artifact.artifact_type.clone(),
                         source: source.clone(),
                         installed_path: dest.clone(),
+                        preexisting,
                     });
                     last_installed = Some(dest);
                 }
@@ -903,6 +927,7 @@ fn install_cask_artifacts(
             let dest = appdir.join(&app_name);
             confine_dest(&dest, &allowed)?;
 
+            let preexisting = dest.exists() && !options.force;
             if dest.exists() && options.force {
                 debug!("Removing existing {}", dest.display());
                 std::fs::remove_dir_all(&dest)?;
@@ -918,6 +943,7 @@ fn install_cask_artifacts(
                 artifact_type: "app".to_string(),
                 source: app_name,
                 installed_path: dest,
+                preexisting,
             });
         }
     }
@@ -1062,28 +1088,16 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
             dmg_path.display()
         )));
     }
-    let mount_point = std::env::temp_dir().join(format!("stout-mount-{}", stem));
+    let mount_point = tempfile::Builder::new()
+        .prefix("stout-mount-")
+        .tempdir_in(std::env::temp_dir())?
+        .keep();
     if mount_point == std::env::temp_dir() || !is_within(&mount_point, &std::env::temp_dir()) {
         return Err(Error::InvalidInput(format!(
             "unsafe DMG mount point: {}",
             mount_point.display()
         )));
     }
-
-    // Clean up mount point from any previous failed attempt
-    if mount_point.exists() {
-        // Try to detach first (in case it's still mounted)
-        let _ = Command::new("hdiutil")
-            .args(["detach", "-quiet", "-force"])
-            .arg(&mount_point)
-            .stdin(std::process::Stdio::null())
-            .output();
-        // Remove leftover directory
-        let _ = remove_temp_dir(&mount_point);
-    }
-
-    // Create fresh mount point
-    std::fs::create_dir_all(&mount_point)?;
 
     debug!(
         "Mounting {} at {}",
@@ -1130,7 +1144,10 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
             .arg(dmg_path)
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
-            .stderr(std::process::Stdio::piped())
+            // Inherit rather than pipe: the license prompt goes to stderr and
+            // must be visible, and an unread pipe would deadlock `hdiutil`
+            // once the 64 KiB buffer fills.
+            .stderr(std::process::Stdio::inherit())
             .spawn()
             .map_err(|e| Error::CommandFailed {
                 cmd: "hdiutil attach".to_string(),
@@ -1159,9 +1176,16 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
             })?
     };
 
-    let status = wait_for_child(&mut child, ATTACH_TIMEOUT)?;
+    let status = match wait_for_child(&mut child, ATTACH_TIMEOUT) {
+        Ok(status) => status,
+        Err(e) => {
+            let _ = remove_temp_dir(&mount_point);
+            return Err(e);
+        }
+    };
 
     if !status.success() {
+        let _ = remove_temp_dir(&mount_point);
         return Err(Error::MountFailed(
             "hdiutil attach failed (non-zero exit)".to_string(),
         ));
@@ -1187,6 +1211,11 @@ fn unmount_dmg(mount_point: &Path) -> Result<()> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         warn!("Failed to unmount DMG: {}", stderr);
+    }
+
+    // The mount point is a unique temp directory created by `mount_dmg`.
+    if let Err(e) = remove_temp_dir(mount_point) {
+        debug!("Failed to remove DMG mount point: {}", e);
     }
 
     Ok(())
@@ -1361,7 +1390,12 @@ mod tests {
 
     #[test]
     fn token_temp_dir_validates_token() {
-        assert!(token_temp_dir("firefox").is_ok());
+        let dir = token_temp_dir("firefox").unwrap();
+        // Unique per call: two calls must not share a directory.
+        let other = token_temp_dir("firefox").unwrap();
+        assert_ne!(dir, other);
+        let _ = remove_temp_dir(&dir);
+        let _ = remove_temp_dir(&other);
         assert!(token_temp_dir("../evil").is_err());
         assert!(token_temp_dir("a/b").is_err());
         assert!(token_temp_dir("").is_err());

@@ -383,3 +383,145 @@ fn test_error_from_io() {
     let err: Error = io_err.into();
     assert!(matches!(err, Error::Io(_)));
 }
+
+// ============================================================================
+// FileDownloader tests (local HTTP server)
+// ============================================================================
+
+mod file_downloader {
+    use super::*;
+    use crate::client::{DownloadClient, FileDownload, FileDownloader};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Serve a fixed sequence of responses, one connection each.
+    /// `(status, body, declared_content_length)`.
+    async fn spawn_server(
+        responses: Vec<(u16, Vec<u8>, Option<usize>)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            for (status, body, declared) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let len = declared.unwrap_or(body.len());
+                let header = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}/artifact"), handle)
+    }
+
+    #[tokio::test]
+    async fn downloads_and_verifies_a_file() {
+        let data = b"cask artifact bytes";
+        let sha = sha256_bytes(data);
+        let (url, server) = spawn_server(vec![(200, data.to_vec(), None)]).await;
+
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("artifact.bin");
+        let downloader = FileDownloader::new().unwrap();
+        let path = downloader
+            .download(FileDownload {
+                label: "test",
+                url: &url,
+                dest: &dest,
+                expected_sha256: Some(&sha),
+                max_bytes: 1024,
+                progress: None,
+                bearer_token: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(path, dest);
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_a_truncated_download() {
+        // First response advertises 10 bytes but sends 5, then closes.
+        let (url, server) = spawn_server(vec![
+            (200, b"short".to_vec(), Some(10)),
+            (200, b"complete".to_vec(), None),
+        ])
+        .await;
+
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("artifact.bin");
+        let downloader = FileDownloader::new().unwrap();
+        downloader
+            .download(FileDownload {
+                label: "test",
+                url: &url,
+                dest: &dest,
+                expected_sha256: None,
+                max_bytes: 1024,
+                progress: None,
+                bearer_token: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"complete");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bottle_download_uses_shared_stack_and_cache() {
+        let data = b"bottle bytes";
+        let sha = sha256_bytes(data);
+        let (url, server) = spawn_server(vec![(200, data.to_vec(), None)]).await;
+
+        let tmp = tempdir().unwrap();
+        let cache = DownloadCache::new(tmp.path());
+        let client = DownloadClient::new(cache, 1).unwrap();
+
+        let path = client
+            .download_bottle("pkg", "1.0.0", "linux", &url, &sha, None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        assert!(path.starts_with(tmp.path().join("downloads")));
+
+        // Second call must hit the cache and not open another connection.
+        let cached = client
+            .download_bottle("pkg", "1.0.0", "linux", &url, &sha, None)
+            .await
+            .unwrap();
+        assert_eq!(cached, path);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checksum_mismatch_is_not_retried() {
+        let (url, server) = spawn_server(vec![(200, b"wrong".to_vec(), None)]).await;
+
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("artifact.bin");
+        let downloader = FileDownloader::new().unwrap();
+        let err = downloader
+            .download(FileDownload {
+                label: "test",
+                url: &url,
+                dest: &dest,
+                expected_sha256: Some(&"0".repeat(64)),
+                max_bytes: 1024,
+                progress: None,
+                bearer_token: None,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::ChecksumMismatch { .. }));
+        assert!(!dest.exists());
+        server.await.unwrap();
+    }
+}
