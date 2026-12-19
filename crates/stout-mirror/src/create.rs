@@ -476,6 +476,15 @@ async fn download_to(client: &reqwest::Client, url: &str, dest: &Path) -> Result
         }
         file.sync_all()?;
     }
+    // NamedTempFile is created 0600; mirror content must be readable by the
+    // web server / rsync user that serves it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .map_err(Error::CreateDir)?;
+    }
     tmp.persist(dest).map_err(|e| Error::CreateDir(e.error))?;
 
     Ok(total)

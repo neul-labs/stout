@@ -37,39 +37,50 @@ async fn main() {
 /// docs/commands.md: 3 = package not found, 4 = dependency resolution failure,
 /// 5 = signature/checksum failure, 6 = policy violation. Everything else is a
 /// generic failure (1).
+fn fetch_exit_code(e: &stout_fetch::Error) -> i32 {
+    match e {
+        stout_fetch::Error::ChecksumMismatch { .. } => 5,
+        _ => 1,
+    }
+}
+
+fn index_exit_code(e: &stout_index::Error) -> i32 {
+    match e {
+        stout_index::Error::FormulaNotFound(_) | stout_index::Error::CaskNotFound(_) => 3,
+        stout_index::Error::ChecksumMismatch(_)
+        | stout_index::Error::SignatureInvalid(_)
+        | stout_index::Error::SignatureExpired(..) => 5,
+        _ => 1,
+    }
+}
+
 fn exit_code(err: &anyhow::Error) -> i32 {
     for cause in err.chain() {
         if cause.downcast_ref::<PolicyViolation>().is_some() {
             return EXIT_POLICY;
         }
         if let Some(e) = cause.downcast_ref::<stout_index::Error>() {
-            return match e {
-                stout_index::Error::FormulaNotFound(_) | stout_index::Error::CaskNotFound(_) => 3,
-                stout_index::Error::ChecksumMismatch(_)
-                | stout_index::Error::SignatureInvalid(_)
-                | stout_index::Error::SignatureExpired(..) => 5,
-                _ => 1,
-            };
+            return index_exit_code(e);
         }
         if let Some(e) = cause.downcast_ref::<stout_resolve::Error>() {
             return match e {
+                // Resolution wraps index errors; delegate so a missing formula
+                // or bad signature keeps its documented exit code.
+                stout_resolve::Error::Index(inner) => index_exit_code(inner),
                 stout_resolve::Error::UnresolvedDependency(..)
                 | stout_resolve::Error::CycleDetected(_)
                 | stout_resolve::Error::Conflict(..) => 4,
-                _ => 1,
             };
         }
         if let Some(e) = cause.downcast_ref::<stout_fetch::Error>() {
-            return match e {
-                stout_fetch::Error::ChecksumMismatch { .. } => 5,
-                _ => 1,
-            };
+            return fetch_exit_code(e);
         }
         if let Some(e) = cause.downcast_ref::<stout_mirror::Error>() {
             return match e {
                 stout_mirror::Error::PackageNotFound(_) => 3,
                 stout_mirror::Error::ChecksumMismatch(..) => 5,
                 stout_mirror::Error::UnsafePath(_) => EXIT_POLICY,
+                stout_mirror::Error::Index(inner) => index_exit_code(inner),
                 _ => 1,
             };
         }
@@ -85,6 +96,7 @@ fn exit_code(err: &anyhow::Error) -> i32 {
             return match e {
                 stout_cask::Error::CaskNotFound(_) => 3,
                 stout_cask::Error::ChecksumMismatch { .. } => 5,
+                stout_cask::Error::Fetch(inner) => fetch_exit_code(inner),
                 _ => 1,
             };
         }
@@ -232,6 +244,19 @@ mod tests {
         let err = anyhow::Error::new(stout_index::Error::CaskNotFound("ghost".into()))
             .context("while resolving cask");
         assert_eq!(exit_code(&err), 3);
+    }
+
+    #[test]
+    fn maps_wrapped_index_errors() {
+        let err = anyhow::Error::new(stout_resolve::Error::Index(
+            stout_index::Error::FormulaNotFound("ghost".into()),
+        ));
+        assert_eq!(exit_code(&err), 3);
+
+        let err = anyhow::Error::new(stout_mirror::Error::Index(
+            stout_index::Error::SignatureExpired(10, 5),
+        ));
+        assert_eq!(exit_code(&err), 5);
     }
 
     #[test]

@@ -21,9 +21,27 @@ fn signed_manifest_from(sig: &UpstreamSignature) -> stout_index::SignedManifest 
 }
 
 /// Verify a preserved upstream signature against the default trusted key.
+///
+/// Freshness is intentionally not enforced here: the signature covers a
+/// snapshot of the upstream index that a mirror may serve long after it was
+/// produced (including air-gapped mirrors). Applying the 7-day upstream
+/// freshness window would make every mirror built from an older index
+/// unusable. Replay protection applies to the mirror's own signature
+/// ([`verify_mirror_signature`]), which is produced when the mirror is built.
 pub fn verify_upstream_signature(sig: &UpstreamSignature) -> Result<()> {
     let manifest = signed_manifest_from(sig);
-    verify_signed_manifest(&manifest, "upstream_signature")
+    let keys = stout_index::TrustedKeys {
+        max_age_seconds: None,
+        ..stout_index::TrustedKeys::default()
+    };
+    let verifier = keys.verifier()?;
+    if verifier.verify_manifest(&manifest)? {
+        Ok(())
+    } else {
+        Err(Error::SignatureInvalid(
+            "upstream_signature signature did not verify against any trusted key".to_string(),
+        ))
+    }
 }
 
 /// Parse and verify an enterprise `mirror_signature` (a JSON-encoded

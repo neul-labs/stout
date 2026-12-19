@@ -217,11 +217,21 @@ fn try_lock_exclusive(file: &std::fs::File) -> std::io::Result<bool> {
     if rc == 0 {
         return Ok(true);
     }
-    let err = std::io::Error::last_os_error();
-    match err.raw_os_error() {
-        // EAGAIN (11 on Linux) / EWOULDBLOCK (35 on macOS): held elsewhere.
-        Some(code) if code == 11 || code == 35 => Ok(false),
-        _ => Err(err),
+    // Retry on EINTR (e.g. a signal delivered during the non-blocking call).
+    loop {
+        let err = std::io::Error::last_os_error();
+        match err.kind() {
+            std::io::ErrorKind::Interrupted => {
+                let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+                if rc == 0 {
+                    return Ok(true);
+                }
+                continue;
+            }
+            // EAGAIN/EWOULDBLOCK: held by another process.
+            std::io::ErrorKind::WouldBlock => return Ok(false),
+            _ => return Err(err),
+        }
     }
 }
 
