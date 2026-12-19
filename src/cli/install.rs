@@ -1302,10 +1302,8 @@ async fn install_formulas(
         )
         .await;
 
-        for result in &extracted {
-            if let Ok(bottle) = result {
-                bottle_paths.push(bottle.bottle_path.clone());
-            }
+        for bottle in extracted.iter().flatten() {
+            bottle_paths.push(bottle.bottle_path.clone());
         }
     }
 

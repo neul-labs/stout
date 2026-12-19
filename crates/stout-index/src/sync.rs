@@ -573,7 +573,7 @@ impl IndexSync {
         }
 
         let url = format!("{}/manifest.json", self.base_url);
-        debug!("Fetching manifest from {}", stout_util::redact_url(url));
+        debug!("Fetching manifest from {}", stout_util::redact_url(&url));
 
         let response = self.client.get(&url).send().await?.error_for_status()?;
         let body = read_capped(response, MAX_MANIFEST_SIZE).await?;
@@ -700,7 +700,7 @@ impl IndexSync {
         let url = format!("{}/formulas/index.db.zst", self.base_url);
         info!(
             "Downloading formula index from {}",
-            stout_util::redact_url(url)
+            stout_util::redact_url(&url)
         );
 
         let response = self.client.get(&url).send().await?;
@@ -795,7 +795,7 @@ impl IndexSync {
         let url = format!("{}/casks/index.db.zst", self.base_url);
         info!(
             "Downloading cask index from {}",
-            stout_util::redact_url(url)
+            stout_util::redact_url(&url)
         );
 
         let response = self.client.get(&url).send().await?;
@@ -933,7 +933,7 @@ impl IndexSync {
 
         debug!(
             "Fetching formula from stout-index: {}",
-            stout_util::redact_url(url)
+            stout_util::redact_url(&url)
         );
 
         let response = self.client.get(&url).send().await?;
@@ -969,7 +969,7 @@ impl IndexSync {
 
         debug!(
             "Fetching formula from Homebrew API: {}",
-            stout_util::redact_url(url)
+            stout_util::redact_url(&url)
         );
 
         let response = self.client.get(&url).send().await?;
@@ -1131,7 +1131,7 @@ impl IndexSync {
 
         debug!(
             "Fetching cask from stout-index: {}",
-            stout_util::redact_url(url)
+            stout_util::redact_url(&url)
         );
 
         let response = self.client.get(&url).send().await?;
@@ -1165,7 +1165,7 @@ impl IndexSync {
 
         debug!(
             "Fetching cask from Homebrew API: {}",
-            stout_util::redact_url(url)
+            stout_util::redact_url(&url)
         );
 
         let response = self.client.get(&url).send().await?;
@@ -1249,7 +1249,7 @@ impl IndexSync {
                     debug!(
                         "Trying to fetch tap {} from {}",
                         kind,
-                        stout_util::redact_url(url)
+                        stout_util::redact_url(&url)
                     );
 
                     let response = self.client.get(&url).send().await?;
@@ -1307,7 +1307,7 @@ impl IndexSync {
 
         let url = format!("https://github.com/{}/homebrew-{}", tap_user, tap_repo);
 
-        debug!("Validating tap repo at {}", stout_util::redact_url(url));
+        debug!("Validating tap repo at {}", stout_util::redact_url(&url));
 
         let response = self.client.head(&url).send().await?;
 
