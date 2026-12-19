@@ -26,6 +26,20 @@ fn is_strictly_inside(path: &Path, root: &Path) -> bool {
         .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
+/// Create `path` (and any missing parents) and make it owner-only.
+///
+/// Existing directories are tightened too, so state written by an older stout
+/// build is not left world-readable.
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Directories owned by root as a matter of OS policy. Their ownership is
 /// expected and must never be "fixed", nor used to suggest a recursive chown.
 #[cfg(unix)]
@@ -109,10 +123,15 @@ impl Paths {
         self.stout_dir.join("downloads")
     }
 
-    /// Ensure all directories exist
+    /// Ensure all directories exist.
+    ///
+    /// The stout directory and its `state` subdirectory are made owner-only
+    /// (0700): `config.toml` and `taps.toml` hold trusted keys and tap URLs
+    /// that may embed access tokens. Cache directories stay traversable so
+    /// they can be shared (for example as a mirror source).
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.stout_dir)?;
-        std::fs::create_dir_all(self.stout_dir.join("state"))?;
+        create_private_dir(&self.stout_dir)?;
+        create_private_dir(&self.stout_dir.join("state"))?;
         std::fs::create_dir_all(self.formula_cache())?;
         std::fs::create_dir_all(self.download_cache())?;
         #[cfg(unix)]

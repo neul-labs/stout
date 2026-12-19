@@ -1,6 +1,6 @@
 //! Version comparison utilities for vulnerability matching
 
-pub use stout_state::compare_versions;
+pub use stout_state::{compare_bare_versions, compare_versions};
 
 /// Check if an installed version is affected by a vulnerability
 ///
@@ -74,7 +74,7 @@ fn version_in_range(version: &str, range: &str) -> bool {
     if !has_operators {
         return constraints
             .iter()
-            .any(|c| compare_versions(version, c) == std::cmp::Ordering::Equal);
+            .any(|c| compare_bare_versions(version, c) == std::cmp::Ordering::Equal);
     }
 
     for constraint in &constraints {
@@ -93,14 +93,14 @@ fn version_in_range(version: &str, range: &str) -> bool {
         } else if let Some(v) = c.strip_prefix('^') {
             version_satisfies_caret(version, v.trim())
         } else if let Some(v) = c.strip_prefix('=') {
-            compare_versions(version, v.trim()) == std::cmp::Ordering::Equal
+            compare_bare_versions(version, v.trim()) == std::cmp::Ordering::Equal
         } else if c.contains('*') || c.contains('!') || c.contains('~') || c.contains('^') {
             // Unrecognised operator or glob: fail closed by reporting the
             // version as affected rather than risk hiding a vulnerability.
             return true;
         } else {
-            // A bare version is an exact match.
-            compare_versions(version, c) == std::cmp::Ordering::Equal
+            // A bare version is an exact match, including rebuilds of it.
+            compare_bare_versions(version, c) == std::cmp::Ordering::Equal
         };
 
         if !satisfied {
@@ -237,6 +237,17 @@ mod tests {
     fn test_version_affected_trailing_zero_false_negative() {
         // Regression: this used to report "not affected".
         assert!(version_affected("1.0.0", Some("<=1.0"), None));
+    }
+
+    #[test]
+    fn test_version_in_range_matches_revision_suffixed_installs() {
+        // A rebuild of the affected release is still the affected release.
+        assert!(version_in_range("1.2.3_1", "1.2.3"));
+        assert!(version_in_range("1.2.3_1", "=1.2.3"));
+        assert!(version_in_range("1.2.3_2", "1.0, 1.2.3"));
+        assert!(version_affected("1.2.3_1", Some("1.2.3"), None));
+        // Different bases still do not match.
+        assert!(!version_in_range("1.2.4_1", "1.2.3"));
     }
 
     #[test]

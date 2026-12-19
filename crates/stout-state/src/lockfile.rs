@@ -130,7 +130,8 @@ impl Lockfile {
     ///
     /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
     /// for the same path.
-    pub fn save_locked(&self, path: impl AsRef<Path>, _lock: &crate::io::StateLock) -> Result<()> {
+    pub fn save_locked(&self, path: impl AsRef<Path>, lock: &crate::io::StateLock) -> Result<()> {
+        lock.ensure_guards(path.as_ref())?;
         self.save_unlocked(path.as_ref())
     }
 

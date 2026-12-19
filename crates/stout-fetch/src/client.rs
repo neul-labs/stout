@@ -5,7 +5,7 @@ use crate::error::{Error, Result};
 use crate::progress::{DownloadProgress, ProgressReporter};
 use futures::future::join_all;
 use futures::StreamExt;
-use reqwest::Client;
+use reqwest::{Client, Url};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,73 @@ use tracing::{debug, info, warn};
 
 /// GitHub Container Registry API v2 URL prefix for Homebrew bottles
 const GHCR_V2_URL_PREFIX: &str = "https://ghcr.io/v2/";
+
+/// True when `url` points at the local machine.
+///
+/// Plaintext HTTP is allowed only here, so tests and offline mirrors can run
+/// a local server without weakening the transport for remote hosts.
+fn is_loopback(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    // IPv6 hosts are serialised with brackets, which `IpAddr` does not parse.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost")
+}
+
+/// Reject a request URL that would expose the download to plaintext.
+fn ensure_secure_url(url: &Url) -> Result<()> {
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback(url) => Ok(()),
+        "http" => Err(Error::DownloadFailed(format!(
+            "refusing plaintext HTTP URL {}: use https:// (only loopback hosts may use http)",
+            stout_util::redact_url(url.as_str())
+        ))),
+        scheme => Err(Error::DownloadFailed(format!(
+            "unsupported URL scheme `{scheme}` in {}",
+            stout_util::redact_url(url.as_str())
+        ))),
+    }
+}
+
+/// Redirect policy that keeps every hop on HTTPS.
+///
+/// reqwest's default follows up to 10 redirects with no scheme check, so a
+/// malicious host could downgrade an HTTPS artifact to plaintext. Cross-host
+/// redirects stay allowed because CDNs legitimately use them, but a hop to
+/// plaintext HTTP is refused unless it targets the local machine.
+fn secure_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > 10 {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        let scheme = url.scheme().to_string();
+        if scheme == "https" || (scheme == "http" && is_loopback(url)) {
+            attempt.follow()
+        } else {
+            attempt.error(format!("refusing redirect to insecure `{scheme}` URL"))
+        }
+    })
+}
+
+/// Build the shared HTTP client used for artifact downloads.
+fn build_client() -> Result<Client> {
+    Client::builder()
+        .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
+        // Bound connection setup only. A total request deadline would cap the
+        // whole body against the size limit, so large artifacts would fail on
+        // slow links; the body reader enforces a per-chunk stall timeout
+        // instead (see `FileDownloader::download_once`).
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .redirect(secure_redirect_policy())
+        .build()
+        .map_err(Error::Http)
+}
 
 /// Hard cap on a single download to avoid unbounded memory/disk use.
 const MAX_DOWNLOAD_SIZE: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
@@ -88,15 +155,7 @@ impl DownloadClient {
         // would hang forever. Callers validate the config value; this keeps a
         // stray zero from deadlocking the command.
         let max_concurrent = max_concurrent.max(1);
-        let client = Client::builder()
-            .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
-            // Bound connection setup only. A total request deadline would cap
-            // the whole body against the size limit, so large artifacts would
-            // fail on slow links; the body reader enforces a per-chunk stall
-            // timeout instead (see `FileDownloader::download_once`).
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(Error::Http)?;
+        let client = build_client()?;
 
         Ok(Self {
             client,
@@ -403,13 +462,7 @@ impl FileDownloader {
 
     pub fn new() -> Result<Self> {
         stout_util::install_crypto_provider();
-        let client = Client::builder()
-            .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
-            // No total deadline: `download_once` aborts after 120s with no
-            // data, which does not penalise a slow-but-progressing transfer.
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(Error::Http)?;
+        let client = build_client()?;
         Ok(Self { client })
     }
 
@@ -464,7 +517,17 @@ impl FileDownloader {
             return self.copy_local(req, &source).await;
         }
 
-        let mut request = self.client.get(req.url);
+        // Refuse plaintext HTTP to a remote host before any bytes leave the
+        // machine. Redirect hops are re-checked by the client's policy.
+        let url = Url::parse(req.url).map_err(|e| {
+            Error::DownloadFailed(format!(
+                "invalid URL {}: {e}",
+                stout_util::redact_url(req.url)
+            ))
+        })?;
+        ensure_secure_url(&url)?;
+
+        let mut request = self.client.get(url);
         if let Some(token) = req.bearer_token {
             request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
         }
@@ -508,9 +571,7 @@ impl FileDownloader {
         loop {
             let next = tokio::time::timeout(Duration::from_secs(120), stream.next())
                 .await
-                .map_err(|_| {
-                    Error::Stalled(format!("no data for 120s from {}", req.url))
-                })?;
+                .map_err(|_| Error::Stalled(format!("no data for 120s from {}", req.url)))?;
             let Some(chunk) = next else { break };
             let chunk = chunk?;
             downloaded += chunk.len() as u64;
@@ -713,6 +774,20 @@ mod tests {
         let cache = DownloadCache::new(tmp.path());
         let client = DownloadClient::new(cache, 4);
         assert!(client.is_ok());
+    }
+
+    #[test]
+    fn plaintext_http_is_only_allowed_for_loopback() {
+        let ok = |u: &str| ensure_secure_url(&Url::parse(u).unwrap()).is_ok();
+
+        assert!(ok("https://example.com/bottle.tar.gz"));
+        assert!(ok("http://127.0.0.1:8080/bottle.tar.gz"));
+        assert!(ok("http://localhost:8080/bottle.tar.gz"));
+        assert!(ok("http://[::1]:8080/bottle.tar.gz"));
+
+        assert!(!ok("http://example.com/bottle.tar.gz"));
+        assert!(!ok("http://127.0.0.1.evil.example/bottle.tar.gz"));
+        assert!(!ok("ftp://example.com/bottle.tar.gz"));
     }
 
     #[test]

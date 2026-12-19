@@ -42,7 +42,18 @@ pub const STALE_LOCK_AGE: Duration = Duration::from_secs(60);
 /// On success readers either observe the old file or the complete new file,
 /// never a partial write.
 pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Result<()> {
-    write_atomic_impl(path.as_ref(), contents.as_ref(), true)
+    write_atomic_impl(path.as_ref(), contents.as_ref(), true, Visibility::Shared)
+}
+
+/// Write `contents` to `path` atomically, keeping the file private (mode 0600).
+///
+/// Use this for state that may embed secrets: tap URLs commonly carry access
+/// tokens (`https://x-access-token:...@github.com/org/tap`), and
+/// `config.toml` holds trusted signing keys. An existing, more permissive mode
+/// is tightened rather than preserved, so files created before this default
+/// are not left world-readable.
+pub fn write_atomic_private(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Result<()> {
+    write_atomic_impl(path.as_ref(), contents.as_ref(), true, Visibility::Private)
 }
 
 /// Like [`write_atomic`] but skips the `fsync` of the file and its directory.
@@ -52,10 +63,24 @@ pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Resul
 /// (for example mirror metadata) where the caller syncs directories in one
 /// batch afterwards via [`sync_dir`].
 pub fn write_atomic_unsynced(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Result<()> {
-    write_atomic_impl(path.as_ref(), contents.as_ref(), false)
+    write_atomic_impl(path.as_ref(), contents.as_ref(), false, Visibility::Shared)
 }
 
-fn write_atomic_impl(path: &Path, contents: &[u8], sync: bool) -> Result<()> {
+/// Intended visibility of a state file written by [`write_atomic_impl`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    /// World-readable unless the destination already exists (then unchanged).
+    Shared,
+    /// Owner-only, clamping an existing mode down to 0600.
+    Private,
+}
+
+fn write_atomic_impl(
+    path: &Path,
+    contents: &[u8],
+    sync: bool,
+    visibility: Visibility,
+) -> Result<()> {
     // Users keep state files such as `~/.stout/config.toml` as symlinks into a
     // dotfiles repo. Renaming over the link would replace it with a regular
     // file and silently detach it from the repo, so write to the link target.
@@ -73,16 +98,21 @@ fn write_atomic_impl(path: &Path, contents: &[u8], sync: bool) -> Result<()> {
     std::fs::create_dir_all(&parent)?;
 
     let mut tmp = NamedTempFile::new_in(&parent)?;
-    // `NamedTempFile` creates the file with mode 0600. Preserve the
-    // destination's existing mode (important for mirror files served to other
-    // users) and default new files to 0644 rather than leaking 0600 onto every
-    // state/manifest/index file.
+    // `NamedTempFile` creates the file with mode 0600. Shared files preserve
+    // the destination's existing mode (important for mirror files served to
+    // other users) and default to 0644 rather than leaking 0600 onto every
+    // state/manifest/index file. Private files are always 0600, clamping a
+    // mode inherited from a pre-existing file.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)
+        let existing = std::fs::metadata(path)
             .map(|m| m.permissions().mode() & 0o777)
-            .unwrap_or(0o644);
+            .ok();
+        let mode = match visibility {
+            Visibility::Private => 0o600,
+            Visibility::Shared => existing.unwrap_or(0o644),
+        };
         tmp.as_file()
             .set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
@@ -303,6 +333,29 @@ impl StateLock {
     /// Path of the underlying lock file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether this guard was acquired for the lock file of `target`.
+    ///
+    /// Used by the `save_locked` methods to reject a guard that belongs to a
+    /// different state file (or to a different `Paths`/prefix). The comparison
+    /// is fail-closed: a guard whose target is spelled differently is refused
+    /// rather than risking an unlocked read-modify-write.
+    pub fn guards(&self, target: impl AsRef<Path>) -> bool {
+        self.path == lock_path_for(target.as_ref())
+    }
+
+    /// Error unless this guard was acquired for `target`'s lock file.
+    pub fn ensure_guards(&self, target: impl AsRef<Path>) -> Result<()> {
+        if self.guards(&target) {
+            Ok(())
+        } else {
+            Err(Error::State(format!(
+                "state lock {} does not guard {}",
+                self.path.display(),
+                target.as_ref().display()
+            )))
+        }
     }
 }
 

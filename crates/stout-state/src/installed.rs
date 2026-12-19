@@ -135,16 +135,22 @@ impl InstalledPackages {
             return;
         }
 
-        let cellar = match crate::cellar::scan_cellar(&paths.cellar) {
-            Ok(packages) => packages,
+        let scan = match crate::cellar::scan_cellar_detailed(&paths.cellar) {
+            Ok(scan) => scan,
             Err(err) => {
+                // Without a complete scan we cannot tell an absent keg from an
+                // unreadable one, so leave the recorded state untouched rather
+                // than dropping entries that are still installed.
                 tracing::debug!("skipping Cellar reconciliation: {}", err);
                 return;
             }
         };
 
-        let mut seen = std::collections::HashSet::new();
-        for pkg in cellar {
+        // A keg that exists but could not be read must not be treated as
+        // removed: dropping the entry would lose `pinned` and install
+        // provenance that receipts cannot reconstruct.
+        let mut seen: std::collections::HashSet<String> = scan.unreadable.into_iter().collect();
+        for pkg in scan.packages {
             seen.insert(pkg.name.clone());
             let existing = self.packages.get(&pkg.name).cloned();
             let (version, revision) = crate::version::split_version_revision(&pkg.version);
@@ -266,7 +272,8 @@ impl InstalledPackages {
     /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
     /// for the same paths; it is accepted (rather than left implicit) to make
     /// that requirement explicit and prevent accidental double-locking.
-    pub fn save_locked(&self, paths: &Paths, _lock: &crate::io::StateLock) -> Result<()> {
+    pub fn save_locked(&self, paths: &Paths, lock: &crate::io::StateLock) -> Result<()> {
+        lock.ensure_guards(paths.installed_file())?;
         self.save_unlocked(paths)
     }
 

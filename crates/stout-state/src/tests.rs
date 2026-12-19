@@ -726,6 +726,80 @@ fn test_write_atomic_creates_parents_and_replaces() {
     assert!(leftovers.is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn test_private_state_files_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().join(".stout"), tmp.path().join("prefix"));
+    paths.ensure_dirs().unwrap();
+
+    let dir_mode = std::fs::metadata(&paths.stout_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "stout dir must be owner-only");
+    let state_mode = std::fs::metadata(paths.stout_dir.join("state"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(state_mode, 0o700, "state dir must be owner-only");
+
+    // A pre-existing world-readable file is tightened on rewrite.
+    let config_path = paths.config_file();
+    std::fs::write(&config_path, "old").unwrap();
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    Config::default().save(&paths).unwrap();
+    let mode = std::fs::metadata(&config_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "config.toml must not stay world-readable");
+
+    crate::tap::TapManager::default().save(&paths).unwrap();
+    let taps_mode = std::fs::metadata(paths.stout_dir.join("taps.toml"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(taps_mode, 0o600, "taps.toml must not stay world-readable");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_reconcile_keeps_unreadable_keg_and_its_overlay_fields() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    let mut seed = InstalledPackages::default();
+    seed.add("jq", "1.7", 0, true);
+    seed.packages.get_mut("jq").unwrap().pinned = true;
+    seed.save(&paths).unwrap();
+
+    // A keg exists but cannot be read (e.g. root-owned 0700 after `sudo stout
+    // install`). `load` must not treat that as "removed", because persisting
+    // the drop would lose `pinned` forever.
+    let keg_dir = paths.cellar.join("jq");
+    std::fs::create_dir_all(keg_dir.join("1.7")).unwrap();
+    std::fs::set_permissions(&keg_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let loaded = InstalledPackages::load(&paths).unwrap();
+    std::fs::set_permissions(&keg_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pkg = loaded
+        .get("jq")
+        .expect("an unreadable keg must keep its state entry");
+    assert!(pkg.pinned, "reconcile must preserve `pinned`");
+    assert_eq!(pkg.version, "1.7");
+}
+
 #[test]
 fn test_installed_packages_update_serialises_read_modify_write() {
     let tmp = tempdir().unwrap();
@@ -765,6 +839,31 @@ fn test_installed_packages_update_serialises_read_modify_write() {
     let loaded = InstalledPackages::load(&paths).unwrap();
     assert!(!loaded.is_installed("wget"));
     assert!(loaded.is_installed("jq"));
+}
+
+#[test]
+fn test_save_locked_rejects_guard_for_another_target() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("homebrew"));
+    paths.ensure_dirs().unwrap();
+
+    // A guard acquired for installed.toml must not authorise writing config.
+    let (lock, _state) = InstalledPackages::load_locked(&paths).unwrap();
+    let config = crate::Config::default();
+    let err = config.save_locked(&paths, &lock).unwrap_err();
+    assert!(matches!(err, Error::State(_)));
+
+    // Nor may a guard from a different prefix authorise this state file.
+    let other_tmp = tempdir().unwrap();
+    let other = Paths::new(
+        other_tmp.path().to_path_buf(),
+        other_tmp.path().join("homebrew"),
+    );
+    let (lock2, _state) = InstalledPackages::load_locked(&other).unwrap();
+    let err = InstalledPackages::default()
+        .save_locked(&paths, &lock2)
+        .unwrap_err();
+    assert!(matches!(err, Error::State(_)));
 }
 
 #[test]
