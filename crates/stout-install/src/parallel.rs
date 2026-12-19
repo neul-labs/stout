@@ -4,8 +4,9 @@
 //! for faster installation times.
 
 use crate::error::Result;
-use crate::extract::{extract_bottle, relocate_bottle};
+use crate::extract::{extract_bottle_pending, relocate_bottle, PendingBottle};
 use crate::link::{link_package, LinkResult};
+#[cfg(test)]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,7 +84,7 @@ impl ParallelInstaller {
         bottles: Vec<BottleInfo>,
         cellar: &Path,
         prefix: &Path,
-    ) -> Result<Vec<(String, PathBuf)>> {
+    ) -> Result<Vec<(String, PendingBottle)>> {
         info!(
             "Extracting {} bottles with {} concurrent workers",
             bottles.len(),
@@ -100,7 +101,10 @@ impl ParallelInstaller {
 
         // Store results by original index to avoid name-based reordering, which
         // is O(n^2) and ambiguous when package names repeat.
-        let mut slots: Vec<Option<(String, PathBuf)>> = (0..bottles.len()).map(|_| None).collect();
+        // Pending extractions: each one removes its keg (and restores any
+        // replaced version) if it is dropped without being committed.
+        let mut slots: Vec<Option<(String, PendingBottle)>> =
+            (0..bottles.len()).map(|_| None).collect();
 
         for (idx, bottle) in bottles.into_iter().enumerate() {
             let cellar = cellar.clone();
@@ -129,17 +133,23 @@ impl ParallelInstaller {
                 let cellar_clone = cellar.clone();
                 let prefix_clone = prefix.clone();
 
-                let install_path = tokio::task::spawn_blocking(move || {
-                    let path = extract_bottle(&bottle_path, &cellar_clone)?;
-                    // Relocate Homebrew placeholders to actual paths
-                    relocate_bottle(&path, &prefix_clone)?;
-                    Ok::<_, crate::error::Error>(path)
+                let pending = tokio::task::spawn_blocking(move || {
+                    let pending = extract_bottle_pending(&bottle_path, &cellar_clone)?;
+                    // Relocate Homebrew placeholders to actual paths. On
+                    // failure `pending` is dropped, removing the freshly
+                    // extracted keg and restoring any replaced version.
+                    relocate_bottle(pending.path(), &prefix_clone)?;
+                    Ok::<_, crate::error::Error>(pending)
                 })
                 .await
                 .map_err(|e| crate::error::Error::Other(format!("Task join error: {}", e)))??;
 
-                debug!("Extracted {} to {}", name, install_path.display());
-                Ok(Some((idx, name, install_path)))
+                debug!(
+                    "Extracted {} to {}",
+                    name,
+                    pending.path().display()
+                );
+                Ok(Some((idx, name, pending)))
             });
         }
 
@@ -151,8 +161,8 @@ impl ParallelInstaller {
         let mut first_error: Option<crate::error::Error> = None;
         while let Some(result) = join_set.join_next().await {
             let outcome = match result {
-                Ok(Ok(Some((idx, name, install_path)))) => {
-                    slots[idx] = Some((name, install_path));
+                Ok(Ok(Some((idx, name, pending)))) => {
+                    slots[idx] = Some((name, pending));
                     continue;
                 }
                 Ok(Ok(None)) => continue,
@@ -170,14 +180,13 @@ impl ParallelInstaller {
 
         if let Some(err) = first_error {
             // All spawned tasks have finished (none are abortable while running
-            // on the blocking pool), so nothing else can touch the Cellar now.
-            // Only kegs created by this call are in `slots`.
-            let kegs: Vec<(String, PathBuf)> = slots.iter().flatten().cloned().collect();
-            remove_kegs(&kegs);
+            // on the blocking pool). Dropping the pending extractions removes
+            // only kegs created by this call and restores replaced versions.
+            drop(slots);
             return Err(err);
         }
 
-        let ordered: Vec<(String, PathBuf)> = slots.into_iter().flatten().collect();
+        let ordered: Vec<(String, PendingBottle)> = slots.into_iter().flatten().collect();
 
         info!("Extracted {} bottles", ordered.len());
         Ok(ordered)
@@ -231,7 +240,30 @@ impl ParallelInstaller {
                 let link_install_path = install_path.clone();
 
                 let result = tokio::task::spawn_blocking(move || {
-                    link_package(&link_install_path, &prefix_clone, false)
+                    match link_package(&link_install_path, &prefix_clone, false) {
+                        Ok(result) => Ok(result),
+                        Err(e) => {
+                            // `link_package` may have created some links before
+                            // failing. Remove them so the rollback cannot leave
+                            // dangling symlinks pointing at a removed keg.
+                            match crate::link::unlink_package(
+                                &link_install_path,
+                                &prefix_clone,
+                            ) {
+                                Ok(unlinked) => debug!(
+                                    "Unlinked {} partial link(s) for {} after failure",
+                                    unlinked.len(),
+                                    link_install_path.display()
+                                ),
+                                Err(unlink_err) => warn!(
+                                    "Failed to remove partial links for {}: {}",
+                                    link_install_path.display(),
+                                    unlink_err
+                                ),
+                            }
+                            Err(e)
+                        }
+                    }
                 })
                 .await
                 .map_err(|e| crate::error::Error::Other(format!("Task join error: {}", e)))??;
@@ -313,32 +345,38 @@ impl ParallelInstaller {
         // Phase 2: Link all packages in parallel
         let link_infos: Vec<LinkInfo> = extracted
             .iter()
-            .map(|(name, install_path)| LinkInfo {
+            .map(|(name, pending)| LinkInfo {
                 name: name.clone(),
-                install_path: install_path.clone(),
+                install_path: pending.path().to_path_buf(),
             })
             .collect();
 
         let linked = match self.link_packages(link_infos, prefix).await {
             Ok(linked) => linked,
             Err(e) => {
-                // `link_packages` already unlinked whatever it managed to link,
-                // so only the kegs extracted by this call are left to remove.
-                remove_kegs(&extracted);
+                // `link_packages` already unlinked whatever it managed to link.
+                // Dropping the pending extractions rolls the kegs (and any
+                // replaced previous versions) back exactly.
+                drop(extracted);
                 return Err(e);
             }
         };
 
-        // Combine results
+        // Linking succeeded: commit every extraction, discarding the backups
+        // of any replaced versions.
         let results: Vec<PackageInstallResult> = extracted
             .into_iter()
             .zip(linked)
             .map(
-                |((name, install_path), (_, link_result))| PackageInstallResult {
-                    name,
-                    install_path,
-                    linked_files: link_result.linked,
-                    overwritten_files: link_result.overwritten,
+                |((name, pending), (_, link_result))| {
+                    let install_path = pending.path().to_path_buf();
+                    pending.commit();
+                    PackageInstallResult {
+                        name,
+                        install_path,
+                        linked_files: link_result.linked,
+                        overwritten_files: link_result.overwritten,
+                    }
                 },
             )
             .collect();
@@ -354,6 +392,7 @@ impl ParallelInstaller {
 /// safe; a keg that existed before the call never appears here and is never
 /// deleted. Removal errors are logged and otherwise ignored: the original
 /// failure is more important than a leftover directory.
+#[cfg(test)]
 fn remove_kegs(kegs: &[(String, PathBuf)]) {
     let mut seen: HashSet<&Path> = HashSet::new();
     for (name, path) in kegs {
@@ -525,8 +564,59 @@ mod tests {
             .unwrap();
 
         assert_eq!(extracted.len(), 1);
-        assert_eq!(extracted[0].0, "alpha");
-        assert!(extracted[0].1.join("bin/tool").exists());
+        let (name, pending) = extracted.into_iter().next().unwrap();
+        assert_eq!(name, "alpha");
+        let install_path = pending.path().to_path_buf();
+        assert!(install_path.join("bin/tool").exists());
+        pending.commit();
+        assert!(install_path.join("bin/tool").exists());
+    }
+
+    #[tokio::test]
+    async fn batch_failure_restores_a_replaced_keg() {
+        let tmp = tempdir().unwrap();
+        let source_keg = tmp.path().join("source/alpha/1.0");
+        write_fake_keg(&source_keg);
+        let good_bottle = tmp.path().join("alpha-1.0.bottle.tar.gz");
+        create_bottle(&source_keg, &good_bottle, "alpha", "1.0").unwrap();
+
+        let broken_bottle = tmp.path().join("broken-1.0.bottle.tar.gz");
+        std::fs::write(&broken_bottle, b"not a bottle archive").unwrap();
+
+        let cellar = tmp.path().join("Cellar");
+        let prefix = tmp.path().join("prefix");
+        std::fs::create_dir_all(&prefix).unwrap();
+
+        // The package was installed before this batch and must survive the
+        // failed upgrade: extraction moved it aside, and the pending bottle
+        // restores it when the batch fails.
+        let existing = cellar.join("alpha/1.0");
+        std::fs::create_dir_all(existing.join("bin")).unwrap();
+        std::fs::write(existing.join("bin/tool"), "old").unwrap();
+
+        serial_installer()
+            .extract_bottles(
+                vec![
+                    BottleInfo {
+                        name: "alpha".to_string(),
+                        bottle_path: good_bottle,
+                    },
+                    BottleInfo {
+                        name: "broken".to_string(),
+                        bottle_path: broken_bottle,
+                    },
+                ],
+                &cellar,
+                &prefix,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            std::fs::read_to_string(existing.join("bin/tool")).unwrap(),
+            "old",
+            "the previous keg must be restored after a failed batch"
+        );
     }
 
     #[tokio::test]

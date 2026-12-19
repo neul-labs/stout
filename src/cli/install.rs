@@ -842,27 +842,42 @@ async fn install_formulas(
         }
     }
 
+    // Packages actually queued for reinstall. Only these may be dropped from
+    // state below: removing an entry we could not queue would untrack a
+    // package that is never reinstalled.
+    let mut reinstall_stale = Vec::new();
     for name in &stale_packages {
         plan.already_installed.remove(name);
-        if let Some(info) = db.get_formula(name).ok().flatten() {
-            let is_dep = !plan.requested.contains(name);
-            if is_dep {
-                plan.dependencies.insert(name.clone());
+        // Propagate index read errors rather than treating them as "not found".
+        match db.get_formula(name)? {
+            Some(info) => {
+                let is_dep = !plan.requested.contains(name);
+                if is_dep {
+                    plan.dependencies.insert(name.clone());
+                }
+                plan.steps.push(InstallStep {
+                    name: name.clone(),
+                    version: info.version.clone(),
+                    revision: info.revision,
+                    is_dependency: is_dep,
+                });
+                installed.remove(name);
+                reinstall_stale.push(name.clone());
+                crate::outln!(
+                    "  {} {} {}",
+                    style("→").yellow(),
+                    name,
+                    style("(stale state, will reinstall)").dim()
+                );
             }
-            plan.steps.push(InstallStep {
-                name: name.clone(),
-                version: info.version.clone(),
-                revision: info.revision,
-                is_dependency: is_dep,
-            });
+            None => {
+                crate::output::warn(format!(
+                    "{} is marked installed but is missing from both the Cellar and the index; \
+                     leaving its state entry unchanged",
+                    name
+                ));
+            }
         }
-        installed.remove(name);
-        crate::outln!(
-            "  {} {} {}",
-            style("→").yellow(),
-            name,
-            style("(stale state, will reinstall)").dim()
-        );
     }
 
     // Show plan
@@ -908,9 +923,9 @@ async fn install_formulas(
     // Drop the stale entries recorded above from the state file in one locked
     // update (they are re-added as they are reinstalled). Kept out of the dry
     // run path, which must not touch state.
-    if !stale_packages.is_empty() {
+    if !reinstall_stale.is_empty() {
         installed = InstalledPackages::update(paths, |state| {
-            for name in &stale_packages {
+            for name in &reinstall_stale {
                 state.remove(name);
             }
         })?;
@@ -1123,17 +1138,12 @@ async fn install_formulas(
             .await
             .context("Parallel installation failed")?;
 
-        // Write receipts and update state (must be sequential for state consistency)
+        // Record state, then write receipts (must be sequential for state
+        // consistency). State comes first: if the receipt write fails the keg
+        // is still tracked, instead of being installed and linked but
+        // invisible to list/cleanup/autoremove.
         for ((step, formula), result) in bottle_installs.iter().zip(install_results.iter()) {
             let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
-
-            super::pipeline::write_install_receipt(
-                &result.install_path,
-                formula,
-                !step.is_dependency,
-                false,
-                runtime_deps,
-            )?;
 
             // Persist after each package (under the state lock) so an error on
             // a later package cannot discard the state of bottles already
@@ -1156,6 +1166,14 @@ async fn install_formulas(
                     }
                 }
             })?;
+
+            super::pipeline::write_install_receipt(
+                &result.install_path,
+                formula,
+                !step.is_dependency,
+                false,
+                runtime_deps,
+            )?;
             if result.overwritten_files.is_empty() {
                 crate::outln!(
                     "  {} {} {} ({} files linked)",
@@ -1521,13 +1539,26 @@ pub(crate) async fn resolve_casks(
             let index_base_url = index_base_url.clone();
             let stout_dir = stout_dir.clone();
             let security_policy = security_policy.clone();
+            // Do not swallow index read errors: `None` disables the
+            // signed-json_hash binding and allows an unauthenticated fetch.
             let expected_hash = db
                 .get_cask(&token)
-                .ok()
-                .flatten()
-                .and_then(|info| info.json_hash);
+                .map(|info| info.and_then(|info| info.json_hash));
 
             async move {
+                let expected_hash = match expected_hash {
+                    Ok(hash) => hash,
+                    Err(e) => {
+                        return (
+                            idx,
+                            CaskDownload::failure(
+                                token,
+                                anyhow::Error::new(e).context("database error"),
+                            ),
+                        )
+                    }
+                };
+
                 // Verify cask exists in database (tap casks are fetched directly)
                 let is_tap_cask = token.matches('/').count() == 2;
                 if !is_tap_cask {

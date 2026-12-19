@@ -9,6 +9,7 @@ use crate::{
     verify_extracted_tree_allowing, TempDirGuard,
 };
 use console::style;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use stout_index::Cask;
@@ -306,7 +307,7 @@ fn install_from_dmg_sync(
 fn install_from_pkg_sync(
     cask: &Cask,
     pkg_path: &Path,
-    _options: &CaskInstallOptions,
+    options: &CaskInstallOptions,
 ) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     debug!("Installing package {}...", pkg_path.display());
 
@@ -323,6 +324,70 @@ fn install_from_pkg_sync(
             pkg_path.display()
         )));
     }
+
+    // The app directory the user asked for, and the candidate app paths this
+    // cask may produce. Capture which of them already exist *before* running
+    // the installer: anything that was already there must never be removed by
+    // uninstall (it may belong to another app that happens to share a name).
+    let appdir = options
+        .appdir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/Applications"));
+
+    let mut declared_apps: Vec<(String, PathBuf)> = Vec::new();
+    for artifact in &cask.artifacts {
+        if artifact.artifact_type != "app" {
+            continue;
+        }
+        let Some(source) = &artifact.source else {
+            continue;
+        };
+        // Reject `..` traversal in the app source before joining.
+        if Path::new(source)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            warn!("Skipping unsafe PKG app artifact source: {}", source);
+            continue;
+        }
+        let dest = appdir.join(source.trim_start_matches('/'));
+        if !is_within(&dest, &appdir) {
+            warn!(
+                "Skipping PKG app artifact escaping {}: {}",
+                appdir.display(),
+                source
+            );
+            continue;
+        }
+        declared_apps.push((source.clone(), dest));
+    }
+
+    // Fallback names for PKGs that do not declare app artifacts. These are
+    // only claimed if they appeared during this install.
+    let mut guessed_apps: Vec<(String, PathBuf)> = Vec::new();
+    {
+        let app_names = vec![
+            format!(
+                "{}.app",
+                cask.token.split('-').next().unwrap_or(&cask.token)
+            ),
+            {
+                let mut chars = cask.token.chars();
+                let first = chars.next().unwrap_or('a').to_uppercase();
+                format!("{}{}.app", first, chars.as_str())
+            },
+        ];
+        for app_name in app_names {
+            guessed_apps.push((app_name.clone(), appdir.join(&app_name)));
+        }
+    }
+
+    let existed_before: HashSet<PathBuf> = declared_apps
+        .iter()
+        .chain(guessed_apps.iter())
+        .map(|(_, path)| path.clone())
+        .filter(|path| path.exists())
+        .collect();
 
     // Notify the user that admin privileges are needed and for which app
     eprintln!(
@@ -382,86 +447,44 @@ fn install_from_pkg_sync(
         )));
     }
 
-    // Remove quarantine from installed apps based on cask artifacts
-    // PKG installers typically put apps in /Applications
-    let appdir = PathBuf::from("/Applications");
+    // Record the app artifacts that actually exist now, under the configured
+    // appdir. `preexisting` reflects the pre-install snapshot, not a guess.
     let mut last_installed: Option<PathBuf> = None;
     let mut artifacts: Vec<InstalledArtifact> = Vec::new();
 
-    for artifact in &cask.artifacts {
-        if artifact.artifact_type == "app" {
-            if let Some(source) = &artifact.source {
-                // Reject `..` traversal in the app source before joining.
-                if Path::new(source)
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir))
-                {
-                    warn!("Skipping unsafe PKG app artifact source: {}", source);
-                    continue;
-                }
-                let dest = appdir.join(source.trim_start_matches('/'));
-                if !is_within(&dest, &appdir) {
-                    warn!(
-                        "Skipping PKG app artifact escaping /Applications: {}",
-                        source
-                    );
-                    continue;
-                }
-                if dest.exists() {
-                    debug!("Removing quarantine from {}", dest.display());
-                    if let Err(e) = remove_quarantine(&dest) {
-                        warn!("Failed to remove quarantine from {}: {}", dest.display(), e);
-                    }
-                    artifacts.push(InstalledArtifact {
-                        artifact_type: artifact.artifact_type.clone(),
-                        source: source.clone(),
-                        installed_path: dest.clone(),
-                        preexisting: false,
-                    });
-                    last_installed = Some(dest);
-                }
-            }
+    let record = |source: &str, dest: &Path, artifacts: &mut Vec<InstalledArtifact>| {
+        debug!("Removing quarantine from {}", dest.display());
+        if let Err(e) = remove_quarantine(dest) {
+            warn!("Failed to remove quarantine from {}: {}", dest.display(), e);
+        }
+        artifacts.push(InstalledArtifact {
+            artifact_type: "app".to_string(),
+            source: source.to_string(),
+            installed_path: dest.to_path_buf(),
+            preexisting: existed_before.contains(dest),
+        });
+    };
+
+    for (source, dest) in &declared_apps {
+        if dest.exists() {
+            record(source, dest, &mut artifacts);
+            last_installed = Some(dest.clone());
         }
     }
 
-    // If no artifacts found, try common app name based on cask token
+    // Only fall back to guessed names when no declared artifact was installed.
     if last_installed.is_none() {
-        // Try common naming patterns
-        let app_names = vec![
-            format!(
-                "{}.app",
-                cask.token.split('-').next().unwrap_or(&cask.token)
-            ),
-            // Capitalize first letter (character-aware: `token[1..]` panics on
-            // multi-byte first characters).
-            {
-                let mut chars = cask.token.chars();
-                let first = chars.next().unwrap_or('a').to_uppercase();
-                format!("{}{}.app", first, chars.as_str())
-            },
-        ];
-
-        for app_name in app_names {
-            let dest = appdir.join(&app_name);
+        for (source, dest) in &guessed_apps {
             if dest.exists() {
-                debug!("Removing quarantine from {}", dest.display());
-                if let Err(e) = remove_quarantine(&dest) {
-                    warn!("Failed to remove quarantine from {}: {}", dest.display(), e);
-                }
-                artifacts.push(InstalledArtifact {
-                    artifact_type: "app".to_string(),
-                    source: app_name.clone(),
-                    installed_path: dest.clone(),
-                    preexisting: false,
-                });
-                last_installed = Some(dest);
+                record(source, dest, &mut artifacts);
+                last_installed = Some(dest.clone());
                 break;
             }
         }
     }
 
-    // Return the installed path or a placeholder
-    let path = last_installed.unwrap_or_else(|| PathBuf::from("/Applications"));
+    // Return the installed path or the appdir itself.
+    let path = last_installed.unwrap_or(appdir);
     Ok((path, artifacts))
 }
 

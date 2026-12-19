@@ -253,6 +253,7 @@ fn remove_existing(dest: &Path) -> Result<()> {
 /// An existing keg is renamed aside before extraction and restored if anything
 /// goes wrong, so a corrupt or hostile bottle cannot destroy a working install
 /// or leave a half-populated keg that `scan_cellar` would report as installed.
+#[derive(Debug)]
 struct ExtractionRollback {
     dest: Option<PathBuf>,
     backup: Option<PathBuf>,
@@ -283,11 +284,56 @@ impl Drop for ExtractionRollback {
     }
 }
 
+/// An extracted bottle whose commit has not been finalised.
+///
+/// Dropping this without calling [`PendingBottle::commit`] removes the new keg
+/// and restores the previous keg that extraction replaced. This lets a batch
+/// installer roll back an entire set of extractions (including upgrades) if a
+/// later step, such as linking, fails.
+#[derive(Debug)]
+pub struct PendingBottle {
+    path: PathBuf,
+    rollback: ExtractionRollback,
+}
+
+impl PendingBottle {
+    /// Path to the extracted keg (`<cellar>/<name>/<version>`).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Keep the new keg and discard the previous version's backup.
+    pub fn commit(mut self) {
+        self.rollback.committed = true;
+        if let Some(backup) = self.rollback.backup.take() {
+            if let Err(e) = remove_existing(&backup) {
+                warn!(
+                    "Failed to remove old keg backup {}: {}",
+                    backup.display(),
+                    e
+                );
+            }
+        }
+    }
+}
+
 /// Extract a bottle tarball to the Cellar
 ///
 /// Bottles are tarballs with structure: `<name>/<version>/...`
 /// We extract to: `<cellar>/<name>/<version>/...`
 pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -> Result<PathBuf> {
+    let pending = extract_bottle_pending(bottle_path, cellar)?;
+    let path = pending.path.clone();
+    pending.commit();
+    Ok(path)
+}
+
+/// Extract a bottle and return a [`PendingBottle`] that rolls back the keg
+/// (and restores any replaced version) unless committed.
+pub fn extract_bottle_pending(
+    bottle_path: impl AsRef<Path>,
+    cellar: impl AsRef<Path>,
+) -> Result<PendingBottle> {
     let bottle_path = bottle_path.as_ref();
     let cellar = cellar.as_ref();
 
@@ -566,20 +612,13 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
         }
     }
 
-    // Extraction succeeded: keep the new keg and discard the old one.
-    rollback.committed = true;
-    if let Some(backup) = rollback.backup.take() {
-        if let Err(e) = remove_existing(&backup) {
-            warn!(
-                "Failed to remove old keg backup {}: {}",
-                backup.display(),
-                e
-            );
-        }
-    }
-
+    // Extraction succeeded. The caller decides when to commit; dropping the
+    // pending bottle rolls the keg back instead.
     info!("Extracted to {}", install_path.display());
-    Ok(install_path)
+    Ok(PendingBottle {
+        path: install_path,
+        rollback,
+    })
 }
 
 /// Homebrew placeholder byte patterns used in bottle binaries and text files.
@@ -1410,15 +1449,18 @@ fn relocate_macho_binary(path: &Path, prefix: &str, cellar: &str) -> Result<bool
 
     for &(needle, replacement) in pairs {
         if replacement.len() > needle.len() {
-            // Longer replacements (CELLAR, LIBRARY on ARM Mac) are handled by
-            // install_name_tool for load commands. For embedded strings, we
-            // can't safely expand without parsing Mach-O structure.
+            // Longer replacements (CELLAR/LIBRARY on ARM Mac, or PREFIX under a
+            // long custom prefix) are handled by install_name_tool for load
+            // commands. Embedded strings would need the file to grow, which we
+            // cannot do without parsing Mach-O structure.
             if memmem::find(&new_contents, needle).is_some() {
-                debug!(
-                    "Skipping longer placeholder {:?} in embedded strings of {} \
-                     (expected to be handled by install_name_tool)",
+                warn!(
+                    "Could not relocate placeholder {} in embedded strings of {}: \
+                     replacement '{}' is longer than the placeholder. The \
+                     installed binary may still reference the original path.",
                     std::str::from_utf8(needle).unwrap_or("???"),
-                    path.display()
+                    path.display(),
+                    String::from_utf8_lossy(replacement)
                 );
             }
             continue;
