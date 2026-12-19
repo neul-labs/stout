@@ -199,11 +199,9 @@ impl InstalledPackages {
 
             // HEAD kegs are named `HEAD-<sha>` (or a plain version); keep the
             // recorded HEAD version rather than splitting it as a release.
-            let (version, revision) = if is_head && existing.is_some() {
-                let existing = existing.as_ref().expect("checked is_some");
-                (existing.version.clone(), existing.revision)
-            } else {
-                (version, revision)
+            let (version, revision) = match (is_head, existing.as_ref()) {
+                (true, Some(existing)) => (existing.version.clone(), existing.revision),
+                _ => (version, revision),
             };
 
             self.packages.insert(

@@ -1,11 +1,11 @@
 //! Unlink command - remove symlinks for a package without uninstalling
 
+use super::CliContext;
 use anyhow::{bail, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_install::unlink_package;
 use stout_state::InstalledPackages;
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

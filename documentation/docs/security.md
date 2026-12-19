@@ -37,13 +37,20 @@ HTTP URLs are automatically upgraded to HTTPS.
 
 ## Index Integrity
 
-### Ed25519 Signatures
+### Ed25519 Signatures (opt-in)
 
-The package index is cryptographically signed using Ed25519:
+Stout can verify Ed25519-signed index manifests:
 
-- Every index update includes a signature
-- Signatures are verified before the index is used
-- The public key is embedded in the Stout binary
+- The verifier and embedded public key ship with Stout
+- Signatures are checked when `require_signature = true`
+- Signed manifests are rejected if they are older than `max_signature_age`
+
+!!! warning "Not enforced by default"
+    The public index does not publish signed manifests yet, so the default
+    configuration (`require_signature = false`, `allow_unsigned = true`)
+    accepts unsigned indexes. In this mode, index integrity relies on HTTPS
+    and the SHA-256 checksums in the manifest. Enable signatures once your
+    index publishes them.
 
 ### Signature Verification
 
@@ -51,11 +58,13 @@ The package index is cryptographically signed using Ed25519:
 Index File → SHA256 Hash → Ed25519 Verify → Public Key
 ```
 
-If verification fails, Stout refuses to use the index.
+When signatures are required, Stout refuses to use an unsigned or invalid
+index.
 
 ### Signature Freshness
 
-Signatures include a timestamp. Stout rejects signatures older than the configured maximum age (default: 7 days):
+Signatures include a timestamp. When signatures are required, Stout rejects
+signatures older than the configured maximum age (default: 7 days):
 
 ```toml
 [security]
@@ -118,8 +127,8 @@ allow_unsigned = false
 # Maximum signature age in seconds
 max_signature_age = 604800
 
-# Additional trusted public keys
-trusted_keys = []
+# Additional trusted public keys (hex-encoded Ed25519)
+additional_trusted_keys = []
 ```
 
 ### Recommended Settings
@@ -133,8 +142,11 @@ allow_unsigned = false
 max_signature_age = 604800
 ```
 
-!!! danger "Never Disable Signature Verification"
-    Setting `require_signature = false` or `allow_unsigned = true` removes critical security protections. Only do this in isolated development environments.
+!!! note "Signatures are currently opt-in"
+    The defaults are `require_signature = false` and `allow_unsigned = true`
+    because the public index is not signed yet. Set both to the strict values
+    above once your index publishes signed manifests. Until then, integrity is
+    protected by HTTPS and SHA-256 checksums.
 
 ---
 

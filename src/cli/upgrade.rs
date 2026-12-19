@@ -17,8 +17,8 @@ use stout_install::{
 use stout_state::{split_version_revision, version_string, InstalledPackages};
 use tracing::{debug, warn};
 
-use crate::cli::util::get_remote_head_sha;
 use super::CliContext;
+use crate::cli::util::get_remote_head_sha;
 
 // 5-minute timeout per cask install (covers large app bundles like Handbrake/Raycast)
 const CASK_INSTALL_TIMEOUT_SECS: u64 = 300;
@@ -221,9 +221,8 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Check for cask upgrades (skip if --formula)
     let mut cask_upgrades: Vec<(String, String, String)> = Vec::new(); // (token, old, new)
-    let cask_state_path = paths.stout_dir.join("casks.json");
     if !args.formula {
-        if let Ok(installed_casks) = InstalledCasks::load(&cask_state_path) {
+        if let Ok(installed_casks) = InstalledCasks::load(&paths) {
             let requested: std::collections::HashSet<&str> =
                 args.formulas.iter().map(String::as_str).collect();
             for (token, cask) in installed_casks.iter() {
@@ -778,7 +777,6 @@ pub async fn run(args: Args) -> Result<()> {
     if !cask_upgrades.is_empty() {
         println!("\n{}...", style("Upgrading casks").cyan());
 
-        let cask_cache_dir = paths.stout_dir.join("cache").join("casks");
         let tokens: Vec<String> = cask_upgrades.iter().map(|(t, _, _)| t.clone()).collect();
         let version_map: std::collections::HashMap<String, (String, String)> = cask_upgrades
             .iter()
@@ -832,12 +830,7 @@ pub async fn run(args: Args) -> Result<()> {
 
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(CASK_INSTALL_TIMEOUT_SECS),
-                stout_cask::install_cask(
-                    &cask,
-                    &cask_cache_dir,
-                    &cask_state_path,
-                    &install_options,
-                ),
+                stout_cask::install_cask(&cask, &paths, &install_options),
             )
             .await;
 
@@ -858,16 +851,6 @@ pub async fn run(args: Args) -> Result<()> {
                 }
                 Ok(Ok(_install_path)) => {
                     casks_upgraded += 1;
-
-                    // Update Caskroom so sync sees the correct version. Use the
-                    // cask's own (bare) token, not a tap-qualified input name.
-                    if let Err(e) = stout_install::cask_scan::register_cask_in_caskroom(
-                        &paths.prefix,
-                        &cask.token,
-                        &new_version,
-                    ) {
-                        tracing::debug!("Failed to register {} in Caskroom: {}", cask.token, e);
-                    }
 
                     println!(
                         "  {} {} {} → {}",

@@ -1,10 +1,10 @@
 //! Pin command - prevent packages from being upgraded
 
+use super::CliContext;
 use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
 use stout_state::InstalledPackages;
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

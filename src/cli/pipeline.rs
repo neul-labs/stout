@@ -5,7 +5,7 @@ use std::path::Path;
 use stout_fetch::BottleSpec;
 use stout_index::{Database, Formula};
 use stout_install::{
-    write_receipt, BuildResult, BuildConfig, HeadBuildConfig, HeadBuildResult, HeadBuilder,
+    write_receipt, BuildConfig, BuildResult, HeadBuildConfig, HeadBuildResult, HeadBuilder,
     InstallReceipt, RuntimeDependency, SourceBuilder,
 };
 use stout_state::Paths;
@@ -156,4 +156,3 @@ pub async fn build_from_head(
     let _ = std::fs::remove_dir_all(&work_dir);
     Ok(result)
 }
-

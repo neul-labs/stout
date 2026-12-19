@@ -1,11 +1,11 @@
 //! History command - show package version history
 
+use super::CliContext;
 use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
 use serde::Serialize;
 use stout_state::{HistoryAction, PackageHistory};
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

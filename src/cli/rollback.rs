@@ -4,8 +4,8 @@ use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 
-use stout_state::{InstalledPackages, PackageHistory};
 use super::CliContext;
+use stout_state::{InstalledPackages, PackageHistory};
 
 #[derive(ClapArgs)]
 pub struct Args {

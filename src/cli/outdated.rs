@@ -8,8 +8,8 @@ use stout_audit::compare_versions;
 use stout_index::{Database, IndexSync};
 use stout_state::{version_string, InstalledPackages};
 
-use crate::cli::util::get_remote_head_sha;
 use super::CliContext;
+use crate::cli::util::get_remote_head_sha;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -131,8 +131,7 @@ pub async fn run(args: Args) -> Result<()> {
     let mut outdated_casks: Vec<OutdatedCask> = Vec::new();
 
     if !args.formula {
-        let cask_state_path = paths.stout_dir.join("casks.json");
-        if let Ok(installed_casks) = stout_cask::InstalledCasks::load(&cask_state_path) {
+        if let Ok(installed_casks) = stout_cask::InstalledCasks::load(&paths) {
             let requested: std::collections::HashSet<&str> =
                 args.formulas.iter().map(String::as_str).collect();
             for (token, cask) in installed_casks.iter() {

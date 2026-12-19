@@ -1,5 +1,6 @@
 //! Why command - show why a package is installed (reverse dependency chain)
 
+use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
@@ -7,7 +8,6 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use stout_index::{Database, DependencyType};
 use stout_state::InstalledPackages;
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

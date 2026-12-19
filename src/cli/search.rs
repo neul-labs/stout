@@ -1,10 +1,10 @@
 //! Search command
 
+use super::CliContext;
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_index::Database;
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

@@ -8,8 +8,8 @@ use stout_install::cask_scan::scan_caskroom;
 use stout_install::cellar::{scan_cellar, scan_cellar_package};
 use stout_state::{now_rfc3339, split_version_revision, version_string, InstalledPackages, Paths};
 
-use crate::cli::import::import_cellar_package;
 use super::CliContext;
+use crate::cli::import::import_cellar_package;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -152,8 +152,7 @@ pub fn detect_drift(installed: &InstalledPackages, paths: &Paths) -> Result<Vec<
 
     // Scan Casks
     let brew_casks = scan_caskroom(&paths.prefix).unwrap_or_default();
-    let cask_state_path = paths.stout_dir.join("casks.json");
-    let cask_state = InstalledCasks::load(&cask_state_path)?;
+    let cask_state = InstalledCasks::load(paths)?;
 
     // Check for casks installed but not in state, or version changed
     for cask in &brew_casks {
@@ -277,8 +276,7 @@ pub fn apply_changes(
 ) -> Result<usize> {
     let mut applied = 0;
 
-    let cask_state_path = paths.stout_dir.join("casks.json");
-    let mut cask_state = InstalledCasks::load(&cask_state_path)?;
+    let mut cask_state = InstalledCasks::load(paths)?;
 
     for change in changes {
         match change {
@@ -391,7 +389,7 @@ pub fn apply_changes(
         }
     }
 
-    cask_state.save(&cask_state_path)?;
+    cask_state.save(paths)?;
 
     Ok(applied)
 }

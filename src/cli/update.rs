@@ -1,11 +1,11 @@
 //! Update command
 
+use super::CliContext;
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
 use stout_index::{Database, IndexSync};
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

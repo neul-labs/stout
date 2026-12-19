@@ -7,7 +7,7 @@ use clap::Args as ClapArgs;
 use console::style;
 use stout_index::{Database, DependencyType};
 use stout_install::{remove_package, scan_cellar, scan_cellar_package, unlink_package};
-use stout_state::{InstalledPackages, Paths};
+use stout_state::{Config, InstalledPackages, Paths};
 
 use super::services;
 use super::CliContext;
@@ -129,21 +129,20 @@ pub async fn run(args: Args) -> Result<()> {
         bail!("No packages specified");
     }
 
-    let CliContext { paths, .. } = CliContext::load()?;
+    let CliContext { paths, config } = CliContext::load()?;
     let mut installed = InstalledPackages::load(&paths)?;
-    let cask_state_path = paths.stout_dir.join("casks.json");
     let db = Database::open(paths.index_db()).ok();
 
     for name in &args.formulas {
         // Determine if this is a formula or cask
         let is_formula_installed = installed.get(name).is_some();
         let is_cask_installed = !args.formula
-            && stout_cask::InstalledCasks::load(&cask_state_path)
+            && stout_cask::InstalledCasks::load(&paths)
                 .ok()
                 .is_some_and(|c| cask_is_installed(&c, name));
 
         if args.cask {
-            uninstall_cask(name, &cask_state_path, &paths, args.zap, args.dry_run).await?;
+            uninstall_cask(name, &paths, &config, db.as_ref(), args.zap, args.dry_run).await?;
         } else if args.formula || is_formula_installed {
             uninstall_formula(
                 name,
@@ -154,7 +153,7 @@ pub async fn run(args: Args) -> Result<()> {
                 args.dry_run,
             )?;
         } else if is_cask_installed {
-            uninstall_cask(name, &cask_state_path, &paths, args.zap, args.dry_run).await?;
+            uninstall_cask(name, &paths, &config, db.as_ref(), args.zap, args.dry_run).await?;
         } else {
             bail!("{} is not installed", name);
         }
@@ -319,15 +318,47 @@ const ZAP_LIMITATION: &str =
 
 async fn uninstall_cask(
     name: &str,
-    cask_state_path: &std::path::Path,
     paths: &stout_state::Paths,
+    config: &Config,
+    db: Option<&Database>,
     zap: bool,
     dry_run: bool,
 ) -> Result<()> {
-    let installed_casks = stout_cask::InstalledCasks::load(cask_state_path)?;
+    let installed_casks = stout_cask::InstalledCasks::load(paths)?;
 
     match installed_casks.get(name) {
         Some(cask) => {
+            // Metadata records exactly what was installed. Without it (e.g. a
+            // cask installed by Homebrew), resolve the definition so we can
+            // derive the artifact paths, as `brew uninstall --cask` does.
+            let needs_definition = cask.artifacts.iter().all(|a| a.artifact_type == "zap")
+                || (zap && !cask.artifacts.iter().any(|a| a.artifact_type == "zap"));
+            let definition = if needs_definition {
+                resolve_cask_definition(name, db, config, paths).await
+            } else {
+                None
+            };
+
+            if cask.artifacts.is_empty() && definition.is_none() {
+                eprintln!(
+                    "{} no install metadata for {}; only the Caskroom entry will be removed (application files may remain)",
+                    style("warning:").yellow().bold(),
+                    name
+                );
+            }
+            if let Some(definition) = &definition {
+                if definition
+                    .artifacts
+                    .iter()
+                    .any(|a| a.artifact_type == "pkg")
+                {
+                    eprintln!(
+                        "{} {} installs a PKG; its payload cannot be derived and may need to be removed manually",
+                        style("warning:").yellow().bold(),
+                        name
+                    );
+                }
+            }
             if dry_run {
                 println!(
                     "Would uninstall {} {}{}",
@@ -353,16 +384,7 @@ async fn uninstall_cask(
                 style(format!("Uninstalling {} {}", name, cask.version)).cyan()
             );
 
-            stout_cask::uninstall_cask(name, cask_state_path, zap).await?;
-
-            // Remove from Caskroom so sync doesn't see a stale entry
-            if let Err(e) = stout_install::cask_scan::unregister_cask_from_caskroom(
-                &paths.prefix,
-                name,
-                &cask.version,
-            ) {
-                tracing::debug!("Failed to unregister {} from Caskroom: {}", name, e);
-            }
+            stout_cask::uninstall_cask(name, paths, zap, definition.as_ref()).await?;
 
             println!("  {} {} {}", style("✓").green(), name, cask.version);
         }
@@ -372,6 +394,28 @@ async fn uninstall_cask(
     }
 
     Ok(())
+}
+
+/// Resolve a cask definition for uninstall when no stout metadata is available.
+///
+/// Uses the same index/tap resolution as install, with a short timeout so an
+/// offline uninstall cannot hang.
+async fn resolve_cask_definition(
+    token: &str,
+    db: Option<&Database>,
+    config: &Config,
+    paths: &Paths,
+) -> Option<stout_index::Cask> {
+    let db = db?;
+    let tokens = [token.to_string()];
+    let resolve = super::install::resolve_casks(&tokens, db, config, paths);
+    match tokio::time::timeout(std::time::Duration::from_secs(15), resolve).await {
+        Ok(downloads) => downloads.into_iter().find_map(|download| download.cask),
+        Err(_) => {
+            tracing::warn!("timed out resolving cask '{}' for uninstall", token);
+            None
+        }
+    }
 }
 
 #[cfg(test)]

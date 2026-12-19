@@ -1,11 +1,11 @@
 //! Audit command - scan for vulnerabilities in installed packages
 
+use super::CliContext;
 use anyhow::{bail, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_audit::{AuditReport, Severity, VulnDatabase, VulnDatabaseConfig};
 use stout_state::InstalledPackages;
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

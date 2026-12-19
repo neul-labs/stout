@@ -24,14 +24,14 @@ pub struct CaskInstallOptions {
 /// Install a cask
 pub async fn install_cask(
     cask: &Cask,
-    cache_dir: &Path,
-    state_path: &Path,
+    paths: &stout_state::Paths,
     options: &CaskInstallOptions,
 ) -> Result<PathBuf> {
     let token = &cask.token;
+    let cache_dir = paths.stout_dir.join("cache").join("casks");
 
     // Check if already installed (advisory; the final update re-reads under lock)
-    let installed_casks = InstalledCasks::load(state_path)?;
+    let installed_casks = InstalledCasks::load(paths)?;
     if installed_casks.is_installed(token) && !options.force {
         return Err(Error::InstallFailed(format!(
             "{} is already installed. Use --force to reinstall.",
@@ -79,7 +79,7 @@ pub async fn install_cask(
 
     // Download artifact
     let artifact_path =
-        download_cask_artifact(url, cache_dir, token, sha256, artifact_type).await?;
+        download_cask_artifact(url, &cache_dir, token, sha256, artifact_type).await?;
 
     // Re-detect the type from the actual bytes: cask metadata/URLs can be wrong
     // (e.g. an updated release changes its archive extension), and magic-byte
@@ -119,7 +119,7 @@ pub async fn install_cask(
     // overwritten by the snapshot loaded before the (long) download. Merge
     // artifact lists rather than replacing them: the other process may have
     // installed paths this run did not record.
-    InstalledCasks::update(state_path, |state| {
+    InstalledCasks::update(paths, |state| {
         let mut entry = installed.clone();
         if let Some(existing) = state.get(token) {
             for artifact in &existing.artifacts {
@@ -168,6 +168,32 @@ async fn install_artifact_recorded(
     }
 }
 
+/// Derive the paths a cask would install without installing it.
+///
+/// Used to uninstall casks that stout did not install (e.g. Homebrew-managed
+/// casks), where no per-artifact metadata exists.
+pub(crate) fn derive_installed_artifacts(
+    cask: &Cask,
+    prefix: &Path,
+    appdir: &Path,
+) -> Vec<InstalledArtifact> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::derive_installed_artifacts(cask, prefix, appdir)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::derive_installed_artifacts(cask, prefix, appdir)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (cask, prefix, appdir);
+        Vec::new()
+    }
+}
+
 /// Install an artifact based on type (primary path only).
 #[allow(dead_code)]
 async fn install_artifact(
@@ -184,8 +210,13 @@ async fn install_artifact(
 }
 
 /// Uninstall a cask
-pub async fn uninstall_cask(token: &str, state_path: &Path, zap: bool) -> Result<()> {
-    let installed_casks = InstalledCasks::load(state_path)?;
+pub async fn uninstall_cask(
+    token: &str,
+    paths: &stout_state::Paths,
+    zap: bool,
+    definition: Option<&Cask>,
+) -> Result<()> {
+    let installed_casks = InstalledCasks::load(paths)?;
 
     // Tap-qualified names (`user/tap/foo`) are installed under the cask's bare
     // token (`foo`), matching Homebrew's Caskroom layout. Resolve the key so
@@ -209,6 +240,33 @@ pub async fn uninstall_cask(token: &str, state_path: &Path, zap: bool) -> Result
         .cloned()
         .ok_or_else(|| Error::UninstallFailed(format!("{} is not installed", token)))?;
 
+    // Prefer the provenance recorded at install time. When there is none
+    // (for example a cask installed by Homebrew), derive the paths from the
+    // cask definition instead. This is what `brew uninstall --cask` does.
+    let mut artifacts = installed.artifacts.clone();
+    let mut primary_path = installed.artifact_path.clone();
+
+    let has_install_artifacts = artifacts
+        .iter()
+        .any(|artifact| artifact.artifact_type != "zap");
+    if !has_install_artifacts {
+        if let Some(cask) = definition {
+            let derived =
+                derive_installed_artifacts(cask, &paths.prefix, Path::new("/Applications"));
+            if !derived.is_empty() {
+                primary_path = derived[0].installed_path.clone();
+                artifacts.extend(derived);
+            }
+        }
+    }
+
+    // Older metadata may not record zap targets; derive them on demand.
+    if zap && !artifacts.iter().any(|a| a.artifact_type == "zap") {
+        if let Some(cask) = definition {
+            artifacts.extend(collect_zap_artifacts(cask));
+        }
+    }
+
     // Collect every recorded path, plus the primary artifact path. Zap paths
     // (preferences/caches) are only touched when `zap` is requested. Paths that
     // already existed and were left untouched during install (`preexisting`)
@@ -216,7 +274,7 @@ pub async fn uninstall_cask(token: &str, state_path: &Path, zap: bool) -> Result
     let mut preexisting: Vec<PathBuf> = Vec::new();
     let mut targets: Vec<PathBuf> = Vec::new();
     let mut zap_count = 0usize;
-    for artifact in &installed.artifacts {
+    for artifact in &artifacts {
         let is_zap = artifact.artifact_type == "zap";
         if is_zap {
             zap_count += 1;
@@ -232,8 +290,8 @@ pub async fn uninstall_cask(token: &str, state_path: &Path, zap: bool) -> Result
         }
     }
 
-    if !preexisting.contains(&installed.artifact_path) {
-        targets.push(installed.artifact_path.clone());
+    if !preexisting.contains(&primary_path) {
+        targets.push(primary_path.clone());
     }
 
     // De-duplicate while preserving order.
@@ -241,14 +299,24 @@ pub async fn uninstall_cask(token: &str, state_path: &Path, zap: bool) -> Result
     targets.dedup();
 
     for target in targets {
-        remove_path_safely(&target)?;
+        remove_path_safely(&target, &paths.prefix)?;
     }
 
     // Remove from state under the lock, re-reading first so concurrent cask
     // state changes are preserved.
-    InstalledCasks::update(state_path, |state| {
+    InstalledCasks::update(paths, |state| {
         state.remove(&key);
     })?;
+
+    // Remove the Caskroom entry (including our metadata) only after the state
+    // update succeeds, so a failure cannot orphan the install record.
+    if let Err(e) = stout_state::caskroom::unregister_cask_from_caskroom(
+        &paths.prefix,
+        &key,
+        &installed.version,
+    ) {
+        tracing::debug!("Failed to unregister {} from Caskroom: {}", key, e);
+    }
 
     if zap {
         debug!(
@@ -262,8 +330,9 @@ pub async fn uninstall_cask(token: &str, state_path: &Path, zap: bool) -> Result
 }
 
 /// Roots from which stout is allowed to remove files during uninstall.
-fn removal_roots() -> Vec<PathBuf> {
+fn removal_roots(prefix: &Path) -> Vec<PathBuf> {
     let mut roots = vec![
+        prefix.to_path_buf(),
         PathBuf::from("/Applications"),
         PathBuf::from("/Library"),
         PathBuf::from("/usr/local"),
@@ -275,7 +344,7 @@ fn removal_roots() -> Vec<PathBuf> {
 }
 
 /// Remove a file or directory only if it lives strictly inside a managed root.
-fn remove_path_safely(path: &Path) -> Result<()> {
+fn remove_path_safely(path: &Path, prefix: &Path) -> Result<()> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -304,7 +373,7 @@ fn remove_path_safely(path: &Path) -> Result<()> {
     // Refuse to remove a root itself or anything outside the allow-list. This
     // prevents a placeholder such as `/Applications` stored as an artifact
     // path from wiping an entire system directory.
-    let allowed = removal_roots()
+    let allowed = removal_roots(prefix)
         .iter()
         .any(|root| path.starts_with(root) && path != root.as_path());
     if !allowed {
@@ -513,8 +582,158 @@ mod tests {
     fn remove_path_safely_refuses_unmanaged_locations() {
         // A path outside every managed root must not be touched (and must not
         // error, so a stale state entry does not block uninstall).
-        assert!(remove_path_safely(Path::new("/definitely/not/managed")).is_ok());
+        assert!(remove_path_safely(
+            Path::new("/definitely/not/managed"),
+            Path::new("/opt/homebrew")
+        )
+        .is_ok());
         // Managed roots themselves must not be removed.
-        assert!(remove_path_safely(Path::new("/Applications")).is_ok());
+        assert!(remove_path_safely(Path::new("/Applications"), Path::new("/opt/homebrew")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod derivation_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use stout_index::{Cask, CaskArtifact, CaskDependsOn, CaskSha256};
+
+    fn cask(artifacts: Vec<CaskArtifact>) -> Cask {
+        Cask {
+            token: "firefox".to_string(),
+            name: vec!["Firefox".to_string()],
+            version: "120.0".to_string(),
+            desc: None,
+            homepage: None,
+            tap: "homebrew/cask".to_string(),
+            url: None,
+            sha256: CaskSha256::NoCheck,
+            artifacts,
+            depends_on: CaskDependsOn::default(),
+            caveats: None,
+            auto_updates: false,
+            deprecated: false,
+            disabled: false,
+            container: None,
+            url_specs: HashMap::new(),
+        }
+    }
+
+    fn artifact(kind: &str, source: &str) -> CaskArtifact {
+        CaskArtifact {
+            artifact_type: kind.to_string(),
+            source: Some(source.to_string()),
+            stanza: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn derives_app_binary_font_and_generic_paths() {
+        let cask = cask(vec![
+            artifact("app", "Firefox.app"),
+            artifact("binary", "Firefox.app/Contents/MacOS/firefox"),
+            artifact("font", "SomeFont.ttf"),
+            CaskArtifact {
+                artifact_type: "artifact".to_string(),
+                source: Some("bundle".to_string()),
+                stanza: Some(vec![serde_json::json!({
+                    "target": "$HOMEBREW_PREFIX/share/firefox"
+                })]),
+            },
+            artifact("pkg", "Firefox.pkg"),
+        ]);
+
+        let paths = derive_installed_artifacts(
+            &cask,
+            Path::new("/opt/homebrew"),
+            Path::new("/Applications"),
+        );
+
+        assert!(paths
+            .iter()
+            .any(|a| a.installed_path == Path::new("/Applications/Firefox.app")));
+        assert!(paths
+            .iter()
+            .any(|a| a.installed_path == Path::new("/opt/homebrew/bin/firefox")));
+        assert!(paths
+            .iter()
+            .any(|a| a.installed_path.ends_with("Library/Fonts/SomeFont.ttf")));
+        assert!(paths
+            .iter()
+            .any(|a| a.installed_path == Path::new("/opt/homebrew/share/firefox")));
+        assert!(
+            !paths.iter().any(|a| a.artifact_type == "pkg"),
+            "pkg payloads cannot be derived safely"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn derives_zap_paths_from_the_definition() {
+        let cask = cask(vec![CaskArtifact {
+            artifact_type: "zap".to_string(),
+            source: Some("~/Library/Caches/org.mozilla.firefox".to_string()),
+            stanza: None,
+        }]);
+
+        let paths = collect_zap_artifacts(&cask);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].artifact_type, "zap");
+        assert!(paths[0]
+            .installed_path
+            .ends_with("Library/Caches/org.mozilla.firefox"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn uninstall_derives_paths_for_a_cask_without_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = stout_state::Paths::new(tmp.path().join("stout"), tmp.path().join("prefix"));
+        let token = "stout-test-nonexistent";
+
+        // Simulate a cask installed outside stout: Caskroom entry, no metadata.
+        std::fs::create_dir_all(
+            stout_state::caskroom::caskroom_path(&paths.prefix)
+                .join(token)
+                .join("1.0"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(paths.prefix.join("bin")).unwrap();
+        let binary = paths.prefix.join("bin").join(token);
+        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+
+        let mut definition = cask(vec![artifact("binary", token)]);
+        definition.token = token.to_string();
+
+        uninstall_cask(token, &paths, false, Some(&definition))
+            .await
+            .unwrap();
+
+        assert!(!binary.exists(), "derived binary path should be removed");
+        assert!(
+            !stout_state::caskroom::caskroom_path(&paths.prefix)
+                .join(token)
+                .exists(),
+            "Caskroom entry should be removed"
+        );
+        assert!(!InstalledCasks::load(&paths).unwrap().is_installed(token));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn derives_appimage_and_bin_paths() {
+        let cask = cask(vec![]);
+        let paths = derive_installed_artifacts(
+            &cask,
+            Path::new("/home/user/.local/stout"),
+            Path::new("/home/user/Applications"),
+        );
+        assert!(paths.iter().any(|a| a
+            .installed_path
+            .ends_with("stout/appimages/firefox.AppImage")));
+        assert!(paths
+            .iter()
+            .any(|a| a.installed_path.ends_with(".local/bin/firefox")));
     }
 }

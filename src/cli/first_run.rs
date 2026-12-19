@@ -35,8 +35,7 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
 
     // Check for untracked casks
     let brew_casks = scan_caskroom(&paths.prefix).unwrap_or_default();
-    let cask_state_path = paths.stout_dir.join("casks.json");
-    let cask_state = InstalledCasks::load(&cask_state_path)?;
+    let cask_state = InstalledCasks::load(paths)?;
     let untracked_casks: Vec<_> = brew_casks
         .iter()
         .filter(|cask| !cask_state.is_installed(&cask.token))
@@ -111,7 +110,7 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
 
     // Import untracked casks
     if !untracked_casks.is_empty() {
-        let mut cask_state = InstalledCasks::load(&cask_state_path)?;
+        let mut cask_state = InstalledCasks::load(paths)?;
         for cask in &untracked_casks {
             let timestamp = crate::cli::import::timestamp_now_iso();
             let imported_cask = stout_cask::InstalledCask {
@@ -126,7 +125,7 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
             };
             cask_state.add(&cask.token, imported_cask);
         }
-        cask_state.save(&cask_state_path)?;
+        cask_state.save(paths)?;
     }
 
     println!(

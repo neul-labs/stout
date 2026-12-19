@@ -1,10 +1,10 @@
 //! Tap command for managing custom formula repositories
 
+use super::CliContext;
 use anyhow::{bail, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use stout_state::{Paths, Tap, TapManager};
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

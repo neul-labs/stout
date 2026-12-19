@@ -1,10 +1,10 @@
 //! List command
 
+use super::CliContext;
 use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
 use stout_state::{InstalledPackage, InstalledPackages, Paths};
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -137,8 +137,7 @@ fn list_json(args: &Args, paths: &Paths, show_formulas: bool, show_casks: bool) 
     }
 
     if show_casks {
-        let cask_state_path = paths.stout_dir.join("casks.json");
-        let installed_casks = stout_cask::InstalledCasks::load(&cask_state_path)?;
+        let installed_casks = stout_cask::InstalledCasks::load(paths)?;
         let mut casks: Vec<(&String, &stout_cask::InstalledCask)> =
             installed_casks.iter().collect();
         casks.sort_by(|a, b| a.0.cmp(b.0));
@@ -280,8 +279,7 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
 }
 
 fn list_casks(args: &Args, paths: &Paths) -> Result<()> {
-    let cask_state_path = paths.stout_dir.join("casks.json");
-    let installed_casks = stout_cask::InstalledCasks::load(&cask_state_path)?;
+    let installed_casks = stout_cask::InstalledCasks::load(paths)?;
 
     if installed_casks.count() == 0 {
         if args.formula {

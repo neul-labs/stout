@@ -1,10 +1,10 @@
 //! Switch command - switch between installed versions of a package
 
+use super::CliContext;
 use anyhow::{bail, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_state::{InstalledPackages, PackageHistory, Paths};
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

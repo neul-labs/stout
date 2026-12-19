@@ -1,12 +1,12 @@
 //! Lock command for managing lockfiles
 
+use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use std::path::PathBuf;
 use stout_index::{Database, IndexSync};
 use stout_state::{InstalledPackages, LockedPackage, Lockfile, Paths};
-use super::CliContext;
 
 /// Build CLI args to route an install through the real install path.
 fn install_args(packages: Vec<String>) -> crate::cli::install::Args {

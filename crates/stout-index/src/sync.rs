@@ -80,7 +80,9 @@ fn manifest_is_newer_than(manifest: &Manifest, db: &Database) -> Result<bool> {
 /// Stream a response body into memory, aborting as soon as `max` bytes have
 /// been exceeded rather than buffering the whole body first.
 pub(crate) async fn read_capped(response: reqwest::Response, max: u64) -> Result<Vec<u8>> {
-    stout_util::read_capped(response, max).await.map_err(map_util_error)
+    stout_util::read_capped(response, max)
+        .await
+        .map_err(map_util_error)
 }
 
 /// Read a reader fully into memory, failing if it produces more than `max`

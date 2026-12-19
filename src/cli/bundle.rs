@@ -1,5 +1,6 @@
 //! Bundle command - Brewfile management
 
+use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
@@ -8,7 +9,6 @@ use stout_bundle::{BrewEntry, Brewfile, CaskEntry, TapEntry};
 use stout_cask::{install_cask, CaskInstallOptions, InstalledCasks};
 use stout_index::{Database, IndexSync};
 use stout_state::{InstalledPackages, Paths, Tap, TapManager};
-use super::CliContext;
 
 /// The built-in default tap is always present in [`TapManager`]; exclude it
 /// from dumps so generated Brewfiles only contain user-added taps.
@@ -214,8 +214,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
         .context("Failed to open index. Run 'stout update' first.")?;
 
     let installed_formulas = InstalledPackages::load(&paths)?;
-    let state_path = paths.stout_dir.join("casks.json");
-    let installed_casks = InstalledCasks::load(&state_path)?;
+    let installed_casks = InstalledCasks::load(&paths)?;
 
     // Track what needs to be installed
     let mut taps_to_add: Vec<&TapEntry> = Vec::new();
@@ -381,7 +380,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
                 }
             };
 
-            match install_cask(&full_cask, &cache_dir, &state_path, &options).await {
+            match install_cask(&full_cask, &paths, &options).await {
                 Ok(path) => {
                     println!(
                         "  {} {} installed to {}",
@@ -420,8 +419,7 @@ async fn run_dump(brewfile_path: &Path, args: DumpArgs) -> Result<()> {
 
     let paths = Paths::default();
     let installed = InstalledPackages::load(&paths)?;
-    let state_path = paths.stout_dir.join("casks.json");
-    let installed_casks = InstalledCasks::load(&state_path)?;
+    let installed_casks = InstalledCasks::load(&paths)?;
 
     // Collect formulas. With `--all` include dependencies too (not just
     // explicitly requested packages); otherwise only requested ones.
@@ -460,8 +458,7 @@ async fn run_check(brewfile_path: &Path, args: CheckArgs, trust: bool) -> Result
 
     let paths = Paths::default();
     let installed = InstalledPackages::load(&paths)?;
-    let state_path = paths.stout_dir.join("casks.json");
-    let installed_casks = InstalledCasks::load(&state_path)?;
+    let installed_casks = InstalledCasks::load(&paths)?;
 
     let mut missing_formulas = Vec::new();
     let mut missing_casks = Vec::new();
@@ -561,8 +558,7 @@ async fn run_cleanup(brewfile_path: &Path, args: CleanupArgs, trust: bool) -> Re
 
     let paths = Paths::default();
     let installed = InstalledPackages::load(&paths)?;
-    let state_path = paths.stout_dir.join("casks.json");
-    let installed_casks = InstalledCasks::load(&state_path)?;
+    let installed_casks = InstalledCasks::load(&paths)?;
 
     // Find formulas not in Brewfile
     let brewfile_formulas: std::collections::HashSet<_> =
