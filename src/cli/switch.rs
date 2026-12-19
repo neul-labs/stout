@@ -35,7 +35,9 @@ pub async fn run(args: Args) -> Result<()> {
     })?;
     // Include the revision so `switch` targets/compares the actual Cellar
     // directory (e.g. 1.2.3_1), not just the bare version.
-    let current_version = stout_state::version_string(&current.version, current.revision);
+    let current_bare = current.version.clone();
+    let current_revision = current.revision;
+    let current_version = stout_state::version_string(&current_bare, current_revision);
 
     // Check if target version is in cellar
     let available_versions = paths.installed_versions(&args.formula);
@@ -110,9 +112,21 @@ pub async fn run(args: Args) -> Result<()> {
     // Determine if this is upgrade or downgrade
     if stout_audit::compare_versions(&args.version, &current_version) == std::cmp::Ordering::Greater
     {
-        history.record_upgrade(&args.formula, &target_bare, target_rev, &current_version, 0);
+        history.record_upgrade(
+            &args.formula,
+            &target_bare,
+            target_rev,
+            &current_bare,
+            current_revision,
+        );
     } else {
-        history.record_downgrade(&args.formula, &target_bare, target_rev, &current_version, 0);
+        history.record_downgrade(
+            &args.formula,
+            &target_bare,
+            target_rev,
+            &current_bare,
+            current_revision,
+        );
     }
     history.save(&paths)?;
 

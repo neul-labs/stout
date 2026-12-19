@@ -6,7 +6,7 @@ use crate::install::CaskInstallOptions;
 use crate::state::InstalledArtifact;
 use crate::{
     is_within, remove_temp_dir, validate_archive_members, validate_token, verify_extracted_tree,
-    TempDirGuard,
+    verify_extracted_tree_allowing, TempDirGuard,
 };
 use console::style;
 use std::io::Write;
@@ -267,8 +267,15 @@ fn install_from_dmg_sync(
 
     // Install based on cask artifacts metadata. Verify the mounted tree first:
     // a malicious DMG can contain a symlink that points outside the mount,
-    // which `exists`/`fs::copy` would otherwise happily follow.
-    let result = verify_extracted_tree(&mount_point)
+    // which `exists`/`fs::copy` would otherwise happily follow. Mounted images
+    // legitimately carry a top-level `Applications` symlink pointing at the
+    // real install destination (the drag-and-drop hint), so that destination is
+    // allowlisted while every other escape is still rejected.
+    let appdir = options
+        .appdir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/Applications"));
+    let result = verify_extracted_tree_allowing(&mount_point, &[appdir])
         .and_then(|_| install_cask_artifacts(cask, &mount_point, options));
 
     // Always try to unmount, even on error
@@ -668,7 +675,21 @@ fn install_cask_artifacts(
                         std::fs::create_dir_all(&base)?;
                         let dest = base.join(src_path.file_name().unwrap());
                         confine_dest(&dest, &allowed)?;
-                        if dest.exists() && options.force {
+                        // Like the generic-artifact branch, never clobber an
+                        // existing path without --force: record it as
+                        // preexisting so uninstall leaves it alone.
+                        if dest.exists() && !options.force {
+                            debug!("{} already exists, skipping", dest.display());
+                            artifacts.push(InstalledArtifact {
+                                artifact_type: artifact.artifact_type.clone(),
+                                source: source.clone(),
+                                installed_path: dest.clone(),
+                                preexisting: true,
+                            });
+                            last_installed = Some(dest);
+                            continue;
+                        }
+                        if dest.exists() {
                             if dest.is_dir() {
                                 std::fs::remove_dir_all(&dest)?;
                             } else {
@@ -1021,6 +1042,23 @@ fn install_from_archive_sync(
     install_cask_artifacts(cask, &temp_dir, options)
 }
 
+/// Read a `<key>name</key>` boolean from an XML plist.
+///
+/// `hdiutil imageinfo -plist` emits every documented property, including
+/// `Software License Agreement` with a `<false/>` value for ordinary images,
+/// so the key's presence says nothing; only its value does.
+fn plist_bool(xml: &str, key: &str) -> Option<bool> {
+    let needle = format!("<key>{}</key>", key);
+    let rest = xml.split_once(&needle)?.1.trim_start();
+    if rest.starts_with("<true/>") {
+        Some(true)
+    } else if rest.starts_with("<false/>") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Detect whether a DMG carries a Software License Agreement by inspecting the
 /// output of `hdiutil imageinfo` for the documented
 /// `Software License Agreement` plist property.
@@ -1035,13 +1073,11 @@ fn dmg_has_license_agreement(dmg_path: &Path) -> bool {
         .stdin(std::process::Stdio::null())
         .output();
     match output {
-        Ok(out) => {
+        Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            stdout.contains("Software License Agreement")
-                || stderr.contains("Software License Agreement")
+            plist_bool(&stdout, "Software License Agreement").unwrap_or(false)
         }
-        Err(_) => false,
+        _ => false,
     }
 }
 
@@ -1211,6 +1247,10 @@ fn unmount_dmg(mount_point: &Path) -> Result<()> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         warn!("Failed to unmount DMG: {}", stderr);
+        // The volume is still attached: never recurse into a mounted image.
+        // Removing the mount point now would delete files from the mounted
+        // filesystem (or fail halfway through).
+        return Ok(());
     }
 
     // The mount point is a unique temp directory created by `mount_dmg`.
@@ -1377,6 +1417,29 @@ mod tests {
         assert!(confine_dest(Path::new("/Applications/Thing.app"), &allowed).is_ok());
         assert!(confine_dest(Path::new("/etc/passwd"), &allowed).is_err());
         assert!(confine_dest(Path::new("/opt/homebrew/../etc"), &allowed).is_err());
+    }
+
+    #[test]
+    fn plist_bool_reads_license_agreement_value() {
+        // `hdiutil imageinfo -plist` always includes the key; only the value
+        // distinguishes an SLA-licensed image from an ordinary one.
+        let without = "<dict>\n\t<key>Software License Agreement</key>\n\t<false/>\n</dict>";
+        assert_eq!(
+            plist_bool(without, "Software License Agreement"),
+            Some(false)
+        );
+
+        let with = "<dict>\n\t<key>Software License Agreement</key>\n\t<true/>\n</dict>";
+        assert_eq!(plist_bool(with, "Software License Agreement"), Some(true));
+
+        assert_eq!(
+            plist_bool("<dict></dict>", "Software License Agreement"),
+            None
+        );
+        assert_eq!(
+            plist_bool("<key>Other</key><true/>", "Software License Agreement"),
+            None
+        );
     }
 
     #[test]

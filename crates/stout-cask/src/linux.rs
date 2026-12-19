@@ -93,8 +93,34 @@ fn install_appimage_sync(
     std::fs::create_dir_all(&bin_dir)?;
 
     let bin_link = bin_dir.join(token);
-    if bin_link.exists() || bin_link.is_symlink() {
-        std::fs::remove_file(&bin_link)?;
+    // Never clobber a user's own file/link without --force. A stale link to our
+    // own AppImage may be replaced silently (this is a reinstall/upgrade).
+    match std::fs::symlink_metadata(&bin_link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let points_to_us = std::fs::read_link(&bin_link)
+                .map(|target| target == dest)
+                .unwrap_or(false);
+            if !points_to_us && !options.force {
+                return Err(Error::InstallFailed(format!(
+                    "{} already exists at {} (use --force to overwrite)",
+                    token,
+                    bin_link.display()
+                )));
+            }
+            std::fs::remove_file(&bin_link)?;
+        }
+        Ok(_) => {
+            if !options.force {
+                return Err(Error::InstallFailed(format!(
+                    "{} already exists at {} (use --force to overwrite)",
+                    token,
+                    bin_link.display()
+                )));
+            }
+            std::fs::remove_file(&bin_link)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     std::os::unix::fs::symlink(&dest, &bin_link)?;
 
@@ -255,7 +281,18 @@ fn find_file_by_extension(dir: &Path, ext: &str) -> Result<Option<PathBuf>> {
         let entry = entry?;
         let path = entry.path();
 
-        if path.is_file() {
+        // Do not follow symlinks: an archive can contain a link back to an
+        // ancestor (`sub/up -> ..`) that would recurse forever, and following
+        // links could escape the extraction directory.
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+
+        if meta.is_file() {
             if let Some(file_ext) = path.extension() {
                 if file_ext == ext {
                     return Ok(Some(path));
@@ -265,7 +302,7 @@ fn find_file_by_extension(dir: &Path, ext: &str) -> Result<Option<PathBuf>> {
             if path.to_string_lossy().ends_with(&format!(".{}", ext)) {
                 return Ok(Some(path));
             }
-        } else if path.is_dir() {
+        } else if meta.is_dir() {
             if let Some(found) = find_file_by_extension(&path, ext)? {
                 return Ok(Some(found));
             }
@@ -281,12 +318,20 @@ fn find_executable(dir: &Path, preferred_name: &str) -> Result<Option<PathBuf>> 
         let entry = entry?;
         let path = entry.path();
 
-        if path.is_file() {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+
+        if meta.is_file() {
             let name = path.file_name().unwrap().to_string_lossy();
             if name.to_lowercase() == preferred_name.to_lowercase() && is_executable(&path) {
                 return Ok(Some(path));
             }
-        } else if path.is_dir() {
+        } else if meta.is_dir() {
             if let Some(found) = find_executable(&path, preferred_name)? {
                 return Ok(Some(found));
             }
@@ -298,7 +343,11 @@ fn find_executable(dir: &Path, preferred_name: &str) -> Result<Option<PathBuf>> 
         let entry = entry?;
         let path = entry.path();
 
-        if path.is_file() && is_executable(&path) {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.is_file() && is_executable(&path) {
             return Ok(Some(path));
         }
     }

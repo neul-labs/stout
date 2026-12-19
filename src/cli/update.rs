@@ -107,9 +107,9 @@ pub async fn run(args: Args) -> Result<()> {
             }
         }
 
-        // Save manifest locally
+        // Save manifest locally (atomic, so a crash cannot truncate it).
         let manifest_json = serde_json::to_string_pretty(&manifest)?;
-        std::fs::write(paths.manifest(), manifest_json)?;
+        stout_state::write_atomic(paths.manifest(), manifest_json)?;
     } else {
         let db = existing_db?;
         let version = db.version()?.unwrap_or_else(|| "unknown".to_string());

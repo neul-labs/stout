@@ -37,7 +37,11 @@ pub async fn run(args: Args) -> Result<()> {
             args.formula
         )
     })?;
-    let current_version = &current.version;
+    let current_bare = current.version.clone();
+    let current_revision = current.revision;
+    // Use the composed Cellar name (bare version + `_N`) everywhere so a
+    // revisioned keg is found and compared correctly.
+    let current_version = stout_state::version_string(&current_bare, current_revision);
 
     // Determine target version
     let target_version = if let Some(v) = &args.version {
@@ -50,10 +54,10 @@ pub async fn run(args: Args) -> Result<()> {
                 args.formula
             )
         })?;
-        prev.version.clone()
+        stout_state::version_string(&prev.version, prev.revision)
     };
 
-    if target_version == *current_version {
+    if target_version == current_version {
         crate::output::say(format!(
             "{} is already at version {}",
             style(&args.formula).cyan(),
@@ -107,7 +111,13 @@ pub async fn run(args: Args) -> Result<()> {
 
         // Record history
         let mut history = PackageHistory::load(&paths)?;
-        history.record_downgrade(&args.formula, &target_bare, target_rev, current_version, 0);
+        history.record_downgrade(
+            &args.formula,
+            &target_bare,
+            target_rev,
+            &current_bare,
+            current_revision,
+        );
         history.save(&paths)?;
 
         crate::output::say(format!(

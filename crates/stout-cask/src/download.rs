@@ -101,6 +101,8 @@ pub fn detect_artifact_type_from_magic(path: &Path) -> Option<ArtifactType> {
     }
 
     let magic = &buf[..4];
+
+    // Formats with an unambiguous leading signature.
     let by_magic = match magic {
         // ZIP: PK\x03\x04 (also PK\x05\x06 empty / PK\x07\x08 spanned)
         [0x50, 0x4B, 0x03, 0x04] | [0x50, 0x4B, 0x05, 0x06] | [0x50, 0x4B, 0x07, 0x08] => {
@@ -108,17 +110,9 @@ pub fn detect_artifact_type_from_magic(path: &Path) -> Option<ArtifactType> {
         }
         // XAR (used by macOS .pkg): xar!
         [0x78, 0x61, 0x72, 0x21] => Some(ArtifactType::Pkg),
-        // gzip (tar.gz)
-        [0x1F, 0x8B, _, _] => Some(ArtifactType::TarGz),
-        // bzip2 (tar.bz2)
-        [0x42, 0x5A, 0x68, _] => Some(ArtifactType::TarBz2),
-        // xz (tar.xz)
-        [0xFD, 0x37, 0x7A, 0x58] => Some(ArtifactType::TarXz),
         // 7z, zstd - formats stout cannot extract.
         [0x37, 0x7A, 0xBC, 0xAF] => Some(ArtifactType::Unsupported),
         [0x28, 0xB5, 0x2F, 0xFD] => Some(ArtifactType::Unsupported),
-        // zlib-compressed streams (78 xx) are used by compressed UDIF DMGs.
-        [0x78, _, _, _] => Some(ArtifactType::Dmg),
         _ => None,
     };
 
@@ -127,8 +121,28 @@ pub fn detect_artifact_type_from_magic(path: &Path) -> Option<ArtifactType> {
     }
 
     // A UDIF disk image ends in a 512-byte trailer beginning with "koly".
+    // Check this *before* classifying compressed leading bytes: UDIF images can
+    // themselves begin with a gzip/bzip2/xz/zlib stream (brave-browser ships an
+    // xz-compressed DMG), and those must not be mistaken for tarballs.
     if detect_dmg_trailer(&mut f) {
         return Some(ArtifactType::Dmg);
+    }
+
+    // Compressed streams that are not disk images are tarballs.
+    let by_compression = match magic {
+        // gzip (tar.gz)
+        [0x1F, 0x8B, _, _] => Some(ArtifactType::TarGz),
+        // bzip2 (tar.bz2)
+        [0x42, 0x5A, 0x68, _] => Some(ArtifactType::TarBz2),
+        // xz (tar.xz)
+        [0xFD, 0x37, 0x7A, 0x58] => Some(ArtifactType::TarXz),
+        // zlib-compressed streams (78 xx) are used by compressed UDIF DMGs.
+        [0x78, _, _, _] => Some(ArtifactType::Dmg),
+        _ => None,
+    };
+
+    if let Some(t) = by_compression {
+        return Some(t);
     }
 
     // Fall back to the file extension when the header is inconclusive: macOS
@@ -238,6 +252,20 @@ mod tests {
         data.extend_from_slice(&[0u8; 508]);
         assert_eq!(
             detect_artifact_type_from_magic(write_temp(&data, "img").path()),
+            Some(ArtifactType::Dmg)
+        );
+    }
+
+    #[test]
+    fn magic_prefers_dmg_trailer_over_compression() {
+        // UDIF images may start with a compression stream (brave-browser's DMG
+        // begins with xz). The `koly` trailer must win over the tar guess.
+        let mut data = b"\xfd7zXZ\x00compressed".to_vec();
+        data.resize(1024, 0);
+        data.extend_from_slice(b"koly");
+        data.extend_from_slice(&[0u8; 508]);
+        assert_eq!(
+            detect_artifact_type_from_magic(write_temp(&data, "dmg").path()),
             Some(ArtifactType::Dmg)
         );
     }

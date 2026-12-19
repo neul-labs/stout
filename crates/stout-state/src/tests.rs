@@ -356,7 +356,8 @@ fn test_paths_formula_cache() {
     let tmp = tempdir().unwrap();
     let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
 
-    let expected = tmp.path().join("cache").join("formulas");
+    // Must match `IndexSync`'s cache layout (`<stout_dir>/formulas`).
+    let expected = tmp.path().join("formulas");
     assert_eq!(paths.formula_cache(), expected);
 }
 
@@ -365,7 +366,8 @@ fn test_paths_download_cache() {
     let tmp = tempdir().unwrap();
     let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
 
-    let expected = tmp.path().join("cache").join("downloads");
+    // Must match `DownloadCache::downloads_dir()` (`<stout_dir>/downloads`).
+    let expected = tmp.path().join("downloads");
     assert_eq!(paths.download_cache(), expected);
 }
 
@@ -378,8 +380,8 @@ fn test_paths_ensure_dirs() {
 
     assert!(tmp.path().exists());
     assert!(tmp.path().join("state").exists());
-    assert!(tmp.path().join("cache").join("formulas").exists());
-    assert!(tmp.path().join("cache").join("downloads").exists());
+    assert!(tmp.path().join("formulas").exists());
+    assert!(tmp.path().join("downloads").exists());
 }
 
 #[test]

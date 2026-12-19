@@ -252,13 +252,6 @@ fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<
     Ok(())
 }
 
-/// Install tap formula contents into the cellar.
-///
-/// Copies the full archive tree into `libexec/{formula_name}/` and creates
-/// relative symlinks in `bin/` for each executable at the root of libexec.
-/// This matches what Homebrew does for formulas that use `libexec.install Dir["*"]`
-/// followed by `bin.install_symlink`, and ensures that `$FindBin::Bin`-relative
-/// paths (e.g. Perl's `use lib "$FindBin::Bin/lib"`) resolve correctly.
 /// Safely extract a tap's `.tar.gz` source artifact.
 ///
 /// Rejects absolute/`..` member names, device/FIFO entries and symlinks that
@@ -316,6 +309,13 @@ fn extract_tap_archive(archive: &std::path::Path, dest: &std::path::Path) -> Res
     Ok(())
 }
 
+/// Install tap formula contents into the cellar.
+///
+/// Copies the full archive tree into `libexec/{formula_name}/` and creates
+/// relative symlinks in `bin/` for each executable at the root of libexec.
+/// This matches what Homebrew does for formulas that use `libexec.install Dir["*"]`
+/// followed by `bin.install_symlink`, and ensures that `$FindBin::Bin`-relative
+/// paths (e.g. Perl's `use lib "$FindBin::Bin/lib"`) resolve correctly.
 fn install_tap_formula_contents(
     content_root: &std::path::Path,
     install_path: &std::path::Path,
@@ -532,15 +532,14 @@ async fn install_formulas(
     let mut installed = InstalledPackages::load(paths)?;
     let mut installed_count: usize = 0;
 
-    // For tap formulas, we can't use the dependency graph since they're not in the database.
-    // Just fetch them directly and install without resolving dependencies.
-    if !tap_formulas.is_empty() {
-        installed_count +=
-            install_tap_formulas(args, &tap_formulas, config, paths, &mut installed).await?;
-    }
-
-    // If there are no regular formulas, we're done
+    // If there are no regular formulas, install the requested tap formulas and
+    // we're done. When regular formulas are also present, the tap install runs
+    // once below, after tap discovery, so a formula is never installed twice.
     if regular_formulas.is_empty() {
+        if !tap_formulas.is_empty() {
+            installed_count +=
+                install_tap_formulas(args, &tap_formulas, config, paths, &mut installed).await?;
+        }
         return Ok(installed_count);
     }
 
@@ -1463,13 +1462,16 @@ async fn install_casks(
                     .or_else(|| db.get_cask(&token).ok().flatten().map(|i| i.version))
                     .unwrap_or_else(|| "unknown".to_string());
 
-                // Register in Caskroom so sync sees the correct version
+                // Register in Caskroom so sync sees the correct version.
+                // Caskroom entries are keyed by the cask's own (bare) token;
+                // tap-qualified input such as `user/tap/foo` must not leak into
+                // the path.
                 if let Err(e) = stout_install::cask_scan::register_cask_in_caskroom(
                     &paths.prefix,
-                    &token,
+                    &cask.token,
                     &version,
                 ) {
-                    tracing::debug!("Failed to register {} in Caskroom: {}", token, e);
+                    tracing::debug!("Failed to register {} in Caskroom: {}", cask.token, e);
                 }
 
                 installed_count += 1;

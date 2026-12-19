@@ -364,9 +364,15 @@ pub fn unlink_package(
             let target = target_dir.join(relative);
 
             if let Ok(link_target) = std::fs::read_link(&target) {
-                // Check if it points to our file
+                // Check if it points to our file. Require both paths to
+                // canonicalize: `None == None` must not be treated as a match,
+                // or a broken foreign link could be removed.
                 let resolved = parent_of(&target)?.join(&link_target);
-                if resolved.canonicalize().ok() == entry.canonicalize().ok() {
+                let points_to_us = match (resolved.canonicalize(), entry.canonicalize()) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => resolved == entry,
+                };
+                if points_to_us {
                     debug!("Unlinking {}", target.display());
                     std::fs::remove_file(&target)?;
                     unlinked.push(target);
@@ -504,5 +510,30 @@ mod pathdiff {
         }
 
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn unlink_keeps_a_broken_foreign_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let keg = prefix.join("Cellar/foo/1.0");
+        std::fs::create_dir_all(keg.join("bin")).unwrap();
+        // Both the keg entry and the prefix link are broken, so neither path
+        // canonicalizes. That must not be treated as "points to us".
+        symlink("missing-keg-target", keg.join("bin/foo")).unwrap();
+
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        let target = prefix.join("bin/foo");
+        symlink("../../somewhere/missing", &target).unwrap();
+
+        let unlinked = unlink_package(&keg, &prefix).unwrap();
+        assert!(!unlinked.contains(&target));
+        assert!(target.symlink_metadata().is_ok());
     }
 }

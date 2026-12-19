@@ -81,7 +81,7 @@ fn read_cask_version(cask_dir: &Path) -> Option<String> {
         .filter(|name| !name.starts_with('.') && !name.ends_with(".upgrading"))
         .collect();
 
-    versions.sort();
+    versions.sort_by(|a, b| stout_state::compare_versions(a, b));
     versions.pop()
 }
 
@@ -157,4 +157,20 @@ pub fn count_caskroom_casks(prefix: &Path) -> usize {
                 .count()
         })
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_cask_version_uses_version_ordering() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("1.9")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("1.10")).unwrap();
+
+        // Lexicographic ordering would pick "1.9"; version ordering must pick
+        // "1.10".
+        assert_eq!(read_cask_version(tmp.path()).as_deref(), Some("1.10"));
+    }
 }

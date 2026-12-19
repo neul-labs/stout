@@ -55,11 +55,13 @@ pub async fn install_cask(
         )));
     }
 
-    // Get expected checksum
+    // Get expected checksum. Prefer the checksum for the architecture whose
+    // URL `download_url()` selected: the top-level `sha256` may belong to the
+    // index builder's architecture.
     let sha256 = if options.no_verify {
         None
     } else {
-        cask.sha256.as_str()
+        cask.download_sha256()
     };
 
     debug!("Downloading {}...", token);
@@ -185,8 +187,25 @@ async fn install_artifact(
 pub async fn uninstall_cask(token: &str, state_path: &Path, zap: bool) -> Result<()> {
     let installed_casks = InstalledCasks::load(state_path)?;
 
+    // Tap-qualified names (`user/tap/foo`) are installed under the cask's bare
+    // token (`foo`), matching Homebrew's Caskroom layout. Resolve the key so
+    // both forms can be uninstalled.
+    let key = if installed_casks.is_installed(token) {
+        token.to_string()
+    } else {
+        match token.rsplit('/').next() {
+            Some(bare) if bare != token && installed_casks.is_installed(bare) => bare.to_string(),
+            _ => {
+                return Err(Error::UninstallFailed(format!(
+                    "{} is not installed",
+                    token
+                )))
+            }
+        }
+    };
+
     let installed = installed_casks
-        .get(token)
+        .get(&key)
         .cloned()
         .ok_or_else(|| Error::UninstallFailed(format!("{} is not installed", token)))?;
 
@@ -228,7 +247,7 @@ pub async fn uninstall_cask(token: &str, state_path: &Path, zap: bool) -> Result
     // Remove from state under the lock, re-reading first so concurrent cask
     // state changes are preserved.
     InstalledCasks::update(state_path, |state| {
-        state.remove(token);
+        state.remove(&key);
     })?;
 
     if zap {
