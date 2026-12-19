@@ -97,10 +97,16 @@ pub struct DeleteArgs {
 pub struct ExportArgs {
     /// Snapshot name
     pub name: String,
+
+    /// File to write to (default: stdout)
+    pub file: Option<std::path::PathBuf>,
 }
 
 #[derive(ClapArgs)]
 pub struct ImportArgs {
+    /// File to read from (default: stdin)
+    pub file: Option<std::path::PathBuf>,
+
     /// Optional name override (default: use name from snapshot)
     #[arg(long)]
     pub name: Option<String>,
@@ -400,7 +406,18 @@ async fn run_export(args: ExportArgs) -> Result<()> {
     let manager = SnapshotManager::new(&paths.stout_dir);
 
     let json = manager.export(&args.name)?;
-    println!("{}", json);
+
+    if let Some(file) = args.file {
+        stout_state::write_atomic(&file, json.as_bytes())?;
+        println!(
+            "{} Exported snapshot '{}' to {}",
+            style("✓").green(),
+            args.name,
+            file.display()
+        );
+    } else {
+        println!("{}", json);
+    }
 
     Ok(())
 }
@@ -409,9 +426,16 @@ async fn run_import(args: ImportArgs) -> Result<()> {
     let paths = Paths::default();
     let manager = SnapshotManager::new(&paths.stout_dir);
 
-    // Read from stdin
-    let mut json = String::new();
-    io::stdin().read_to_string(&mut json)?;
+    // Read from the requested file, or stdin for pipeline use.
+    let json = match &args.file {
+        Some(file) => std::fs::read_to_string(file)
+            .map_err(|e| anyhow::anyhow!("failed to read {}: {e}", file.display()))?,
+        None => {
+            let mut json = String::new();
+            io::stdin().read_to_string(&mut json)?;
+            json
+        }
+    };
 
     // Parse to validate
     let mut snapshot: Snapshot = serde_json::from_str(&json)?;

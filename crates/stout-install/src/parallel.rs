@@ -6,11 +6,13 @@
 use crate::error::Result;
 use crate::extract::{extract_bottle, relocate_bottle};
 use crate::link::{link_package, LinkResult};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// Configuration for parallel installation
 #[derive(Debug, Clone)]
@@ -91,6 +93,9 @@ impl ParallelInstaller {
         let cellar = cellar.to_path_buf();
         let prefix = prefix.to_path_buf();
         let semaphore: Arc<Semaphore> = Arc::clone(&self.extract_semaphore);
+        // Set as soon as one worker fails. Queued workers check it before they
+        // start extracting so we stop writing kegs we are about to delete.
+        let failed = Arc::new(AtomicBool::new(false));
         let mut join_set = JoinSet::new();
 
         // Store results by original index to avoid name-based reordering, which
@@ -101,6 +106,7 @@ impl ParallelInstaller {
             let cellar = cellar.clone();
             let prefix = prefix.clone();
             let semaphore = Arc::clone(&semaphore);
+            let failed = Arc::clone(&failed);
 
             join_set.spawn(async move {
                 // Acquire semaphore permit
@@ -108,6 +114,14 @@ impl ParallelInstaller {
                     .acquire()
                     .await
                     .map_err(|e| crate::error::Error::Other(format!("Semaphore error: {}", e)))?;
+
+                if failed.load(Ordering::Acquire) {
+                    debug!(
+                        "Skipping extraction of {} after another bottle failed",
+                        bottle.name
+                    );
+                    return Ok::<_, crate::error::Error>(None);
+                }
 
                 // Run blocking extraction in a spawn_blocking
                 let name = bottle.name.clone();
@@ -125,17 +139,42 @@ impl ParallelInstaller {
                 .map_err(|e| crate::error::Error::Other(format!("Task join error: {}", e)))??;
 
                 debug!("Extracted {} to {}", name, install_path.display());
-                Ok::<_, crate::error::Error>((idx, name, install_path))
+                Ok(Some((idx, name, install_path)))
             });
         }
 
-        // Collect results
+        // Collect every result instead of returning on the first error: the
+        // extractions run on the blocking pool and cannot be cancelled, so
+        // aborting would leave kegs behind that we could not track down and
+        // delete afterwards. Every successfully returned path lands in `slots`
+        // and is therefore known to the rollback below.
+        let mut first_error: Option<crate::error::Error> = None;
         while let Some(result) = join_set.join_next().await {
-            match result {
-                Ok(Ok((idx, name, install_path))) => slots[idx] = Some((name, install_path)),
-                Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(crate::error::Error::Other(format!("Task panic: {}", e))),
+            let outcome = match result {
+                Ok(Ok(Some((idx, name, install_path)))) => {
+                    slots[idx] = Some((name, install_path));
+                    continue;
+                }
+                Ok(Ok(None)) => continue,
+                Ok(Err(e)) => e,
+                Err(e) => crate::error::Error::Other(format!("Task panic: {}", e)),
+            };
+
+            failed.store(true, Ordering::Release);
+            if first_error.is_none() {
+                first_error = Some(outcome);
+            } else {
+                warn!("Additional extraction failure: {}", outcome);
             }
+        }
+
+        if let Some(err) = first_error {
+            // All spawned tasks have finished (none are abortable while running
+            // on the blocking pool), so nothing else can touch the Cellar now.
+            // Only kegs created by this call are in `slots`.
+            let kegs: Vec<(String, PathBuf)> = slots.iter().flatten().cloned().collect();
+            remove_kegs(&kegs);
+            return Err(err);
         }
 
         let ordered: Vec<(String, PathBuf)> = slots.into_iter().flatten().collect();
@@ -161,14 +200,19 @@ impl ParallelInstaller {
 
         let prefix = prefix.to_path_buf();
         let semaphore: Arc<Semaphore> = Arc::clone(&self.link_semaphore);
+        // Set as soon as one worker fails: queued workers then skip linking so
+        // we are not unlinking links created after the rollback started.
+        let failed = Arc::new(AtomicBool::new(false));
         let mut join_set = JoinSet::new();
 
-        let mut slots: Vec<Option<(String, LinkResult)>> =
+        // Each entry keeps the install path so a failed batch can be unlinked.
+        let mut slots: Vec<Option<(String, PathBuf, LinkResult)>> =
             (0..packages.len()).map(|_| None).collect();
 
         for (idx, pkg) in packages.into_iter().enumerate() {
             let prefix = prefix.clone();
             let semaphore = Arc::clone(&semaphore);
+            let failed = Arc::clone(&failed);
 
             join_set.spawn(async move {
                 let _permit = semaphore
@@ -176,30 +220,78 @@ impl ParallelInstaller {
                     .await
                     .map_err(|e| crate::error::Error::Other(format!("Semaphore error: {}", e)))?;
 
+                if failed.load(Ordering::Acquire) {
+                    debug!("Skipping link of {} after another package failed", pkg.name);
+                    return Ok::<_, crate::error::Error>(None);
+                }
+
                 let name = pkg.name.clone();
                 let install_path = pkg.install_path.clone();
                 let prefix_clone = prefix.clone();
+                let link_install_path = install_path.clone();
 
                 let result = tokio::task::spawn_blocking(move || {
-                    link_package(&install_path, &prefix_clone, false)
+                    link_package(&link_install_path, &prefix_clone, false)
                 })
                 .await
                 .map_err(|e| crate::error::Error::Other(format!("Task join error: {}", e)))??;
 
                 debug!("Linked {} ({} files)", name, result.linked.len());
-                Ok::<_, crate::error::Error>((idx, name, result))
+                Ok(Some((idx, name, install_path, result)))
             });
         }
 
+        // Drain everything before rolling back: linking runs on the blocking
+        // pool, so a link created by an in-flight task would otherwise survive
+        // the unlink pass below.
+        let mut first_error: Option<crate::error::Error> = None;
         while let Some(result) = join_set.join_next().await {
-            match result {
-                Ok(Ok((idx, name, link_result))) => slots[idx] = Some((name, link_result)),
-                Ok(Err(e)) => return Err(e),
-                Err(e) => return Err(crate::error::Error::Other(format!("Task panic: {}", e))),
+            let outcome = match result {
+                Ok(Ok(Some((idx, name, install_path, link_result)))) => {
+                    slots[idx] = Some((name, install_path, link_result));
+                    continue;
+                }
+                Ok(Ok(None)) => continue,
+                Ok(Err(e)) => e,
+                Err(e) => crate::error::Error::Other(format!("Task panic: {}", e)),
+            };
+
+            failed.store(true, Ordering::Release);
+            if first_error.is_none() {
+                first_error = Some(outcome);
+            } else {
+                warn!("Additional link failure: {}", outcome);
             }
         }
 
-        let ordered: Vec<(String, LinkResult)> = slots.into_iter().flatten().collect();
+        if let Some(err) = first_error {
+            // Roll back the links created by the packages that did succeed so
+            // the prefix does not keep a partial batch of symlinks.
+            for (name, install_path, _) in slots.iter().flatten() {
+                match crate::link::unlink_package(install_path, &prefix) {
+                    Ok(unlinked) => {
+                        debug!(
+                            "Unlinked {} ({} files) after link failure",
+                            name,
+                            unlinked.len()
+                        )
+                    }
+                    Err(e) => warn!(
+                        "Failed to unlink {} at {} during rollback: {}",
+                        name,
+                        install_path.display(),
+                        e
+                    ),
+                }
+            }
+            return Err(err);
+        }
+
+        let ordered: Vec<(String, LinkResult)> = slots
+            .into_iter()
+            .flatten()
+            .map(|(name, _, link_result)| (name, link_result))
+            .collect();
 
         info!("Linked {} packages", ordered.len());
         Ok(ordered)
@@ -227,7 +319,15 @@ impl ParallelInstaller {
             })
             .collect();
 
-        let linked = self.link_packages(link_infos, prefix).await?;
+        let linked = match self.link_packages(link_infos, prefix).await {
+            Ok(linked) => linked,
+            Err(e) => {
+                // `link_packages` already unlinked whatever it managed to link,
+                // so only the kegs extracted by this call are left to remove.
+                remove_kegs(&extracted);
+                return Err(e);
+            }
+        };
 
         // Combine results
         let results: Vec<PackageInstallResult> = extracted
@@ -244,6 +344,26 @@ impl ParallelInstaller {
             .collect();
 
         Ok(results)
+    }
+}
+
+/// Remove keg directories created by this installer invocation.
+///
+/// Only paths returned by a successful `extract_bottle` call during the current
+/// invocation are passed in. Extract creates those kegs, so removing them is
+/// safe; a keg that existed before the call never appears here and is never
+/// deleted. Removal errors are logged and otherwise ignored: the original
+/// failure is more important than a leftover directory.
+fn remove_kegs(kegs: &[(String, PathBuf)]) {
+    let mut seen: HashSet<&Path> = HashSet::new();
+    for (name, path) in kegs {
+        if !seen.insert(path.as_path()) {
+            continue;
+        }
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => debug!("Removed keg {} at {}", name, path.display()),
+            Err(e) => warn!("Failed to remove keg {} at {}: {}", name, path.display(), e),
+        }
     }
 }
 
@@ -274,11 +394,207 @@ pub struct LinkInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::create_bottle;
+    use tempfile::tempdir;
 
     #[test]
     fn test_parallel_config_default() {
         let config = ParallelConfig::default();
         assert!(config.max_concurrent_extractions >= 1);
         assert!(config.max_concurrent_links >= 1);
+    }
+
+    /// Serial configuration so tests have a deterministic task order.
+    fn serial_installer() -> ParallelInstaller {
+        ParallelInstaller::with_config(ParallelConfig {
+            max_concurrent_extractions: 1,
+            max_concurrent_links: 1,
+        })
+    }
+
+    fn write_fake_keg(install_path: &Path) {
+        std::fs::create_dir_all(install_path.join("bin")).unwrap();
+        std::fs::write(install_path.join("bin/tool"), "#!/bin/sh\nexit 0\n").unwrap();
+    }
+
+    #[test]
+    fn remove_kegs_removes_only_listed_kegs() {
+        let tmp = tempdir().unwrap();
+        let cellar = tmp.path().join("Cellar");
+        let first = cellar.join("alpha/1.0");
+        let second = cellar.join("beta/2.0");
+        let untouched = cellar.join("gamma/3.0");
+        for keg in [&first, &second, &untouched] {
+            write_fake_keg(keg);
+        }
+
+        remove_kegs(&[
+            ("alpha".to_string(), first.clone()),
+            ("beta".to_string(), second.clone()),
+        ]);
+
+        assert!(!first.exists(), "listed keg must be removed");
+        assert!(!second.exists(), "listed keg must be removed");
+        assert!(
+            untouched.join("bin/tool").exists(),
+            "keg not created by this call must survive"
+        );
+        assert!(cellar.exists(), "the Cellar itself must not be removed");
+    }
+
+    #[test]
+    fn remove_kegs_ignores_missing_and_duplicate_paths() {
+        let tmp = tempdir().unwrap();
+        let keg = tmp.path().join("Cellar/alpha/1.0");
+        write_fake_keg(&keg);
+        let missing = tmp.path().join("Cellar/beta/2.0");
+
+        // No panic, no removal of paths that do not exist, duplicates tolerated.
+        remove_kegs(&[
+            ("alpha".to_string(), keg.clone()),
+            ("alpha".to_string(), keg.clone()),
+            ("beta".to_string(), missing.clone()),
+        ]);
+
+        assert!(!keg.exists());
+        assert!(!missing.exists());
+    }
+
+    #[tokio::test]
+    async fn extract_failure_removes_kegs_created_by_this_call() {
+        let tmp = tempdir().unwrap();
+        let source_keg = tmp.path().join("source/alpha/1.0");
+        write_fake_keg(&source_keg);
+
+        let good_bottle = tmp.path().join("alpha-1.0.bottle.tar.gz");
+        create_bottle(&source_keg, &good_bottle, "alpha", "1.0").unwrap();
+
+        let broken_bottle = tmp.path().join("broken-1.0.bottle.tar.gz");
+        std::fs::write(&broken_bottle, b"not a bottle archive").unwrap();
+
+        let cellar = tmp.path().join("Cellar");
+        let prefix = tmp.path().join("prefix");
+        std::fs::create_dir_all(&prefix).unwrap();
+
+        let err = serial_installer()
+            .extract_bottles(
+                vec![
+                    BottleInfo {
+                        name: "alpha".to_string(),
+                        bottle_path: good_bottle,
+                    },
+                    BottleInfo {
+                        name: "broken".to_string(),
+                        bottle_path: broken_bottle,
+                    },
+                ],
+                &cellar,
+                &prefix,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            cellar.join("alpha/1.0").symlink_metadata().is_err(),
+            "keg extracted by the failed call must be removed (error: {err})"
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_success_keeps_kegs() {
+        let tmp = tempdir().unwrap();
+        let source_keg = tmp.path().join("source/alpha/1.0");
+        write_fake_keg(&source_keg);
+        let bottle = tmp.path().join("alpha-1.0.bottle.tar.gz");
+        create_bottle(&source_keg, &bottle, "alpha", "1.0").unwrap();
+
+        let cellar = tmp.path().join("Cellar");
+        let prefix = tmp.path().join("prefix");
+        std::fs::create_dir_all(&prefix).unwrap();
+
+        let extracted = serial_installer()
+            .extract_bottles(
+                vec![BottleInfo {
+                    name: "alpha".to_string(),
+                    bottle_path: bottle,
+                }],
+                &cellar,
+                &prefix,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].0, "alpha");
+        assert!(extracted[0].1.join("bin/tool").exists());
+    }
+
+    #[tokio::test]
+    async fn link_failure_unlinks_packages_linked_by_this_call() {
+        let tmp = tempdir().unwrap();
+        let cellar = tmp.path().join("Cellar");
+        let prefix = tmp.path().join("prefix");
+
+        let good = cellar.join("good/1.0");
+        write_fake_keg(&good);
+
+        // An unsafe package name (a backslash) makes `link_package` fail, which
+        // must roll back the links created for the package that succeeded.
+        let bad = cellar.join("bad\\name").join("1.0");
+
+        let err = serial_installer()
+            .link_packages(
+                vec![
+                    LinkInfo {
+                        name: "good".to_string(),
+                        install_path: good.clone(),
+                    },
+                    LinkInfo {
+                        name: "bad".to_string(),
+                        install_path: bad,
+                    },
+                ],
+                &prefix,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, crate::error::Error::LinkFailed(_)),
+            "expected a link failure, got: {err}"
+        );
+        assert!(
+            prefix.join("bin/tool").symlink_metadata().is_err(),
+            "rollback must remove links created by this call"
+        );
+        assert!(
+            prefix.join("opt/good").symlink_metadata().is_err(),
+            "rollback must remove the opt link created by this call"
+        );
+    }
+
+    #[tokio::test]
+    async fn link_success_keeps_links() {
+        let tmp = tempdir().unwrap();
+        let cellar = tmp.path().join("Cellar");
+        let prefix = tmp.path().join("prefix");
+
+        let good = cellar.join("good/1.0");
+        write_fake_keg(&good);
+
+        let linked = serial_installer()
+            .link_packages(
+                vec![LinkInfo {
+                    name: "good".to_string(),
+                    install_path: good,
+                }],
+                &prefix,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(linked.len(), 1);
+        assert!(prefix.join("bin/tool").symlink_metadata().is_ok());
+        assert!(prefix.join("opt/good").symlink_metadata().is_ok());
     }
 }

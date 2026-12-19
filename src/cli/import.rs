@@ -28,7 +28,7 @@ pub async fn run(args: Args) -> Result<()> {
     let CliContext { paths, .. } = CliContext::load()?;
     paths.ensure_dirs()?;
 
-    let mut installed = InstalledPackages::load(&paths)?;
+    let installed = InstalledPackages::load(&paths)?;
 
     crate::output::say(format!("\n{}...", style("Scanning Homebrew").cyan()));
 
@@ -72,6 +72,10 @@ pub async fn run(args: Args) -> Result<()> {
 
     let mut imported = 0u32;
     let mut skipped = 0u32;
+    // Packages to record once the loop is done: the relocation work below is
+    // filesystem-bound and must not hold the state lock, so state is written in
+    // one short locked update at the end.
+    let mut to_import: Vec<&CellarPackage> = Vec::new();
 
     for pkg in &cellar_packages {
         // Check if already tracked
@@ -100,7 +104,7 @@ pub async fn run(args: Args) -> Result<()> {
             continue;
         }
 
-        import_cellar_package(&mut installed, pkg);
+        to_import.push(pkg);
 
         // Relocate Homebrew placeholders (@@HOMEBREW_PREFIX@@, etc.)
         match relocate_bottle(&pkg.path, &paths.prefix) {
@@ -135,8 +139,13 @@ pub async fn run(args: Args) -> Result<()> {
         imported += 1;
     }
 
-    if !args.dry_run && imported > 0 {
-        installed.save(&paths)?;
+    if !args.dry_run && !to_import.is_empty() {
+        // Re-load under the lock so concurrent imports/installs are not lost.
+        InstalledPackages::update(&paths, |state| {
+            for pkg in &to_import {
+                import_cellar_package(state, pkg);
+            }
+        })?;
     }
 
     crate::output::say(format!(
@@ -166,53 +175,56 @@ fn import_brew_casks(paths: &Paths, dry_run: bool, overwrite: bool) -> Result<()
         return Ok(());
     }
 
-    let mut cask_state = InstalledCasks::load(paths)?;
-
     crate::output::say(format!("\n{}...", style("Scanning Homebrew casks").cyan()));
 
-    let mut cask_imported = 0u32;
-    let mut cask_skipped = 0u32;
+    // The import itself is pure state manipulation, so it can run inside the
+    // locked update. Dry runs apply it to a throwaway snapshot instead.
+    let apply =
+        |cask_state: &mut InstalledCasks| -> std::result::Result<(u32, u32), stout_cask::Error> {
+            let mut cask_imported = 0u32;
+            let mut cask_skipped = 0u32;
 
-    for cask in &brew_casks {
-        if cask_state.is_installed(&cask.token) && !overwrite {
-            if verbose {
-                crate::output::detail(format!(
-                    "  {} {} {}",
-                    style("⊘").dim(),
-                    cask.token,
-                    style("(already tracked)").dim()
-                ));
+            for cask in &brew_casks {
+                if cask_state.is_installed(&cask.token) && !overwrite {
+                    if verbose {
+                        crate::output::detail(format!(
+                            "  {} {} {}",
+                            style("⊘").dim(),
+                            cask.token,
+                            style("(already tracked)").dim()
+                        ));
+                    }
+                    cask_skipped += 1;
+                    continue;
+                }
+
+                cask_state.add(
+                    &cask.token,
+                    stout_cask::InstalledCask {
+                        version: cask
+                            .version
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        installed_at: now_rfc3339(),
+                        artifact_path: std::path::PathBuf::from(""),
+                        auto_updates: false,
+                        artifacts: Vec::new(),
+                    },
+                );
+                cask_imported += 1;
+
+                crate::output::say(format!("  {} {}", style("✓").green(), cask.token));
             }
-            cask_skipped += 1;
-            continue;
-        }
 
-        if dry_run {
-            crate::output::say(format!("  {} {}", style("✓").green(), cask.token));
-            cask_imported += 1;
-            continue;
-        }
-
-        let timestamp = now_rfc3339();
-        let imported_cask = stout_cask::InstalledCask {
-            version: cask
-                .version
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string()),
-            installed_at: timestamp,
-            artifact_path: std::path::PathBuf::from(""),
-            auto_updates: false,
-            artifacts: Vec::new(),
+            Ok((cask_imported, cask_skipped))
         };
-        cask_state.add(&cask.token, imported_cask);
-        cask_imported += 1;
 
-        crate::output::say(format!("  {} {}", style("✓").green(), cask.token));
-    }
-
-    if !dry_run && cask_imported > 0 {
-        cask_state.save(paths)?;
-    }
+    let (cask_imported, cask_skipped) = if dry_run {
+        let mut snapshot = InstalledCasks::load(paths)?;
+        apply(&mut snapshot)?
+    } else {
+        InstalledCasks::update_with(paths, apply)?.1
+    };
 
     crate::output::say(format!(
         "\n{} {} casks ({} already tracked)",

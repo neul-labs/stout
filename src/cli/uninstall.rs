@@ -141,10 +141,11 @@ pub async fn run(args: Args) -> Result<()> {
                 .ok()
                 .is_some_and(|c| cask_is_installed(&c, name));
 
+        let mut removed_from_state = false;
         if args.cask {
             uninstall_cask(name, &paths, &config, db.as_ref(), args.zap, args.dry_run).await?;
         } else if args.formula || is_formula_installed {
-            uninstall_formula(
+            removed_from_state = uninstall_formula(
                 name,
                 &mut installed,
                 &paths,
@@ -161,14 +162,24 @@ pub async fn run(args: Args) -> Result<()> {
         // Persist after each package so a later failure (or an early bail on a
         // missing package) can never leave already-removed packages still
         // listed in installed.toml.
-        if !args.dry_run {
-            installed.save(&paths)?;
+        //
+        // The update re-reads the file under the state lock, so a package
+        // recorded by a concurrent run is not dropped, and only the packages
+        // actually removed here are dropped.
+        if !args.dry_run && removed_from_state {
+            installed = InstalledPackages::update(&paths, |state| {
+                state.remove(name);
+            })?;
         }
     }
 
     Ok(())
 }
 
+/// Remove a formula from the Cellar and the in-memory state snapshot.
+///
+/// Returns `true` when the entry was dropped from the state snapshot (the
+/// caller persists that removal under the state lock).
 fn uninstall_formula(
     name: &str,
     installed: &mut InstalledPackages,
@@ -176,7 +187,7 @@ fn uninstall_formula(
     db: Option<&Database>,
     force: bool,
     dry_run: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let pkg = match installed.get(name) {
         Some(pkg) => pkg.clone(),
         None => {
@@ -193,7 +204,7 @@ fn uninstall_formula(
                 }
 
                 if !dependents.is_empty() {
-                    println!(
+                    crate::outln!(
                         "  {} {} is a dependency of: {}",
                         style("⚠").yellow(),
                         name,
@@ -204,16 +215,16 @@ fn uninstall_formula(
                 if force {
                     // Package in Cellar but not tracked — force remove
                     if dry_run {
-                        println!(
+                        crate::outln!(
                             "Would uninstall {} {} {}",
                             style(name).green(),
                             style(&cellar_pkg.version).dim(),
                             style("(untracked, force)").yellow()
                         );
-                        return Ok(());
+                        return Ok(false);
                     }
 
-                    println!(
+                    crate::outln!(
                         "{}...",
                         style(format!("Uninstalling {} {}", name, cellar_pkg.version)).cyan()
                     );
@@ -225,14 +236,15 @@ fn uninstall_formula(
                     remove_package(&paths.cellar, name, &cellar_pkg.version)
                         .with_context(|| format!("failed to remove {}", name))?;
 
-                    println!(
+                    crate::outln!(
                         "  {} {} {} {}",
                         style("⚠").yellow(),
                         name,
                         cellar_pkg.version,
                         style("(was not tracked by stout, removed from Cellar)").yellow()
                     );
-                    return Ok(());
+                    // Never tracked, so there is no state entry to drop.
+                    return Ok(false);
                 } else {
                     bail!(
                         "{} is not tracked by stout (use --force to remove from Cellar)",
@@ -251,14 +263,14 @@ fn uninstall_formula(
     if !install_path.exists() {
         // Package was removed externally — clean up state
         installed.remove(name);
-        println!(
+        crate::outln!(
             "  {} {} {} {}",
             style("✓").green(),
             name,
             pkg.version,
             style("(already removed from Cellar, cleaned up state)").dim()
         );
-        return Ok(());
+        return Ok(true);
     }
 
     // Dependency safety check: find all packages that depend on this one
@@ -273,7 +285,7 @@ fn uninstall_formula(
     }
 
     if !dependents.is_empty() {
-        println!(
+        crate::outln!(
             "  {} {} is a dependency of: {}",
             style("⚠").yellow(),
             name,
@@ -282,15 +294,15 @@ fn uninstall_formula(
     }
 
     if dry_run {
-        println!(
+        crate::outln!(
             "Would uninstall {} {}",
             style(name).green(),
             style(&pkg.version).dim()
         );
-        return Ok(());
+        return Ok(false);
     }
 
-    println!(
+    crate::outln!(
         "{}...",
         style(format!("Uninstalling {} {}", name, pkg.version)).cyan()
     );
@@ -304,11 +316,11 @@ fn uninstall_formula(
     // Remove from Cellar
     remove_package(&paths.cellar, name, &version)?;
 
-    // Update state
+    // Update the in-memory snapshot; the caller persists it under the lock.
     installed.remove(name);
 
-    println!("  {} {} {}", style("✓").green(), name, pkg.version);
-    Ok(())
+    crate::outln!("  {} {} {}", style("✓").green(), name, pkg.version);
+    Ok(true)
 }
 
 /// What `--zap` does not do yet. Shown whenever `--zap` is used so users know
@@ -340,7 +352,7 @@ async fn uninstall_cask(
             };
 
             if cask.artifacts.is_empty() && definition.is_none() {
-                eprintln!(
+                crate::errln!(
                     "{} no install metadata for {}; only the Caskroom entry will be removed (application files may remain)",
                     style("warning:").yellow().bold(),
                     name
@@ -352,7 +364,7 @@ async fn uninstall_cask(
                     .iter()
                     .any(|a| a.artifact_type == "pkg")
                 {
-                    eprintln!(
+                    crate::errln!(
                         "{} {} installs a PKG; its payload cannot be derived and may need to be removed manually",
                         style("warning:").yellow().bold(),
                         name
@@ -360,7 +372,7 @@ async fn uninstall_cask(
                 }
             }
             if dry_run {
-                println!(
+                crate::outln!(
                     "Would uninstall {} {}{}",
                     style(name).green(),
                     style(&cask.version).dim(),
@@ -376,17 +388,17 @@ async fn uninstall_cask(
             }
 
             if zap {
-                eprintln!("{} --zap {}", style("warning:").yellow(), ZAP_LIMITATION);
+                crate::errln!("{} --zap {}", style("warning:").yellow(), ZAP_LIMITATION);
             }
 
-            println!(
+            crate::outln!(
                 "{}...",
                 style(format!("Uninstalling {} {}", name, cask.version)).cyan()
             );
 
             stout_cask::uninstall_cask(name, paths, zap, definition.as_ref()).await?;
 
-            println!("  {} {} {}", style("✓").green(), name, cask.version);
+            crate::outln!("  {} {} {}", style("✓").green(), name, cask.version);
         }
         None => {
             bail!("cask {} is not installed", name);

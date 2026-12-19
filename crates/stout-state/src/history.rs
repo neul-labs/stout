@@ -64,16 +64,71 @@ impl PackageHistory {
         }
     }
 
-    /// Save history to file
+    /// Save history to file.
+    ///
+    /// Acquires the state lock for the duration of the write only. Callers that
+    /// need an atomic read-modify-write must use [`PackageHistory::update`] (or
+    /// `load_locked`/`save_locked`); calling this while already holding the
+    /// lock for the same file would double-lock and time out.
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        let file_path = paths.history_file();
+        crate::io::with_state_lock(paths.history_file(), |lock| self.save_locked(paths, lock))
+    }
 
-        // Serialise concurrent read-modify-write cycles against this file.
-        let _lock = crate::io::StateLock::acquire(&file_path)?;
-
+    /// Write the history without acquiring the lock (the caller must hold it).
+    fn save_unlocked(&self, paths: &Paths) -> Result<()> {
         let contents = serde_json::to_string_pretty(self)?;
-        crate::io::write_atomic(&file_path, contents)?;
-        Ok(())
+        crate::io::write_atomic(paths.history_file(), contents)
+    }
+
+    /// Load the history while holding the state lock, returning the guard
+    /// alongside the loaded data.
+    ///
+    /// Keep the returned [`StateLock`](crate::io::StateLock) alive for the whole
+    /// read-modify-write and finish with [`save_locked`](Self::save_locked).
+    pub fn load_locked(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
+        let lock = crate::io::StateLock::acquire(paths.history_file())?;
+        let state = Self::load(paths)?;
+        Ok((lock, state))
+    }
+
+    /// Persist the history without re-acquiring the lock.
+    ///
+    /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
+    /// for the same paths.
+    pub fn save_locked(&self, paths: &Paths, _lock: &crate::io::StateLock) -> Result<()> {
+        self.save_unlocked(paths)
+    }
+
+    /// Atomically load, mutate and save the history while holding the state
+    /// lock for the entire sequence.
+    ///
+    /// Use this (rather than `load` + `save`) for every mutation: the lock is
+    /// taken before the load and released only after the write, so concurrent
+    /// runs cannot interleave and lose an update. The mutated state is returned.
+    pub fn update<F>(paths: &Paths, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::update_with(paths, |state| {
+            f(state);
+            Ok(())
+        })
+        .map(|(state, ())| state)
+    }
+
+    /// Fallible variant of [`update`](Self::update): the closure may fail (and
+    /// return a value), in which case nothing is written and the error is
+    /// propagated.
+    pub fn update_with<F, T>(paths: &Paths, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        crate::io::with_state_lock(paths.history_file(), |lock| {
+            let mut state = Self::load(paths)?;
+            let out = f(&mut state)?;
+            state.save_locked(paths, lock)?;
+            Ok((state, out))
+        })
     }
 
     /// Record an install action

@@ -406,10 +406,14 @@ async fn download_cask_artifact(
             cask.token
         )));
     }
-    let size = match expected {
-        Some(sha) => download_and_verify(client, url, sha, &dest).await?,
-        None => download_to(client, url, &dest).await?,
-    };
+    let sha = expected.ok_or_else(|| {
+        Error::Manifest(format!(
+            "cask '{}' has no sha256 in the index; refusing to mirror an \
+             unverified artifact",
+            cask.token
+        ))
+    })?;
+    let size = download_and_verify(client, url, sha, &dest).await?;
 
     let sha256 = fsutil::sha256_file(&dest)?;
     Ok(Some(ArtifactInfo {
@@ -426,23 +430,17 @@ async fn download_and_verify(
     expected_sha256: &str,
     dest: &Path,
 ) -> Result<u64> {
-    download(client, url, Some(expected_sha256), dest).await
-}
-
-/// Download a file to `dest`.
-async fn download_to(client: &reqwest::Client, url: &str, dest: &Path) -> Result<u64> {
-    download(client, url, None, dest).await
+    download(client, url, expected_sha256, dest).await
 }
 
 /// Download `url` to `dest` with the shared streaming/retry/truncation logic.
 ///
-/// When `expected_sha256` is `Some`, the checksum is verified while streaming;
-/// `None` accepts the body unchecked (matching the previous behaviour for
-/// casks that publish no checksum).
+/// The checksum is verified while streaming; a missing checksum is rejected
+/// by callers before reaching this function.
 async fn download(
     client: &reqwest::Client,
     url: &str,
-    expected_sha256: Option<&str>,
+    expected_sha256: &str,
     dest: &Path,
 ) -> Result<u64> {
     debug!("Downloading {}", url);
@@ -453,7 +451,7 @@ async fn download(
             label: url,
             url,
             dest,
-            expected_sha256: Some(expected_sha256.unwrap_or("no_check")),
+            expected_sha256: Some(expected_sha256),
             max_bytes: MAX_DOWNLOAD_SIZE,
             progress: None,
             bearer_token: None,

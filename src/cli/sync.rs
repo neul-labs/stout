@@ -5,7 +5,7 @@ use clap::Args as ClapArgs;
 use console::style;
 use stout_cask::InstalledCasks;
 use stout_install::cask_scan::scan_caskroom;
-use stout_install::cellar::{scan_cellar, scan_cellar_package};
+use stout_install::cellar::{scan_cellar, scan_cellar_package, CellarPackage};
 use stout_state::{now_rfc3339, split_version_revision, version_string, InstalledPackages, Paths};
 
 use super::CliContext;
@@ -93,9 +93,8 @@ pub async fn run(args: Args) -> Result<()> {
         }
     }
 
+    // `apply_changes` persists both state files under their own locks.
     let applied = apply_changes(&mut installed, &changes, &paths, false)?;
-
-    installed.save(&paths)?;
 
     println!("\n{} {} changes", style("Synced").green().bold(), applied);
 
@@ -264,128 +263,172 @@ fn print_changes(changes: &[DriftChange]) {
 /// Apply drift changes to installed state. Returns count of changes applied.
 ///
 /// When `quiet` is true, no output is printed (caller controls formatting).
+///
+/// The state files are mutated through the locking `update` primitives, so a
+/// concurrent `stout` run cannot lose these changes (and vice versa). The two
+/// state files are updated one after the other — never with one lock held while
+/// taking the other.
 pub fn apply_changes(
     installed: &mut InstalledPackages,
     changes: &[DriftChange],
     paths: &Paths,
     quiet: bool,
 ) -> Result<usize> {
-    let mut applied = 0;
-
-    let mut cask_state = InstalledCasks::load(paths)?;
-
+    // Read the Cellar entries needed for `FormulaAdded` up front: that is
+    // filesystem work and must not happen inside the state lock.
+    let mut cellar_added: std::collections::HashMap<String, CellarPackage> =
+        std::collections::HashMap::new();
     for change in changes {
-        match change {
-            DriftChange::FormulaAdded { name, version } => {
-                if let Some(pkg) = scan_cellar_package(&paths.cellar, name)? {
-                    import_cellar_package(installed, &pkg);
-                    if !quiet {
-                        println!(
-                            "  {} Added {} {}",
-                            style("✓").green(),
-                            name,
-                            style(version).dim()
-                        );
-                    }
-                    applied += 1;
-                }
-            }
-            DriftChange::FormulaRemoved { name, .. } => {
-                installed.remove(name);
-                if !quiet {
-                    println!("  {} Removed {} from tracking", style("✓").green(), name);
-                }
-                applied += 1;
-            }
-            DriftChange::FormulaVersionChanged {
-                name, new_version, ..
-            } => {
-                if let Some(pkg) = installed.get(name).cloned() {
-                    if pkg.pinned {
-                        if !quiet {
-                            println!(
-                                "  {} Skipped {} (pinned at {})",
-                                style("!").yellow(),
-                                name,
-                                style(&pkg.version).dim()
-                            );
-                        }
-                        continue;
-                    }
-                    let now = now_rfc3339();
-                    // `new_version` is a Cellar directory name, which may carry
-                    // a Homebrew revision suffix (`_N`). Store the bare version
-                    // with the revision kept separately, otherwise drift would
-                    // be re-detected forever.
-                    let (bare, revision) = split_version_revision(new_version);
-                    installed.add_imported(
-                        name,
-                        &bare,
-                        revision,
-                        pkg.requested,
-                        "brew",
-                        &now,
-                        pkg.dependencies.clone(),
-                    );
-                    if !quiet {
-                        println!(
-                            "  {} Updated {} to {}",
-                            style("✓").green(),
-                            name,
-                            style(new_version).cyan()
-                        );
-                    }
-                    applied += 1;
-                }
-            }
-            DriftChange::CaskAdded { token, version } => {
-                let timestamp = now_rfc3339();
-                let imported_cask = stout_cask::InstalledCask {
-                    version: version.clone().unwrap_or_else(|| "unknown".to_string()),
-                    installed_at: timestamp,
-                    artifact_path: std::path::PathBuf::from(""),
-                    auto_updates: false,
-                    artifacts: Vec::new(),
-                };
-                cask_state.add(token, imported_cask);
-                if !quiet {
-                    println!("  {} Added cask {}", style("✓").green(), token);
-                }
-                applied += 1;
-            }
-            DriftChange::CaskRemoved { token } => {
-                cask_state.remove(token);
-                if !quiet {
-                    println!(
-                        "  {} Removed cask {} from tracking",
-                        style("✓").green(),
-                        token
-                    );
-                }
-                applied += 1;
-            }
-            DriftChange::CaskVersionChanged {
-                token, new_version, ..
-            } => {
-                // Update the version in state
-                if let Some(installed) = cask_state.get_mut(token) {
-                    installed.version =
-                        new_version.clone().unwrap_or_else(|| "unknown".to_string());
-                    if !quiet {
-                        println!(
-                            "  {} Updated cask {} to {}",
-                            style("✓").green(),
-                            token,
-                            style(new_version.as_deref().unwrap_or("unknown")).cyan()
-                        );
-                    }
-                    applied += 1;
-                }
+        if let DriftChange::FormulaAdded { name, .. } = change {
+            if let Some(pkg) = scan_cellar_package(&paths.cellar, name)? {
+                cellar_added.insert(name.clone(), pkg);
             }
         }
     }
 
-    cask_state.save(paths)?;
+    let has_cask_changes = changes.iter().any(|change| {
+        matches!(
+            change,
+            DriftChange::CaskAdded { .. }
+                | DriftChange::CaskRemoved { .. }
+                | DriftChange::CaskVersionChanged { .. }
+        )
+    });
+
+    // Formula changes: re-load under the lock so entries recorded by another
+    // process are preserved, and keep the caller's snapshot in sync with the
+    // state that was actually written.
+    let (state, applied) = InstalledPackages::update_with(paths, |state| {
+        let mut applied = 0usize;
+
+        for change in changes {
+            match change {
+                DriftChange::FormulaAdded { name, version } => {
+                    if let Some(pkg) = cellar_added.get(name) {
+                        import_cellar_package(state, pkg);
+                        if !quiet {
+                            println!(
+                                "  {} Added {} {}",
+                                style("✓").green(),
+                                name,
+                                style(version).dim()
+                            );
+                        }
+                        applied += 1;
+                    }
+                }
+                DriftChange::FormulaRemoved { name, .. } => {
+                    state.remove(name);
+                    if !quiet {
+                        println!("  {} Removed {} from tracking", style("✓").green(), name);
+                    }
+                    applied += 1;
+                }
+                DriftChange::FormulaVersionChanged {
+                    name, new_version, ..
+                } => {
+                    if let Some(pkg) = state.get(name).cloned() {
+                        if pkg.pinned {
+                            if !quiet {
+                                println!(
+                                    "  {} Skipped {} (pinned at {})",
+                                    style("!").yellow(),
+                                    name,
+                                    style(&pkg.version).dim()
+                                );
+                            }
+                            continue;
+                        }
+                        let now = now_rfc3339();
+                        // `new_version` is a Cellar directory name, which may
+                        // carry a Homebrew revision suffix (`_N`). Store the
+                        // bare version with the revision kept separately,
+                        // otherwise drift would be re-detected forever.
+                        let (bare, revision) = split_version_revision(new_version);
+                        state.add_imported(
+                            name,
+                            &bare,
+                            revision,
+                            pkg.requested,
+                            "brew",
+                            &now,
+                            pkg.dependencies.clone(),
+                        );
+                        if !quiet {
+                            println!(
+                                "  {} Updated {} to {}",
+                                style("✓").green(),
+                                name,
+                                style(new_version).cyan()
+                            );
+                        }
+                        applied += 1;
+                    }
+                }
+                // Cask changes are applied in the second (separate) update.
+                DriftChange::CaskAdded { .. }
+                | DriftChange::CaskRemoved { .. }
+                | DriftChange::CaskVersionChanged { .. } => {}
+            }
+        }
+
+        Ok(applied)
+    })?;
+    *installed = state;
+
+    if has_cask_changes {
+        InstalledCasks::update(paths, |cask_state| {
+            for change in changes {
+                match change {
+                    DriftChange::CaskAdded { token, version } => {
+                        cask_state.add(
+                            token,
+                            stout_cask::InstalledCask {
+                                version: version.clone().unwrap_or_else(|| "unknown".to_string()),
+                                installed_at: now_rfc3339(),
+                                artifact_path: std::path::PathBuf::from(""),
+                                auto_updates: false,
+                                artifacts: Vec::new(),
+                            },
+                        );
+                        if !quiet {
+                            println!("  {} Added cask {}", style("✓").green(), token);
+                        }
+                    }
+                    DriftChange::CaskRemoved { token } => {
+                        cask_state.remove(token);
+                        if !quiet {
+                            println!(
+                                "  {} Removed cask {} from tracking",
+                                style("✓").green(),
+                                token
+                            );
+                        }
+                    }
+                    DriftChange::CaskVersionChanged {
+                        token, new_version, ..
+                    } => {
+                        // Update the version in state
+                        if let Some(cask) = cask_state.get_mut(token) {
+                            cask.version =
+                                new_version.clone().unwrap_or_else(|| "unknown".to_string());
+                            if !quiet {
+                                println!(
+                                    "  {} Updated cask {} to {}",
+                                    style("✓").green(),
+                                    token,
+                                    style(new_version.as_deref().unwrap_or("unknown")).cyan()
+                                );
+                            }
+                        }
+                    }
+                    DriftChange::FormulaAdded { .. }
+                    | DriftChange::FormulaRemoved { .. }
+                    | DriftChange::FormulaVersionChanged { .. } => {}
+                }
+            }
+        })?;
+    }
 
     Ok(applied)
 }
@@ -400,11 +443,8 @@ pub async fn run_auto_sync(paths: &Paths) -> Result<usize> {
         return Ok(0);
     }
 
+    // `apply_changes` persists both state files under their own locks.
     let applied = apply_changes(&mut installed, &changes, paths, false)?;
-
-    if applied > 0 {
-        installed.save(paths)?;
-    }
 
     Ok(applied)
 }
@@ -424,8 +464,6 @@ pub async fn fix_drift(paths: &Paths) -> Result<Vec<String>> {
     let descriptions: Vec<String> = changes.iter().map(describe_change).collect();
 
     apply_changes(&mut installed, &changes, paths, true)?;
-
-    installed.save(paths)?;
 
     Ok(descriptions)
 }
@@ -518,6 +556,39 @@ mod tests {
 
         let changes = detect_drift(&installed, paths).unwrap();
         assert!(!changes.is_empty());
+    }
+
+    /// `apply_changes` persists the reconciled state itself (under the state
+    /// lock), so callers no longer need a separate `save` that could clobber a
+    /// concurrent update.
+    #[test]
+    fn apply_changes_persists_drift_to_disk() {
+        let tp = temp_paths("apply-changes");
+        let paths = &tp.paths;
+        std::fs::create_dir_all(paths.cellar.join("keep").join("1.0")).unwrap();
+
+        let mut installed = InstalledPackages::default();
+        installed.add("keep", "1.0", 0, true);
+        installed.add("gone", "1.0", 0, true);
+        installed.save(paths).unwrap();
+
+        let changes = vec![DriftChange::FormulaRemoved {
+            name: "gone".to_string(),
+            version: "1.0".to_string(),
+        }];
+        let applied = apply_changes(&mut installed, &changes, paths, true).unwrap();
+        assert_eq!(applied, 1);
+        assert!(!installed.is_installed("gone"));
+
+        let on_disk = std::fs::read_to_string(paths.installed_file()).unwrap();
+        assert!(
+            !on_disk.contains("gone"),
+            "removal must be persisted: {on_disk}"
+        );
+        assert!(
+            on_disk.contains("keep"),
+            "other entries must survive: {on_disk}"
+        );
     }
 
     /// A revisioned formula tracked with a bare version + revision must not be

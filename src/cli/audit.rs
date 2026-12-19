@@ -106,11 +106,24 @@ pub async fn run(args: Args) -> Result<()> {
             .collect()
     };
 
+    // `--json` output must contain nothing but the report on stdout, so
+    // progress messages are either suppressed or written to stderr.
+    let format = if args.json {
+        OutputFormat::Json
+    } else {
+        args.format.clone()
+    };
+    let json = matches!(format, OutputFormat::Json);
+
     if packages_to_audit.is_empty() {
         // Nothing installed at all is fine; explicitly naming packages that
         // are not installed is an error (exit non-zero, like `search`/`info`).
         if args.packages.is_empty() {
-            println!("{}", style("No packages to audit").yellow());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&AuditReport::default())?);
+            } else {
+                println!("{}", style("No packages to audit").yellow());
+            }
             return Ok(());
         }
         bail!(
@@ -123,33 +136,34 @@ pub async fn run(args: Args) -> Result<()> {
     let config = VulnDatabaseConfig::default();
 
     let db = if args.update || !VulnDatabase::exists(&config) {
-        println!("{}", style("Updating vulnerability database...").dim());
+        if !json {
+            println!("{}", style("Updating vulnerability database...").dim());
+        }
         VulnDatabase::download_and_open(config).await?
     } else {
         match VulnDatabase::open(config.clone()) {
             Ok(db) => db,
             Err(_) => {
-                println!("{}", style("Downloading vulnerability database...").dim());
+                if !json {
+                    println!("{}", style("Downloading vulnerability database...").dim());
+                }
                 VulnDatabase::download_and_open(config).await?
             }
         }
     };
 
     // Run the audit
-    println!(
-        "\n{} {} packages for vulnerabilities...\n",
-        style("Auditing").cyan().bold(),
-        packages_to_audit.len()
-    );
+    if !json {
+        println!(
+            "\n{} {} packages for vulnerabilities...\n",
+            style("Auditing").cyan().bold(),
+            packages_to_audit.len()
+        );
+    }
 
     let report = db.audit_packages(&packages_to_audit)?;
 
     // Output results
-    let format = if args.json {
-        OutputFormat::Json
-    } else {
-        args.format.clone()
-    };
     match format {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&report)?);

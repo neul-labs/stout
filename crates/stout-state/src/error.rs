@@ -24,6 +24,13 @@ pub enum Error {
 
     #[error("Invalid config: {0}")]
     InvalidConfig(String),
+
+    /// Generic state error with a caller-supplied message.
+    ///
+    /// Used by `update`/`update_with` closures that need to abort a
+    /// read-modify-write with a domain error; the message is rendered verbatim.
+    #[error("{0}")]
+    State(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

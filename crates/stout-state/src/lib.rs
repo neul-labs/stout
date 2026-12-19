@@ -14,9 +14,10 @@
 //! that persisted state stays crash-safe and correctly timestamped:
 //!
 //! - [`write_atomic`] writes a state file via a same-directory temp file +
-//!   rename, and [`StateLock`] provides a dependency-free advisory lock for
-//!   serialising read-modify-write cycles. Every state file written by this
-//!   crate already goes through both.
+//!   rename, and [`StateLock`] provides a dependency-free advisory lock. Every
+//!   state type writes through both, either via `save` (which serialises the
+//!   write) or via `update`/`update_with` (which serialise the whole
+//!   load -> mutate -> save cycle, and are what mutation sites should use).
 //! - [`now_rfc3339`] / [`now_timestamp`] produce a correct, lexicographically
 //!   sortable RFC 3339 UTC timestamp (use these instead of hand-rolled epoch
 //!   arithmetic).

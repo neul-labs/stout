@@ -24,7 +24,7 @@ stout install <package>...
 | `--ignore-dependencies` | Skip dependency installation |
 | `--cask` | Treat all packages as casks |
 | `--formula` | Treat all packages as formulas |
-| `--no-verify` | Skip checksum verification (casks) |
+| `--no-verify` | Skip checksum verification (bottles and casks, unsafe) |
 | `--appdir=<dir>` | Custom application directory (casks) |
 | `--dry-run` | Preview what would be installed |
 | `--keep-bottles` | Keep downloaded bottles after installation |
@@ -722,8 +722,8 @@ stout snapshot <command>
 | `show <name>` | Show snapshot details |
 | `restore <name>` | Restore a snapshot |
 | `delete <name>` | Delete a snapshot |
-| `export <name> <file>` | Export snapshot to file |
-| `import <file>` | Import snapshot from file |
+| `export <name> [file]` | Export snapshot to `file` (or stdout) |
+| `import [file]` | Import snapshot from `file` (or stdin) |
 
 ---
 
@@ -808,10 +808,13 @@ stout mirror create ./mirror jq curl wget git
 
 # Serve on local network
 stout mirror serve ./mirror --port 9000
-
-# Use mirror
-stout --mirror=http://localhost:9000 install jq
 ```
+
+!!! note
+    `stout mirror create` produces an offline package bundle. To install from
+    a mirror with `--mirror`, point it at an **index-layout** mirror
+    (`manifest.json`, `formulas/index.db.zst`, `casks/index.db.zst`); mirror
+    bundles are not consumed directly by the installer yet.
 
 ---
 
@@ -890,7 +893,14 @@ Run package tests.
 stout test <package>
 ```
 
-Runs the test block defined in the formula.
+Runs a smoke test on each installed binary: it tries `--version`, then
+`--help`, with a 15-second timeout and stdin closed so interactive programs
+cannot hang. A non-zero exit status is a failure.
+
+!!! note
+    Formula `test do` blocks are Ruby and are not included in the index JSON,
+    so stout cannot execute them. Use the upstream formula's own test command
+    if you need the exact upstream assertions.
 
 ---
 
@@ -901,7 +911,7 @@ These options work with most commands:
 | Option | Description |
 |--------|-------------|
 | `--prefix=<path>` | Use custom prefix |
-| `--mirror=<url>` | Use custom mirror |
+| `--mirror=<url>` | Use an alternate index base URL (mirror) |
 | `--verbose` | Show detailed output |
 | `--quiet` | Suppress output |
 | `--json` | Output as JSON (where supported) |

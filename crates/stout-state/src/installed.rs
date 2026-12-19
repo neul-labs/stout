@@ -233,15 +233,10 @@ impl InstalledPackages {
     /// [`InstalledPackages::update`] (or [`load_locked`](Self::load_locked) plus
     /// [`save_locked`](Self::save_locked)) instead.
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        let file_path = paths.installed_file();
-
-        // Serialise concurrent read-modify-write cycles against this file.
-        let _lock = crate::io::StateLock::acquire(&file_path)?;
-
-        self.save_unlocked(paths)
+        crate::io::with_state_lock(paths.installed_file(), |lock| self.save_locked(paths, lock))
     }
 
-    /// Serialise the write without taking the lock.
+    /// Write without taking the lock.
     ///
     /// The caller must already hold the lock for this file.
     fn save_unlocked(&self, paths: &Paths) -> Result<()> {
@@ -297,10 +292,38 @@ impl InstalledPackages {
     where
         F: FnOnce(&mut Self),
     {
-        let (lock, mut state) = Self::load_locked(paths)?;
-        f(&mut state);
-        state.save_locked(paths, &lock)?;
-        Ok(state)
+        Self::update_with(paths, |state| {
+            f(state);
+            Ok(())
+        })
+        .map(|(state, ())| state)
+    }
+
+    /// Fallible variant of [`update`](Self::update): the closure may fail (and
+    /// return a value), in which case nothing is written and the error is
+    /// propagated.
+    ///
+    /// ```no_run
+    /// # use stout_state::{InstalledPackages, Paths};
+    /// # fn example(paths: &Paths) -> stout_state::Result<()> {
+    /// let (state, count) = InstalledPackages::update_with(paths, |state| {
+    ///     state.add("jq", "1.7.1", 0, true);
+    ///     Ok(state.count())
+    /// })?;
+    /// assert_eq!(count, state.count());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn update_with<F, T>(paths: &Paths, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        crate::io::with_state_lock(paths.installed_file(), |lock| {
+            let mut state = Self::load(paths)?;
+            let out = f(&mut state)?;
+            state.save_locked(paths, lock)?;
+            Ok((state, out))
+        })
     }
 
     /// Add or update a package

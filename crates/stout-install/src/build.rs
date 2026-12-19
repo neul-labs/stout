@@ -335,7 +335,9 @@ impl SourceBuilder {
         info!("Building in {:?}", source_dir);
         info!("Install path: {:?}", install_path);
 
-        // Create install directory
+        // Create install directory, remembering whether *we* created it so that
+        // a failed build only removes a keg this call is responsible for.
+        let created_install_dir = !install_path.exists();
         std::fs::create_dir_all(&install_path)?;
 
         let params = BuildParams {
@@ -348,9 +350,32 @@ impl SourceBuilder {
             pkg_config_path: sanitized_pkg_config_path(&self.config.prefix, &self.config.tool_deps),
         };
 
-        detect_and_build(&params, source_dir, &install_path)?;
+        if let Err(e) = detect_and_build(&params, source_dir, &install_path) {
+            if created_install_dir {
+                remove_incomplete_install_dir(&install_path);
+            }
+            return Err(e);
+        }
 
         Ok(install_path)
+    }
+}
+
+/// Remove an install directory created by this build after a failure.
+///
+/// A half-populated keg must not look like an installed package, but a keg the
+/// caller did not create is left alone. Removal errors are only logged: the
+/// build error is the one that matters to the caller.
+fn remove_incomplete_install_dir(install_path: &Path) {
+    match std::fs::remove_dir_all(install_path) {
+        Ok(()) => warn!(
+            "Removed incomplete install directory {:?} after build failure",
+            install_path
+        ),
+        Err(e) => warn!(
+            "Failed to remove incomplete install directory {:?}: {}",
+            install_path, e
+        ),
     }
 }
 
@@ -1102,7 +1127,9 @@ impl HeadBuilder {
         info!("Building in {:?}", source_dir);
         info!("Install path: {:?}", install_path);
 
-        // Create install directory
+        // Create install directory, remembering whether *we* created it so that
+        // a failed build only removes a keg this call is responsible for.
+        let created_install_dir = !install_path.exists();
         std::fs::create_dir_all(&install_path)?;
 
         let params = BuildParams {
@@ -1117,10 +1144,20 @@ impl HeadBuilder {
 
         // HEAD builds also check for autogen.sh before configure
         if source_dir.join("autogen.sh").exists() && !source_dir.join("configure").exists() {
-            run_autogen(&params, source_dir)?;
+            if let Err(e) = run_autogen(&params, source_dir) {
+                if created_install_dir {
+                    remove_incomplete_install_dir(&install_path);
+                }
+                return Err(e);
+            }
         }
 
-        detect_and_build(&params, source_dir, &install_path)?;
+        if let Err(e) = detect_and_build(&params, source_dir, &install_path) {
+            if created_install_dir {
+                remove_incomplete_install_dir(&install_path);
+            }
+            return Err(e);
+        }
 
         Ok(install_path)
     }
@@ -1211,5 +1248,21 @@ mod tests {
     fn pkg_config_path_is_none_without_deps() {
         let tmp = tempdir().unwrap();
         assert!(sanitized_pkg_config_path_from(tmp.path(), &[], None).is_none());
+    }
+
+    #[test]
+    fn remove_incomplete_install_dir_deletes_only_the_keg() {
+        let tmp = tempdir().unwrap();
+        let keg = tmp.path().join("Cellar/pkg/1.0");
+        std::fs::create_dir_all(keg.join("bin")).unwrap();
+        std::fs::write(keg.join("bin/tool"), "partial").unwrap();
+
+        remove_incomplete_install_dir(&keg);
+
+        assert!(!keg.exists(), "failed build must not leave a keg behind");
+        assert!(
+            tmp.path().join("Cellar/pkg").exists(),
+            "the package directory itself must be left alone"
+        );
     }
 }

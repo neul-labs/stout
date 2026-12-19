@@ -36,7 +36,7 @@ pub async fn run(args: Args) -> Result<()> {
         bail!("Cellar path does not exist: {}", install_path.display());
     }
 
-    println!(
+    crate::outln!(
         "{} Linking {} {}",
         style("==>").blue().bold(),
         style(&args.formula).cyan(),
@@ -44,7 +44,7 @@ pub async fn run(args: Args) -> Result<()> {
     );
 
     if args.dry_run {
-        println!("{}", style("Dry run - no changes made").yellow());
+        crate::outln!("{}", style("Dry run - no changes made").yellow());
         // Would need to implement dry-run in link_package
         return Ok(());
     }
@@ -52,9 +52,9 @@ pub async fn run(args: Args) -> Result<()> {
     let result = link_package(&install_path, &paths.prefix, args.overwrite)?;
 
     if result.linked.is_empty() {
-        println!("{}", style("No files to link.").dim());
+        crate::outln!("{}", style("No files to link.").dim());
     } else {
-        println!(
+        crate::outln!(
             "{} Linked {} files",
             style("✓").green(),
             result.linked.len()
@@ -62,7 +62,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     if !result.overwritten.is_empty() {
-        println!(
+        crate::outln!(
             "{} Overwrote {} conflicting files",
             style("⚠").yellow(),
             result.overwritten.len()

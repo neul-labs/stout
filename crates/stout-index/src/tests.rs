@@ -513,6 +513,40 @@ end
 }
 
 #[test]
+fn test_ruby_cask_quoted_literal_target() {
+    let src = r##"
+cask "quoted" do
+  version "1.0.0"
+  sha256 "deadbeef"
+  url "https://example.com/quoted.zip"
+  name "Quoted"
+  homepage "https://example.com"
+  artifact "Quoted.app", target: "/Applications/Quoted.app"
+end
+"##;
+    let c = parse_ruby_cask(src, "user/tap", "quoted").unwrap();
+    let stanza = c.artifacts.iter().find_map(|a| a.stanza.as_ref()).unwrap();
+    assert_eq!(stanza[0]["target"], "/Applications/Quoted.app");
+}
+
+#[test]
+fn test_ruby_cask_interpolated_quoted_target() {
+    let src = r##"
+cask "interp" do
+  version "1.0.0"
+  sha256 "deadbeef"
+  url "https://example.com/interp.zip"
+  name "Interp"
+  homepage "https://example.com"
+  artifact "Interp.app", target: "#{HOMEBREW_PREFIX}/share/interp"
+end
+"##;
+    let c = parse_ruby_cask(src, "user/tap", "interp").unwrap();
+    let stanza = c.artifacts.iter().find_map(|a| a.stanza.as_ref()).unwrap();
+    assert_eq!(stanza[0]["target"], "#{HOMEBREW_PREFIX}/share/interp");
+}
+
+#[test]
 fn test_ruby_cask_resolves_valid_variable() {
     let src = r##"
 cask "ok" do

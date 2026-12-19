@@ -88,6 +88,17 @@ Every package download is verified:
 
 If hashes don't match, installation is aborted.
 
+### Missing Checksums Fail Closed
+
+A download whose metadata has no SHA256 (or only Homebrew's `sha256 :no_check`)
+is **refused by default** for bottles and casks, and mirror creation refuses
+casks without a checksum. An unverified artifact can be substituted by a
+compromised origin, so accepting it silently would defeat the checksum layer.
+
+`stout install --no-verify` is the explicit override. It skips verification
+for both casks and bottles and prints a security warning; use it only for
+local development with a package you trust.
+
 ### Verification Flow
 
 ```

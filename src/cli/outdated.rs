@@ -44,7 +44,7 @@ pub async fn run(args: Args) -> Result<()> {
         .context("Failed to open index. Run 'stout update' first.")?;
 
     if !db.is_initialized()? {
-        eprintln!(
+        crate::errln!(
             "{} Index not initialized. Run 'stout update' first.",
             style("error:").red().bold()
         );
@@ -88,20 +88,21 @@ pub async fn run(args: Args) -> Result<()> {
             "head_updates": head_updates,
         });
         let json = serde_json::to_string_pretty(&output)?;
+        // Machine-readable data must be emitted even with `--quiet`.
         println!("{}", json);
     } else if outdated.is_empty() && outdated_casks.is_empty() && head_updates.is_empty() {
         // No outdated packages
         if args.formulas.is_empty() {
-            println!("{}", style("All packages are up to date.").green());
+            crate::outln!("{}", style("All packages are up to date.").green());
         } else {
-            println!("{}", style("Specified packages are up to date.").green());
+            crate::outln!("{}", style("Specified packages are up to date.").green());
         }
     } else {
         // Human-readable output for outdated packages
         if !outdated.is_empty() {
             for pkg in &outdated {
                 if verbose {
-                    println!(
+                    crate::outln!(
                         "{} {} -> {}{}",
                         style(&pkg.name).cyan(),
                         style(&pkg.installed_version).yellow(),
@@ -113,15 +114,15 @@ pub async fn run(args: Args) -> Result<()> {
                         }
                     );
                 } else {
-                    print!("{}", pkg.name);
+                    crate::outprint!("{}", pkg.name);
                     if pkg.pinned {
-                        print!(" {}", style("[pinned]").dim());
+                        crate::outprint!(" {}", style("[pinned]").dim());
                     }
-                    println!();
+                    crate::outln!();
                 }
             }
 
-            println!(
+            crate::outln!(
                 "\n{} {} outdated formula{}",
                 style("==>").blue().bold(),
                 outdated.len(),
@@ -132,23 +133,23 @@ pub async fn run(args: Args) -> Result<()> {
         // Human-readable output for outdated casks
         if !outdated_casks.is_empty() {
             if !outdated.is_empty() {
-                println!();
+                crate::outln!();
             }
 
             for cask in &outdated_casks {
                 if verbose {
-                    println!(
+                    crate::outln!(
                         "{} {} -> {}",
                         style(&cask.token).magenta(),
                         style(&cask.installed_version).yellow(),
                         style(&cask.current_version).green(),
                     );
                 } else {
-                    println!("{} (cask)", cask.token);
+                    crate::outln!("{} (cask)", cask.token);
                 }
             }
 
-            println!(
+            crate::outln!(
                 "\n{} {} outdated cask{}",
                 style("==>").blue().bold(),
                 outdated_casks.len(),
@@ -159,11 +160,11 @@ pub async fn run(args: Args) -> Result<()> {
         // Human-readable output for HEAD updates
         if !head_updates.is_empty() {
             if !outdated.is_empty() || !outdated_casks.is_empty() {
-                println!();
+                crate::outln!();
             }
 
             for update in &head_updates {
-                println!(
+                crate::outln!(
                     "{} {} (HEAD) {} → {}",
                     style("~").yellow(),
                     style(&update.name).cyan(),
@@ -172,14 +173,14 @@ pub async fn run(args: Args) -> Result<()> {
                 );
             }
 
-            println!(
+            crate::outln!(
                 "\n{} {} HEAD package{} have updates",
                 style("==>").blue().bold(),
                 head_updates.len(),
                 if head_updates.len() == 1 { "" } else { "s" }
             );
 
-            println!(
+            crate::outln!(
                 "\n  {}",
                 style("Use 'stout reinstall <package>' to update HEAD packages").dim()
             );

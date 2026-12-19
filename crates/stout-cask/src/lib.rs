@@ -58,8 +58,18 @@ pub(crate) fn validate_token(token: &str) -> Result<()> {
 }
 
 /// Lexical containment test: true if every component of `root` is a prefix of
-/// `child`. Neither path needs to exist.
+/// `child` and neither path contains a `..` component. Neither path needs to
+/// exist.
+///
+/// `..` is rejected outright: a path like `/opt/homebrew/../etc/passwd`
+/// textually starts with `/opt/homebrew` but resolves outside it, so lexical
+/// prefix matching alone is not a containment check.
 pub(crate) fn is_within(child: &Path, root: &Path) -> bool {
+    if child.components().any(|c| matches!(c, Component::ParentDir))
+        || root.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
     let mut c = child.components();
     for rc in root.components() {
         match c.next() {
@@ -668,6 +678,23 @@ mod safety_tests {
             builder.append(header, Cursor::new(data)).unwrap();
         }
         builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn is_within_rejects_parent_dir_traversal() {
+        let root = Path::new("/opt/homebrew");
+        assert!(is_within(Path::new("/opt/homebrew/Cellar/foo"), root));
+        assert!(!is_within(
+            Path::new("/opt/homebrew/../../Users/victim/.ssh/id_rsa"),
+            root
+        ));
+        assert!(!is_within(Path::new("/opt/homebrew/../etc/passwd"), root));
+        assert!(!is_within(Path::new("../opt/homebrew/x"), root));
+        // A `..` in the root is equally unsound.
+        assert!(!is_within(
+            Path::new("/opt/homebrew/x"),
+            Path::new("/opt/homebrew/..")
+        ));
     }
 
     #[test]

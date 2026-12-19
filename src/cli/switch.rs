@@ -94,42 +94,45 @@ pub async fn run(args: Args) -> Result<()> {
     // Switch symlinks to the target version
     switch_version(&args.formula, &args.version, &paths)?;
 
-    // Update installed state
-    let mut installed = InstalledPackages::load(&paths)?;
-    let pkg = installed.get(&args.formula).ok_or_else(|| {
-        anyhow::anyhow!(
-            "package '{}' is installed but not found in state",
-            args.formula
-        )
-    })?;
-    let requested = pkg.requested;
-    let deps = pkg.dependencies.clone();
+    // Update installed state. Re-read under the state lock so a concurrent
+    // install/uninstall is preserved; `requested` and the dependency list are
+    // taken from the freshly loaded entry.
     let (target_bare, target_rev) = stout_state::split_version_revision(&args.version);
-    installed.add_with_deps(&args.formula, &target_bare, target_rev, requested, deps);
-    installed.save(&paths)?;
+    InstalledPackages::update_with(&paths, |state| {
+        let pkg = state.get(&args.formula).ok_or_else(|| {
+            stout_state::Error::State(format!(
+                "package '{}' is installed but not found in state",
+                args.formula
+            ))
+        })?;
+        let (requested, deps) = (pkg.requested, pkg.dependencies.clone());
+        state.add_with_deps(&args.formula, &target_bare, target_rev, requested, deps);
+        Ok(())
+    })?;
 
     // Record history
-    let mut history = PackageHistory::load(&paths)?;
-    // Determine if this is upgrade or downgrade
-    if stout_audit::compare_versions(&args.version, &current_version) == std::cmp::Ordering::Greater
-    {
-        history.record_upgrade(
-            &args.formula,
-            &target_bare,
-            target_rev,
-            &current_bare,
-            current_revision,
-        );
-    } else {
-        history.record_downgrade(
-            &args.formula,
-            &target_bare,
-            target_rev,
-            &current_bare,
-            current_revision,
-        );
-    }
-    history.save(&paths)?;
+    PackageHistory::update(&paths, |history| {
+        // Determine if this is upgrade or downgrade
+        if stout_audit::compare_versions(&args.version, &current_version)
+            == std::cmp::Ordering::Greater
+        {
+            history.record_upgrade(
+                &args.formula,
+                &target_bare,
+                target_rev,
+                &current_bare,
+                current_revision,
+            );
+        } else {
+            history.record_downgrade(
+                &args.formula,
+                &target_bare,
+                target_rev,
+                &current_bare,
+                current_revision,
+            );
+        }
+    })?;
 
     crate::output::say(format!(
         "{} Switched {} to version {}",

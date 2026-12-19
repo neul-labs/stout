@@ -22,7 +22,9 @@ This crate powers the `stout list`, `stout config`, and installation tracking in
 - **Configuration Files** — Typed TOML configuration with defaults and validation
 - **Lockfile Support** — Generate and restore reproducible package environments
 - **Human-Readable Storage** — Plain JSON files, easy to inspect and version control
-- **Atomic Writes** — All updates are atomic (write to temp, then rename)
+- **Atomic Writes** — Writes are atomic (temp file + rename) and serialised
+  with an advisory lock; `update()` holds that lock across the whole
+  load/modify/save cycle so concurrent runs cannot lose an update
 - **Cross-Platform** — Works on macOS, Linux, and Windows
 
 ## Installation

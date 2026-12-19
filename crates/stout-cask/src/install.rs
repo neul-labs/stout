@@ -55,11 +55,10 @@ pub async fn install_cask(
         )));
     }
 
-    // Get expected checksum. Prefer the checksum for the architecture whose
-    // URL `download_url()` selected: the top-level `sha256` may belong to the
-    // index builder's architecture.
+    // `--no-verify` is an explicit opt-out: it must be distinguishable from
+    // metadata that simply has no checksum, which is a hard error below.
     let sha256 = if options.no_verify {
-        None
+        Some("no_check")
     } else {
         cask.download_sha256()
     };

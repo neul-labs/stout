@@ -430,7 +430,9 @@ fn extract_artifacts(content: &str) -> Result<Vec<CaskArtifact>> {
 /// elsewhere in the cask (e.g. `android_clt_dir = "#{HOMEBREW_PREFIX}/share/…"`).
 fn extract_artifact_target(line: &str, content: &str) -> Result<Option<String>> {
     // Try quoted target first: target: "/path" or target: "#{HOMEBREW_PREFIX}/..."
-    if let Some(quoted) = extract_quoted(line, "target") {
+    // Cask syntax uses a colon (`target: "..."`), so `quoted_after_key` — not
+    // `extract_quoted`, which looks for `target ` — is the right helper.
+    if let Some(quoted) = quoted_after_key(line, "target") {
         return Ok(Some(quoted));
     }
     // Try variable reference: target: some_var
@@ -456,6 +458,76 @@ fn extract_artifact_target(line: &str, content: &str) -> Result<Option<String>> 
 /// must not be able to trigger unbounded recursion.
 const MAX_CASK_VAR_DEPTH: usize = 32;
 
+/// Maximum size (in bytes) of a string produced while expanding cask variables.
+///
+/// The recursion depth cap alone is not enough: a chain such as
+/// `a = "#{b}#{b}"`, `b = "#{c}#{c}"`, … doubles the expanded value on every
+/// level, so a shallow-but-exponential chain could otherwise allocate up to
+/// `2^MAX_CASK_VAR_DEPTH` bytes of memory.
+const MAX_CASK_VAR_VALUE_BYTES: usize = 1024 * 1024;
+
+/// Maximum number of placeholder/value replacements allowed while resolving a
+/// single variable. This bounds the total work done by the expansion loops
+/// independently of the size of any individual value.
+const MAX_CASK_VAR_REPLACEMENTS: usize = 100_000;
+
+/// Fail if an expanded cask variable value grew past
+/// [`MAX_CASK_VAR_VALUE_BYTES`].
+fn check_cask_var_value_size(var: &str, len: usize) -> Result<()> {
+    if len > MAX_CASK_VAR_VALUE_BYTES {
+        return Err(Error::InvalidInput(format!(
+            "cask variable '{}' expansion exceeded maximum size of {} bytes",
+            var, MAX_CASK_VAR_VALUE_BYTES
+        )));
+    }
+    Ok(())
+}
+
+/// Charge `count` replacements against the shared per-resolution budget,
+/// failing once [`MAX_CASK_VAR_REPLACEMENTS`] is exceeded.
+fn charge_cask_var_replacements(var: &str, budget: &mut usize, count: usize) -> Result<()> {
+    *budget = budget.saturating_add(count);
+    if *budget > MAX_CASK_VAR_REPLACEMENTS {
+        return Err(Error::InvalidInput(format!(
+            "cask variable '{}' expansion exceeded maximum of {} replacements",
+            var, MAX_CASK_VAR_REPLACEMENTS
+        )));
+    }
+    Ok(())
+}
+
+/// Estimate the length of `haystack` after replacing every occurrence of
+/// `needle` with `replacement`, without allocating the result.
+fn estimated_replaced_len(haystack: &str, needle: &str, replacement: &str) -> usize {
+    if needle.is_empty() {
+        return haystack.len();
+    }
+    let occurrences = haystack.matches(needle).count();
+    haystack.len() - occurrences * needle.len() + occurrences * replacement.len()
+}
+
+/// Replace `needle` with `replacement` in `value`, charging the replacement
+/// budget and enforcing the value size cap.
+fn bounded_replace(
+    var: &str,
+    value: &str,
+    needle: &str,
+    replacement: &str,
+    budget: &mut usize,
+) -> Result<String> {
+    if !value.contains(needle) {
+        return Ok(value.to_string());
+    }
+    let occurrences = value.matches(needle).count();
+    charge_cask_var_replacements(var, budget, occurrences)?;
+    // Check the prospective size *before* allocating the result so a single
+    // exponential step cannot balloon memory.
+    check_cask_var_value_size(var, estimated_replaced_len(value, needle, replacement))?;
+    let replaced = value.replace(needle, replacement);
+    check_cask_var_value_size(var, replaced.len())?;
+    Ok(replaced)
+}
+
 /// Extract the quoted value from a `var = "value"` / `var = 'value'`
 /// assignment line.
 fn extract_assignment_value(line: &str, var: &str) -> Option<String> {
@@ -475,13 +547,17 @@ fn extract_assignment_value(line: &str, var: &str) -> Option<String> {
 /// with cycle detection and a depth cap.
 fn resolve_cask_variable(content: &str, var: &str) -> Result<Option<String>> {
     let mut visiting = HashSet::new();
-    resolve_cask_variable_inner(content, var, &mut visiting, 0)
+    // Shared across the whole resolution chain: bounds the total number of
+    // replacements regardless of how the work is split between nested vars.
+    let mut replacements = 0usize;
+    resolve_cask_variable_inner(content, var, &mut visiting, &mut replacements, 0)
 }
 
 fn resolve_cask_variable_inner(
     content: &str,
     var: &str,
     visiting: &mut HashSet<String>,
+    replacements: &mut usize,
     depth: usize,
 ) -> Result<Option<String>> {
     if depth > MAX_CASK_VAR_DEPTH {
@@ -509,22 +585,33 @@ fn resolve_cask_variable_inner(
             let prefix = format!("{} =", var);
             if trimmed.starts_with(&prefix) || trimmed.starts_with(&format!("{}=", var)) {
                 if let Some(q) = extract_assignment_value(trimmed, var) {
-                    // Recursively expand #{var} references inside
+                    // Recursively expand #{var} references inside. The whole
+                    // expansion is bounded in both value size and replacement
+                    // count, so exponential chains fail fast instead of
+                    // allocating huge strings.
+                    check_cask_var_value_size(var, q.len())?;
                     let mut result = q;
                     for _ in 0..5 {
                         let mut changed = false;
                         for inner in ["HOMEBREW_PREFIX", "appdir", "staged_path"] {
                             let placeholder = format!("#{{{}}}", inner);
-                            if result.contains(&placeholder) {
-                                let replacement = match inner {
-                                    "HOMEBREW_PREFIX" => "$HOMEBREW_PREFIX",
-                                    "appdir" => "/Applications",
-                                    "staged_path" => "",
-                                    _ => "",
-                                };
-                                result = result.replace(&placeholder, replacement);
-                                changed = true;
+                            if !result.contains(&placeholder) {
+                                continue;
                             }
+                            let replacement = match inner {
+                                "HOMEBREW_PREFIX" => "$HOMEBREW_PREFIX",
+                                "appdir" => "/Applications",
+                                "staged_path" => "",
+                                _ => "",
+                            };
+                            result = bounded_replace(
+                                var,
+                                &result,
+                                &placeholder,
+                                replacement,
+                                replacements,
+                            )?;
+                            changed = true;
                         }
                         // Resolve #{other_var} where other_var is a cask-local variable.
                         // Only scan the value being expanded: scanning every
@@ -541,15 +628,29 @@ fn resolve_cask_variable_inner(
                                     && !["HOMEBREW_PREFIX", "appdir", "staged_path"]
                                         .contains(&inner_var)
                                 {
-                                    if let Some(inner_val) = resolve_cask_variable_inner(
-                                        content,
-                                        inner_var,
-                                        visiting,
-                                        depth + 1,
-                                    )? {
-                                        let ph = format!("#{{{}}}", inner_var);
-                                        if new_result.contains(&ph) {
-                                            new_result = new_result.replace(&ph, &inner_val);
+                                    let ph = format!("#{{{}}}", inner_var);
+                                    // `bounded_replace` substitutes every
+                                    // occurrence, so skip re-resolving a variable
+                                    // that is no longer referenced in the value.
+                                    // Without this, `"#{v}#{v}"`-style values
+                                    // would resolve each inner variable once per
+                                    // occurrence, multiplying the work.
+                                    if new_result.contains(&ph) {
+                                        if let Some(inner_val) = resolve_cask_variable_inner(
+                                            content,
+                                            inner_var,
+                                            visiting,
+                                            replacements,
+                                            depth + 1,
+                                        )? {
+                                            check_cask_var_value_size(inner_var, inner_val.len())?;
+                                            new_result = bounded_replace(
+                                                var,
+                                                &new_result,
+                                                &ph,
+                                                &inner_val,
+                                                replacements,
+                                            )?;
                                             changed = true;
                                         }
                                     }
@@ -559,6 +660,7 @@ fn resolve_cask_variable_inner(
                                 break;
                             }
                         }
+                        check_cask_var_value_size(var, new_result.len())?;
                         result = new_result;
                         if !changed {
                             break;
@@ -566,6 +668,7 @@ fn resolve_cask_variable_inner(
                     }
                     // Clean up double slashes that can appear after staged_path expansion
                     result = result.replace("//", "/");
+                    check_cask_var_value_size(var, result.len())?;
                     return Ok(Some(result));
                 }
             }
@@ -792,6 +895,50 @@ a = "#{b}"
 b = "#{a}"
 "##;
         assert!(resolve_cask_variable(content, "a").is_err());
+    }
+
+    #[test]
+    fn test_resolve_cask_variable_exponential_expansion_is_bounded() {
+        // a = "#{b}#{b}", b = "#{c}#{c}", ... doubles the expanded value on
+        // every level. The depth cap alone would still allow ~2^32 bytes, so
+        // the per-resolution work budget must trip long before that.
+        const LEVELS: usize = 25;
+        let mut content = String::new();
+        for i in 0..LEVELS {
+            content.push_str(&format!("v{} = \"#{{v{}}}#{{v{}}}\"\n", i, i + 1, i + 1));
+        }
+        content.push_str(&format!("v{} = \"hi\"\n", LEVELS));
+
+        let err = resolve_cask_variable(&content, "v0").unwrap_err();
+        match err {
+            Error::InvalidInput(msg) => assert!(
+                msg.contains("exceeded maximum size"),
+                "unexpected message: {}",
+                msg
+            ),
+            other => panic!("expected InvalidInput, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_resolve_cask_variable_moderately_nested_chain() {
+        // A realistic multi-level chain must still resolve after the budget was
+        // introduced.
+        const LEVELS: usize = 10;
+        let mut content = String::new();
+        for i in 0..LEVELS {
+            content.push_str(&format!("v{} = \"#{{v{}}}/seg{}\"\n", i, i + 1, i));
+        }
+        content.push_str(&format!("v{} = \"#{{appdir}}/base\"\n", LEVELS));
+
+        let mut expected = String::from("/Applications/base");
+        for i in (0..LEVELS).rev() {
+            expected.push_str(&format!("/seg{}", i));
+        }
+        assert_eq!(
+            resolve_cask_variable(&content, "v0").unwrap(),
+            Some(expected)
+        );
     }
 
     #[test]

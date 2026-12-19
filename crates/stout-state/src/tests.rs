@@ -765,3 +765,198 @@ fn test_lockfile_save_is_atomic() {
         crate::StateLock::acquire_timeout(&path, std::time::Duration::from_millis(100));
     assert!(reacquired.is_ok());
 }
+
+// ============================================================================
+// update() primitives: lock coverage, error handling, multi-process contention
+// ============================================================================
+
+/// `PackageHistory::update` must (a) hold the lock for the whole
+/// load -> mutate -> save cycle and (b) persist the mutated value.
+#[test]
+fn test_history_update_holds_lock_across_read_modify_write() {
+    use crate::history::PackageHistory;
+
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    PackageHistory::update(&paths, |history| history.record_install("jq", "1.7", 0)).unwrap();
+
+    let (state, version) = PackageHistory::update_with(&paths, |history| {
+        // A second handle on the same file must not be grantable while the
+        // closure runs: the lock covers the read *and* the write, which is what
+        // prevents lost updates. (flock keys on the open file description, so
+        // this is denied even within one process.)
+        let second = crate::StateLock::acquire_timeout(
+            paths.history_file(),
+            std::time::Duration::from_millis(50),
+        );
+        assert!(
+            matches!(second, Err(Error::LockBusy(_))),
+            "history update must hold the lock across the read-modify-write"
+        );
+
+        history.record_upgrade("jq", "1.7.1", 0, "1.7", 0);
+        Ok(history.get_latest("jq").map(|e| e.version.clone()))
+    })
+    .unwrap();
+
+    assert_eq!(version, Some("1.7.1".to_string()));
+    let reloaded = PackageHistory::load(&paths).unwrap();
+    assert_eq!(reloaded.get("jq").map(|e| e.len()), Some(2));
+    assert_eq!(state.get("jq").map(|e| e.len()), Some(2));
+
+    // The lock is released once update returns.
+    let reacquired = crate::StateLock::acquire_timeout(
+        paths.history_file(),
+        std::time::Duration::from_millis(100),
+    );
+    assert!(reacquired.is_ok());
+}
+
+/// A failing `update_with` closure must propagate the error and leave the file
+/// untouched (no half-applied mutation is persisted).
+#[test]
+fn test_history_update_with_error_does_not_write() {
+    use crate::history::PackageHistory;
+
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    PackageHistory::update(&paths, |history| history.record_install("jq", "1.7", 0)).unwrap();
+    let before = std::fs::read_to_string(paths.history_file()).unwrap();
+
+    let err = PackageHistory::update_with(&paths, |history| {
+        history.record_install("wget", "1.24.5", 0);
+        Err::<(), _>(Error::InvalidConfig("boom".to_string()))
+    })
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidConfig(_)));
+
+    let after = std::fs::read_to_string(paths.history_file()).unwrap();
+    assert_eq!(before, after, "a failed update must not be persisted");
+    assert!(!PackageHistory::load(&paths).unwrap().has_history("wget"));
+}
+
+/// `Config` / `TapManager` / `Lockfile` updates round-trip through the file
+/// under the lock and create the file when it does not exist yet.
+#[test]
+fn test_other_updates_round_trip() {
+    use crate::lockfile::{LockedPackage, Lockfile};
+    use crate::tap::{Tap, TapManager};
+
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    let updated = Config::update(&paths, |config| {
+        config.install.parallel_downloads = 9;
+    })
+    .unwrap();
+    assert_eq!(updated.install.parallel_downloads, 9);
+    assert_eq!(Config::load(&paths).unwrap().install.parallel_downloads, 9);
+
+    // A missing taps.toml loads as the defaults (core tap), so `add` keeps it.
+    let taps = TapManager::update(&paths, |taps| {
+        taps.add(Tap {
+            name: "user/repo".to_string(),
+            url: "https://example.invalid".to_string(),
+            pinned: false,
+        });
+    })
+    .unwrap();
+    assert!(taps.contains("user/repo"));
+    assert!(taps.contains("neul-labs/stout-index"));
+    assert!(TapManager::load(&paths).unwrap().contains("user/repo"));
+
+    let lock_path = tmp.path().join("stout.lock");
+    let (lockfile, added) = Lockfile::update_with(&lock_path, |lockfile| {
+        lockfile.add_package(
+            "jq",
+            LockedPackage::from_bottle(
+                "1.7.1",
+                0,
+                "https://example.invalid/jq.tar.gz",
+                "abc",
+                vec![],
+            ),
+        );
+        Ok(lockfile.packages.len())
+    })
+    .unwrap();
+    assert_eq!(added, 1);
+    assert_eq!(lockfile.packages.len(), 1);
+    assert!(Lockfile::load(&lock_path).unwrap().is_locked("jq"));
+}
+
+/// Multi-process lost-update regression: N child *processes* each perform one
+/// `InstalledPackages::update_with` incrementing a counter. Because the lock is
+/// held across the load->mutate->save cycle, every increment is preserved, so
+/// the final count is exactly N. Without the lock each child would read the
+/// same starting value and most increments would be lost.
+///
+/// The child work runs inside this same test binary (re-invoked with a name
+/// filter) so the real `flock(2)` cross-process path is exercised rather than
+/// thread-level locking.
+const CONTENTION_CHILD_ENV: &str = "STOUT_TEST_STATE_CONTENTION_DIR";
+
+/// Package whose `version` field doubles as the shared counter.
+const CONTENTION_COUNTER: &str = "__contention_counter";
+
+fn bump_contention_counter(paths: &Paths) -> crate::Result<u64> {
+    InstalledPackages::update_with(paths, |state| {
+        let current = state
+            .get(CONTENTION_COUNTER)
+            .and_then(|pkg| pkg.version.parse::<u64>().ok())
+            .unwrap_or(0);
+        let next = current + 1;
+        state.add(CONTENTION_COUNTER, &next.to_string(), 0, true);
+        Ok(next)
+    })
+    .map(|(_state, next)| next)
+}
+
+#[test]
+fn update_serialises_concurrent_processes_without_lost_updates() {
+    // Child branch: perform exactly one locked increment, then return.
+    if let Ok(dir) = std::env::var(CONTENTION_CHILD_ENV) {
+        let dir = PathBuf::from(dir);
+        let paths = Paths::new(dir.clone(), dir.join("prefix"));
+        bump_contention_counter(&paths).expect("child increment");
+        return;
+    }
+
+    const CHILDREN: u64 = 8;
+
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+    let exe = std::env::current_exe().expect("test binary path");
+
+    let mut children = Vec::new();
+    for _ in 0..CHILDREN {
+        children.push(
+            std::process::Command::new(&exe)
+                .arg("tests::update_serialises_concurrent_processes_without_lost_updates")
+                .env(CONTENTION_CHILD_ENV, tmp.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn contention child"),
+        );
+    }
+
+    for mut child in children {
+        let status = child.wait().expect("wait for contention child");
+        assert!(status.success(), "contention child exited with {}", status);
+    }
+
+    let installed = InstalledPackages::load(&paths).unwrap();
+    let count = installed
+        .get(CONTENTION_COUNTER)
+        .expect("counter must exist")
+        .version
+        .clone();
+    assert_eq!(
+        count,
+        CHILDREN.to_string(),
+        "every child's increment must be preserved"
+    );
+}

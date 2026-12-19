@@ -21,11 +21,11 @@ pub async fn run(args: Args) -> Result<()> {
         let pinned: Vec<_> = installed.pinned().collect();
 
         if pinned.is_empty() {
-            println!("{}", style("No pinned packages.").dim());
+            crate::outln!("{}", style("No pinned packages.").dim());
         } else {
-            println!("{} Pinned packages:", style("==>").blue().bold());
+            crate::outln!("{} Pinned packages:", style("==>").blue().bold());
             for (name, pkg) in pinned {
-                println!(
+                crate::outln!(
                     "  {} {} {}",
                     style("•").dim(),
                     name,
@@ -43,17 +43,17 @@ pub async fn run(args: Args) -> Result<()> {
     InstalledPackages::update(&paths, |installed| {
         for name in &args.formulas {
             if !installed.is_installed(name) {
-                eprintln!("{} {} is not installed", style("Warning:").yellow(), name);
+                crate::errln!("{} {} is not installed", style("Warning:").yellow(), name);
                 continue;
             }
 
             if installed.is_pinned(name) {
-                println!("{} {} is already pinned", style("•").dim(), name);
+                crate::outln!("{} {} is already pinned", style("•").dim(), name);
                 continue;
             }
 
             installed.pin(name);
-            println!("{} Pinned {}", style("✓").green(), name);
+            crate::outln!("{} Pinned {}", style("✓").green(), name);
         }
     })?;
 

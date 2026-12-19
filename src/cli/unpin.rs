@@ -24,17 +24,17 @@ pub async fn run(args: Args) -> Result<()> {
     InstalledPackages::update(&paths, |installed| {
         for name in &args.formulas {
             if !installed.is_installed(name) {
-                eprintln!("{} {} is not installed", style("Warning:").yellow(), name);
+                crate::errln!("{} {} is not installed", style("Warning:").yellow(), name);
                 continue;
             }
 
             if !installed.is_pinned(name) {
-                println!("{} {} is not pinned", style("•").dim(), name);
+                crate::outln!("{} {} is not pinned", style("•").dim(), name);
                 continue;
             }
 
             installed.unpin(name);
-            println!("{} Unpinned {}", style("✓").green(), name);
+            crate::outln!("{} Unpinned {}", style("✓").green(), name);
         }
     })?;
 

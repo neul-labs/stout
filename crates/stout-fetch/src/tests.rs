@@ -525,3 +525,28 @@ mod file_downloader {
         server.await.unwrap();
     }
 }
+
+/// A bottle with no checksum must be rejected before any network access.
+///
+/// `--no-verify` is the only opt-out; it is not exercised here because it
+/// would need a live server.
+#[tokio::test]
+async fn bottle_download_rejects_missing_checksum() {
+    let tmp = tempdir().unwrap();
+    let cache = DownloadCache::new(tmp.path());
+    let client = crate::client::DownloadClient::new(cache, 1).unwrap();
+
+    let err = client
+        .download_bottle(
+            "wget",
+            "1.0.0",
+            "x86_64_linux",
+            "http://127.0.0.1:9/does-not-exist",
+            "",
+            None,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, Error::MissingChecksum { .. }));
+}

@@ -245,4 +245,29 @@ mod tests {
         assert!(!result.sha256.is_empty());
         assert!(result.file_count > 0);
     }
+
+    #[test]
+    fn test_create_bottle_keeps_revision_in_archive_base() {
+        let temp_dir = TempDir::new().unwrap();
+        let install_path = temp_dir.path().join("test-pkg/1.2.3_1");
+        let bin_dir = install_path.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("test-binary"), b"x").unwrap();
+
+        let bottle_path = temp_dir.path().join("test-pkg-1.2.3_1.bottle.tar.gz");
+        create_bottle(&install_path, &bottle_path, "test-pkg", "1.2.3_1").unwrap();
+
+        let file = File::open(&bottle_path).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let paths: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().display().to_string())
+            .collect();
+        assert!(!paths.is_empty());
+        assert!(
+            paths.iter().all(|p| p.starts_with("test-pkg/1.2.3_1/")),
+            "{paths:?}"
+        );
+    }
 }

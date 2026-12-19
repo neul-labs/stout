@@ -5,8 +5,13 @@ use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use std::path::PathBuf;
+use std::sync::Arc;
+use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
 use stout_index::Database;
-use stout_state::{InstalledPackages, LockedPackage, Lockfile, Paths};
+use stout_install::{
+    write_receipt, BottleInfo, InstallReceipt, ParallelInstaller, RuntimeDependency,
+};
+use stout_state::{InstalledPackages, LockedPackage, Lockfile, PackageHistory};
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -64,42 +69,54 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
             .get(name)
             .with_context(|| format!("package '{}' is in installed list but not found", name))?;
 
-        // Prefer the index metadata (version/revision) so the recorded bottle
-        // URL and checksum line up with the recorded version. Bind the fetched
-        // JSON to the signed index hash: without it, the bottle metadata could
-        // come from a newer mirror snapshot than the version we record.
+        // Record the version that is actually installed: a lockfile is a
+        // snapshot of the environment, not of the current index. Bottle/source
+        // metadata is only attached when the index still serves that exact
+        // version, since an artifact for a different version cannot reproduce
+        // this package. Bind the fetched JSON to the signed index hash so a
+        // newer mirror snapshot cannot substitute the metadata we record.
         let info = db.get_formula(name)?;
         let expected_hash = info.as_ref().and_then(|i| i.json_hash.as_deref());
-        let fallback_version = info
-            .as_ref()
-            .map(|i| i.version.clone())
-            .unwrap_or_else(|| pkg.version.clone());
-        let fallback_revision = info.as_ref().map(|i| i.revision).unwrap_or(pkg.revision);
+        let installed_version = pkg.version.clone();
+        let installed_revision = pkg.revision;
 
         let locked = match sync.fetch_formula_cached(name, expected_hash).await {
             Ok(formula) => {
-                // When the formula is in the signed index, its JSON is
-                // authenticated and its version is authoritative. Otherwise
-                // (Homebrew-API fallback) keep the locally recorded version.
-                let (version, revision) = if expected_hash.is_some() {
-                    (formula.version.clone(), formula.revision)
-                } else {
-                    (fallback_version, fallback_revision)
-                };
                 let dependencies = formula.dependencies.runtime.clone();
+                let matches_installed =
+                    formula.version == installed_version && formula.revision == installed_revision;
 
-                if let Some(bottle) = formula.bottle_for_platform(&platform) {
+                if !matches_installed {
+                    eprintln!(
+                        "  {} '{}' is installed at {} but the index has {}; \
+                         recording the installed version without an artifact",
+                        style("!").yellow(),
+                        name,
+                        stout_state::version_string(&installed_version, installed_revision),
+                        stout_state::version_string(&formula.version, formula.revision)
+                    );
+                    LockedPackage {
+                        version: installed_version,
+                        revision: installed_revision,
+                        bottle_sha256: None,
+                        bottle_url: None,
+                        source_sha256: None,
+                        source_url: None,
+                        built_from_source: false,
+                        dependencies,
+                    }
+                } else if let Some(bottle) = formula.bottle_for_platform(&platform) {
                     LockedPackage::from_bottle(
-                        &version,
-                        revision,
+                        &installed_version,
+                        installed_revision,
                         &bottle.url,
                         &bottle.sha256,
                         dependencies,
                     )
                 } else if let Some(stable) = &formula.urls.stable {
                     LockedPackage::from_source(
-                        &version,
-                        revision,
+                        &installed_version,
+                        installed_revision,
                         &stable.url,
                         stable.sha256.as_deref().unwrap_or(""),
                         dependencies,
@@ -111,8 +128,8 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
                         name
                     );
                     LockedPackage {
-                        version,
-                        revision,
+                        version: installed_version,
+                        revision: installed_revision,
                         bottle_sha256: None,
                         bottle_url: None,
                         source_sha256: None,
@@ -130,8 +147,8 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
                     e
                 );
                 LockedPackage {
-                    version: fallback_version,
-                    revision: fallback_revision,
+                    version: installed_version,
+                    revision: installed_revision,
                     bottle_sha256: None,
                     bottle_url: None,
                     source_sha256: None,
@@ -146,7 +163,11 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
     }
 
     let output_path = output.unwrap_or_else(|| PathBuf::from("stout.lock"));
-    lockfile.save(&output_path)?;
+    // Write through the locked update primitive: building the lockfile above
+    // does network work and must not hold the lock, but the replacement itself
+    // is a read-modify-write of the target file, so it goes through the same
+    // serialised path as an incremental update would.
+    let lockfile = Lockfile::update(&output_path, |state| *state = lockfile)?;
 
     println!(
         "\n{} Generated lockfile with {} packages",
@@ -200,50 +221,154 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
         );
     }
 
-    // Exact-version installation is not supported by the install path, which
-    // always resolves the latest index version. Only proceed when the locked
-    // version matches what is actually available; otherwise fail loudly rather
-    // than silently installing a different version.
-    let paths = Paths::default();
+    let CliContext { paths, config } = CliContext::load_for_write()?;
     paths.ensure_dirs()?;
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;
+    let installed = InstalledPackages::load(&paths)?;
+    let platform = crate::cli::detect_platform();
 
+    // Packages whose locked version is still the current index version can use
+    // the normal install path (which resolves dependencies and receipts).
     let mut to_install: Vec<String> = Vec::new();
+    // Packages whose locked version is no longer in the index are installed
+    // straight from the bottle URL/checksum recorded in the lockfile.
+    let mut locked_specs: Vec<BottleSpec> = Vec::new();
+    let mut locked_meta: Vec<(String, LockedPackage)> = Vec::new();
+    let mut skipped = 0usize;
+
     for (name, pkg) in &lockfile.packages {
         let locked = stout_state::version_string(&pkg.version, pkg.revision);
-        match db.get_formula(name)? {
-            Some(info) if stout_state::version_string(&info.version, info.revision) == locked => {
-                to_install.push(name.clone());
+        if installed
+            .get(name)
+            .map(|p| stout_state::version_string(&p.version, p.revision))
+            .as_deref()
+            == Some(locked.as_str())
+        {
+            println!(
+                "  {} {} {} {}",
+                style("✓").green(),
+                name,
+                style(&locked).dim(),
+                style("(already installed)").dim()
+            );
+            skipped += 1;
+            continue;
+        }
+
+        let index_matches = db
+            .get_formula(name)?
+            .map(|info| stout_state::version_string(&info.version, info.revision) == locked)
+            .unwrap_or(false);
+        if index_matches {
+            to_install.push(name.clone());
+            continue;
+        }
+
+        match (&pkg.bottle_url, &pkg.bottle_sha256) {
+            (Some(url), Some(sha)) if !sha.is_empty() => {
+                locked_specs.push(BottleSpec {
+                    name: name.clone(),
+                    version: pkg.version.clone(),
+                    platform: platform.clone(),
+                    url: url.clone(),
+                    sha256: sha.clone(),
+                });
+                locked_meta.push((name.clone(), pkg.clone()));
             }
-            Some(info) => {
-                let available = stout_state::version_string(&info.version, info.revision);
-                bail!(
-                    "Locked version {} of '{}' is not available in the index (current: {}). \
-                     Exact-version installation is not supported; run 'stout update' and \
-                     regenerate the lockfile, or install with the version you need.",
-                    locked,
-                    name,
-                    available
-                );
-            }
-            None => {
-                bail!(
-                    "Locked formula '{}' was not found in the index. \
-                     Run 'stout update' and regenerate the lockfile.",
-                    name
-                );
-            }
+            _ => bail!(
+                "Locked version {} of '{}' is not available in the current index and the \
+                 lockfile records no bottle URL/checksum, so it cannot be reproduced. \
+                 Install the package explicitly or regenerate the lockfile.",
+                locked,
+                name
+            ),
         }
     }
 
-    if to_install.is_empty() {
-        println!("\n{}", style("Lockfile contains no packages.").yellow());
+    // Reinstall the exact bottles recorded in the lockfile.
+    if !locked_specs.is_empty() {
+        println!(
+            "\n{} {} exact-version bottles...",
+            style("Downloading").cyan(),
+            locked_specs.len()
+        );
+        let cache = DownloadCache::new(&paths.stout_dir);
+        let client = DownloadClient::new(cache, config.install.parallel_downloads as usize)?;
+        let progress = Arc::new(ProgressReporter::new());
+        let downloaded = client
+            .download_bottles(locked_specs, progress)
+            .await
+            .context("Failed to download locked bottles")?;
+
+        let bottles: Vec<BottleInfo> = locked_meta
+            .iter()
+            .zip(downloaded)
+            .map(|((name, _), bottle_path)| BottleInfo {
+                name: name.clone(),
+                bottle_path,
+            })
+            .collect();
+
+        let results = ParallelInstaller::new()
+            .install_bottles(bottles, &paths.cellar, &paths.prefix)
+            .await
+            .context("Failed to install locked bottles")?;
+
+        for (result, (name, pkg)) in results.iter().zip(locked_meta.iter()) {
+            let runtime_deps: Vec<RuntimeDependency> = pkg
+                .dependencies
+                .iter()
+                .filter_map(|dep| {
+                    installed.get(dep).map(|p| RuntimeDependency {
+                        full_name: dep.clone(),
+                        version: p.version.clone(),
+                        revision: Some(p.revision),
+                    })
+                })
+                .collect();
+            write_receipt(
+                &result.install_path,
+                &InstallReceipt::new_bottle("homebrew/core", true, runtime_deps),
+            )?;
+            InstalledPackages::update(&paths, |state| {
+                state.add_with_deps(
+                    name,
+                    &pkg.version,
+                    pkg.revision,
+                    true,
+                    pkg.dependencies.clone(),
+                );
+            })?;
+            PackageHistory::update(&paths, |history| {
+                history.record_install(name, &pkg.version, pkg.revision);
+            })?;
+            println!(
+                "  {} {} {}",
+                style("✓").green(),
+                name,
+                style(&pkg.version).dim()
+            );
+        }
+    }
+
+    if to_install.is_empty() && locked_meta.is_empty() {
+        if skipped == 0 {
+            println!("\n{}", style("Lockfile contains no packages.").yellow());
+        } else {
+            println!(
+                "\n{} All locked packages are already installed.",
+                style("✓").green()
+            );
+        }
         return Ok(());
     }
 
-    println!("\n{}...", style("Installing locked packages").cyan());
-    crate::cli::install::run(crate::cli::install::Args::batch(to_install, false, false)).await?;
+    if !to_install.is_empty() {
+        println!("\n{}...", style("Installing locked packages").cyan());
+        crate::cli::install::run(crate::cli::install::Args::batch(to_install, false, false))
+            .await?;
+    }
 
     Ok(())
 }
