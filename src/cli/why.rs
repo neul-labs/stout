@@ -183,12 +183,7 @@ fn find_dependency_paths(
                 })
                 .unwrap_or_default())
         },
-        |dependent| {
-            find_all
-                || !installed
-                    .get(dependent)
-                    .is_some_and(|pkg| pkg.requested)
-        },
+        |dependent| find_all || !installed.get(dependent).is_some_and(|pkg| pkg.requested),
     )?;
 
     // Parent links form the BFS tree; a requested package's first discovery is
@@ -200,9 +195,7 @@ fn find_dependency_paths(
 
     let mut paths = Vec::new();
     for node in &discovered {
-        let requested = installed
-            .get(&node.name)
-            .is_some_and(|pkg| pkg.requested);
+        let requested = installed.get(&node.name).is_some_and(|pkg| pkg.requested);
         if requested {
             if let Some(path) = path_to(target, &node.name, &parents) {
                 paths.push(path);

@@ -890,11 +890,7 @@ async fn run_verify(path: PathBuf, packages: Vec<String>) -> Result<()> {
                 }
                 verified += 1;
             } else {
-                crate::outln!(
-                    "{} {name}: missing {}",
-                    style("✗").red(),
-                    info.json_path
-                );
+                crate::outln!("{} {name}: missing {}", style("✗").red(), info.json_path);
                 errors += 1;
             }
 
@@ -945,11 +941,7 @@ async fn run_verify(path: PathBuf, packages: Vec<String>) -> Result<()> {
                 }
                 verified += 1;
             } else {
-                crate::outln!(
-                    "{} {token}: missing {}",
-                    style("✗").red(),
-                    info.json_path
-                );
+                crate::outln!("{} {token}: missing {}", style("✗").red(), info.json_path);
                 errors += 1;
             }
 
@@ -990,11 +982,7 @@ async fn run_verify(path: PathBuf, packages: Vec<String>) -> Result<()> {
                 }
                 verified += 1;
             } else {
-                crate::outln!(
-                    "{} {name}: missing {}",
-                    style("✗").red(),
-                    info.json_path
-                );
+                crate::outln!("{} {name}: missing {}", style("✗").red(), info.json_path);
                 errors += 1;
             }
 

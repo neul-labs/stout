@@ -80,11 +80,7 @@ struct ServerState {
 }
 
 /// Log method, path, status and latency for every request when enabled.
-async fn log_access(
-    State(state): State<Arc<ServerState>>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn log_access(State(state): State<Arc<ServerState>>, req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let started = std::time::Instant::now();

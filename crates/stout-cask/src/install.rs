@@ -261,15 +261,14 @@ pub async fn install_prepared_cask(
         .appdir
         .clone()
         .unwrap_or_else(|| PathBuf::from("/Applications"));
-    let delete_paths: Vec<(PathBuf, bool)> =
-        uninstall_directives(&cask, &paths.prefix, &appdir)
-            .delete
-            .into_iter()
-            .map(|path| {
-                let preexisting = path.symlink_metadata().is_ok();
-                (path, preexisting)
-            })
-            .collect();
+    let delete_paths: Vec<(PathBuf, bool)> = uninstall_directives(&cask, &paths.prefix, &appdir)
+        .delete
+        .into_iter()
+        .map(|path| {
+            let preexisting = path.symlink_metadata().is_ok();
+            (path, preexisting)
+        })
+        .collect();
 
     // Install based on platform and artifact type. The actual installation is
     // fully synchronous (hdiutil polling, multi-GB copies, interactive
@@ -300,7 +299,10 @@ pub async fn install_prepared_cask(
         if path.symlink_metadata().is_err() {
             continue;
         }
-        if artifacts.iter().any(|artifact| artifact.installed_path == path) {
+        if artifacts
+            .iter()
+            .any(|artifact| artifact.installed_path == path)
+        {
             continue;
         }
         artifacts.push(InstalledArtifact {

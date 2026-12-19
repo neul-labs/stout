@@ -1196,7 +1196,9 @@ mod tests {
         assert!(check_removable(Path::new("/Applications/Foo.app"), prefix).is_ok());
 
         if let Some(home) = dirs::home_dir() {
-            assert!(check_removable(&home.join("Library/Keychains/login.keychain"), prefix).is_err());
+            assert!(
+                check_removable(&home.join("Library/Keychains/login.keychain"), prefix).is_err()
+            );
             assert!(check_removable(&home.join("Library/Caches/Foo"), prefix).is_ok());
             assert!(check_removable(&home.join(".ssh/id_ed25519"), prefix).is_err());
         }
@@ -1215,7 +1217,11 @@ mod tests {
         ));
         // Managed roots themselves must not be removed.
         assert!(matches!(
-            remove_path_safely(Path::new("/Applications"), Path::new("/opt/homebrew"), false),
+            remove_path_safely(
+                Path::new("/Applications"),
+                Path::new("/opt/homebrew"),
+                false
+            ),
             Removal::Left(_)
         ));
         // A missing path is not an error.
@@ -1422,7 +1428,9 @@ mod tests {
         std::fs::write(&payload, b"payload").unwrap();
 
         // A path the live definition names, but that install never recorded.
-        let unrecorded = paths.prefix.join("Library/Application Support/Teams/Injected");
+        let unrecorded = paths
+            .prefix
+            .join("Library/Application Support/Teams/Injected");
         std::fs::write(&unrecorded, b"attacker").unwrap();
 
         // Provenance recorded at install time: only `payload` was created.

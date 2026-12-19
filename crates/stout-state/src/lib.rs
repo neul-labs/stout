@@ -33,8 +33,8 @@ mod lockfile;
 mod paths;
 mod state_file;
 mod tap;
-pub mod timestamp;
 mod time;
+pub mod timestamp;
 mod version;
 
 #[cfg(test)]
