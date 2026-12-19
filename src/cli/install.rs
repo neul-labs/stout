@@ -1,12 +1,12 @@
 //! Install command
 
+use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
-use super::CliContext;
 
 const CASK_INSTALL_TIMEOUT_SECS: u64 = 300;
 use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
@@ -1159,13 +1159,9 @@ async fn install_formulas(
         for (step, formula) in &head_installs {
             println!("  {} {} (from HEAD)", style("Building").yellow(), step.name);
 
-            let result = super::pipeline::build_from_head(
-                &step.name,
-                formula,
-                paths,
-                &build_options,
-            )
-            .await?;
+            let result =
+                super::pipeline::build_from_head(&step.name, formula, paths, &build_options)
+                    .await?;
 
             let _link_result = link_package(&result.install_path, &paths.prefix, false)?;
 
@@ -1269,9 +1265,6 @@ async fn install_casks(
         if casks.len() == 1 { "cask" } else { "casks" }
     );
 
-    let cask_cache_dir = paths.stout_dir.join("cache").join("casks");
-    let cask_state_path = paths.stout_dir.join("casks.json");
-
     // Phase 1: resolve cask metadata. The actual transfer happens inside
     // `install_cask`, which downloads the artifact and records every path it
     // created (app bundle, binaries, ... plus zap targets), so only resolve the
@@ -1320,7 +1313,6 @@ async fn install_casks(
         let CaskDownload {
             token,
             cask,
-            version,
             artifact_type,
             error,
             ..
@@ -1361,7 +1353,7 @@ async fn install_casks(
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(CASK_INSTALL_TIMEOUT_SECS),
-            stout_cask::install_cask(&cask, &cask_cache_dir, &cask_state_path, &install_options),
+            stout_cask::install_cask(&cask, paths, &install_options),
         )
         .await;
 
@@ -1383,22 +1375,6 @@ async fn install_casks(
                 ));
             }
             Ok(Ok(_install_path)) => {
-                let version = version
-                    .or_else(|| db.get_cask(&token).ok().flatten().map(|i| i.version))
-                    .unwrap_or_else(|| "unknown".to_string());
-
-                // Register in Caskroom so sync sees the correct version.
-                // Caskroom entries are keyed by the cask's own (bare) token;
-                // tap-qualified input such as `user/tap/foo` must not leak into
-                // the path.
-                if let Err(e) = stout_install::cask_scan::register_cask_in_caskroom(
-                    &paths.prefix,
-                    &cask.token,
-                    &version,
-                ) {
-                    tracing::debug!("Failed to register {} in Caskroom: {}", cask.token, e);
-                }
-
                 installed_count += 1;
                 println!("  {} {}", style("✓").green(), token);
             }
@@ -1430,7 +1406,6 @@ async fn install_casks(
 pub(crate) struct CaskDownload {
     pub token: String,
     pub cask: Option<stout_index::Cask>,
-    pub version: Option<String>,
     pub artifact_type: stout_cask::ArtifactType,
     pub error: Option<anyhow::Error>,
 }
@@ -1441,7 +1416,6 @@ impl CaskDownload {
         Self {
             token,
             cask: None,
-            version: None,
             artifact_type: stout_cask::ArtifactType::Dmg,
             error: Some(error),
         }
@@ -1551,14 +1525,12 @@ pub(crate) async fn resolve_casks(
                 };
 
                 let artifact_type = stout_cask::detect_artifact_type_from_cask(&cask, &url);
-                let cask_version = cask.version.clone();
 
                 (
                     idx,
                     CaskDownload {
                         token,
                         cask: Some(cask),
-                        version: Some(cask_version),
                         artifact_type,
                         error: None,
                     },

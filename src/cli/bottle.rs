@@ -1,5 +1,6 @@
 //! Bottle command - create bottles from installed packages
 
+use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
@@ -9,7 +10,6 @@ use std::path::PathBuf;
 use stout_install::create_bottle;
 use stout_state::InstalledPackages;
 use tar::Archive;
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

@@ -2,12 +2,12 @@
 
 use std::collections::HashSet;
 
+use super::CliContext;
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_index::{Database, Formula, IndexSync};
 use stout_state::{InstalledPackages, Paths, TapManager};
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -459,8 +459,7 @@ async fn show_cask_info(
 
     // Install status
     println!();
-    let cask_state_path = paths.stout_dir.join("casks.json");
-    if let Ok(installed_casks) = stout_cask::InstalledCasks::load(&cask_state_path) {
+    if let Ok(installed_casks) = stout_cask::InstalledCasks::load(paths) {
         if let Some(inst) = installed_casks.get(token) {
             println!(
                 "{}: {} {} ({})",

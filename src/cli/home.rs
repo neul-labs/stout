@@ -5,9 +5,9 @@ use clap::Args as ClapArgs;
 use console::style;
 use stout_index::{Database, IndexSync};
 
+use super::CliContext;
 #[cfg(target_os = "linux")]
 use tracing::warn;
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

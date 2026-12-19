@@ -3,10 +3,10 @@
 //! Provides utilities for discovering packages installed in the Homebrew Cellar
 //! and parsing their INSTALL_RECEIPT.json files.
 
+use crate::compare_versions;
 use crate::error::Result;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use crate::compare_versions;
 use tracing::{debug, warn};
 
 /// Parsed data from a Homebrew INSTALL_RECEIPT.json

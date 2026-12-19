@@ -419,9 +419,11 @@ jobs:
           VERSION=${GITHUB_REF#refs/tags/v}
           npm version $VERSION --no-git-tag-version --allow-same-version
 
-      - name: Copy LICENSE and README
+      - name: Copy LICENSE, README, and shared installer
         working-directory: packaging/npm
-        run: cp ../../LICENSE .
+        run: |
+          cp ../../LICENSE .
+          cp ../common/fetch-binary.sh .
 
       - name: Publish to npm with provenance
         working-directory: packaging/npm
@@ -452,9 +454,11 @@ jobs:
           sed -i "s/^version = .*/version = \"$VERSION\"/" pyproject.toml
           sed -i "s/^__version__ = .*/__version__ = \"$VERSION\"/" src/stout_pkg/__init__.py
 
-      - name: Copy LICENSE
+      - name: Copy LICENSE and shared installer
         working-directory: packaging/pypi
-        run: cp ../../LICENSE .
+        run: |
+          cp ../../LICENSE .
+          cp ../common/fetch-binary.sh src/stout_pkg/
 
       - name: Build package
         working-directory: packaging/pypi
@@ -488,9 +492,11 @@ jobs:
           sed -i "s/spec.version.*/spec.version       = \"$VERSION\"/" stout-pkg.gemspec
           sed -i "s/VERSION = .*/VERSION = \"$VERSION\"/" lib/stout_pkg/version.rb
 
-      - name: Copy LICENSE
+      - name: Copy LICENSE and shared installer
         working-directory: packaging/gem
-        run: cp ../../LICENSE .
+        run: |
+          cp ../../LICENSE .
+          cp ../common/fetch-binary.sh lib/stout_pkg/
 
       - name: Build gem
         working-directory: packaging/gem

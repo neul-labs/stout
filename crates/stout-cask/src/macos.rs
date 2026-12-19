@@ -982,6 +982,121 @@ fn install_cask_artifacts(
     Ok((primary, artifacts))
 }
 
+/// Derive the paths a cask would install without actually installing it.
+///
+/// Used when uninstalling a cask that stout did not install (for example one
+/// installed by Homebrew), where no per-artifact metadata exists. Paths that
+/// cannot be derived safely (PKG payloads) are omitted.
+pub(crate) fn derive_installed_artifacts(
+    cask: &Cask,
+    prefix: &Path,
+    appdir: &Path,
+) -> Vec<InstalledArtifact> {
+    fn record(out: &mut Vec<InstalledArtifact>, artifact_type: &str, source: &str, path: PathBuf) {
+        out.push(InstalledArtifact {
+            artifact_type: artifact_type.to_string(),
+            source: source.to_string(),
+            installed_path: path,
+            preexisting: false,
+        });
+    }
+
+    fn source_name(source: &str) -> Option<String> {
+        Path::new(source)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(|name| name.to_string())
+    }
+
+    let mut out = Vec::new();
+    let bindir = prefix.join("bin");
+    let home = dirs::home_dir();
+
+    for artifact in &cask.artifacts {
+        let Some(source) = artifact.source.as_deref() else {
+            continue;
+        };
+        let name = source_name(source);
+        match artifact.artifact_type.as_str() {
+            "app" => {
+                if let Some(name) = name {
+                    record(&mut out, "app", source, appdir.join(&name));
+                    // Homebrew falls back to ~/Applications when /Applications
+                    // is not writable, so consider both locations.
+                    if let Some(home) = &home {
+                        let home_app = home.join("Applications").join(&name);
+                        if home_app != appdir.join(&name) {
+                            record(&mut out, "app", source, home_app);
+                        }
+                    }
+                }
+            }
+            "binary" => {
+                if let Some(name) = name {
+                    record(&mut out, "binary", source, bindir.join(name));
+                }
+            }
+            "font" => {
+                if let (Some(home), Some(name)) = (&home, name) {
+                    record(
+                        &mut out,
+                        "font",
+                        source,
+                        home.join("Library/Fonts").join(name),
+                    );
+                }
+            }
+            "prefpane" | "qlplugin" | "mdimporter" | "dictionary" | "colorpicker"
+            | "input_method" | "internet_plugin" | "audio_unit_plugin" | "vst_plugin"
+            | "vst3_plugin" | "screen_saver" | "service" | "keyboard_layout" => {
+                let subdir = match artifact.artifact_type.as_str() {
+                    "prefpane" => "Library/PreferencePanes",
+                    "qlplugin" => "Library/QuickLook",
+                    "mdimporter" => "Library/Spotlight",
+                    "dictionary" => "Library/Dictionaries",
+                    "colorpicker" => "Library/ColorPickers",
+                    "input_method" => "Library/Input Methods",
+                    "internet_plugin" => "Library/Internet Plug-Ins",
+                    "audio_unit_plugin" => "Library/Audio/Plug-Ins/Components",
+                    "vst_plugin" => "Library/Audio/Plug-Ins/VST",
+                    "vst3_plugin" => "Library/Audio/Plug-Ins/VST3",
+                    "screen_saver" => "Library/Screen Savers",
+                    "service" => "Library/Services",
+                    "keyboard_layout" => "Library/Keyboard Layouts",
+                    _ => unreachable!(),
+                };
+                if let (Some(home), Some(name)) = (&home, name) {
+                    record(
+                        &mut out,
+                        &artifact.artifact_type,
+                        source,
+                        home.join(subdir).join(name),
+                    );
+                }
+            }
+            "artifact" | "suite" => {
+                let target = extract_target_from_stanza(&artifact.stanza).or_else(|| {
+                    infer_share_target(cask, prefix, appdir)
+                        .map(|path| path.to_string_lossy().to_string())
+                });
+                if let Some(target) = target {
+                    let dest = PathBuf::from(expand_vars(&target, prefix, appdir));
+                    record(&mut out, &artifact.artifact_type, source, dest);
+                }
+            }
+            "pkg" => {
+                warn!(
+                    "cannot derive installed files for pkg artifact '{}' without stout metadata",
+                    source
+                );
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
 /// Install from tar.gz, tar.bz2, or tar.xz (synchronous)
 fn install_from_archive_sync(
     cask: &Cask,

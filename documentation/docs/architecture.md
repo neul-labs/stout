@@ -176,6 +176,9 @@ CREATE TABLE bottles (
 - `InstalledPackages`: Tracks installed packages; the Cellar is the source of
   truth, with `installed.toml` acting as a cache and an overlay for fields
   receipts cannot express (pinned, HEAD SHA, bottle hash)
+- `InstalledCasks`: Tracks casks; the Caskroom is the source of truth, with
+  per-version provenance in `Caskroom/<token>/.metadata/<version>/stout-install.json`
+  and `casks.json` acting as a rebuildable cache
 - `Paths`: Standard directory locations
 
 **Files**:
@@ -185,7 +188,8 @@ CREATE TABLE bottles (
 ├── index.db            # Formula index (SQLite)
 ├── manifest.json       # Index metadata
 ├── state/
-│   └── installed.toml  # Cache/overlay; reconciled from Cellar receipts
+│   ├── installed.toml  # Cache/overlay; reconciled from Cellar receipts
+│   └── casks.json      # Cache/overlay; reconciled from Caskroom metadata
 └── cache/
     ├── formulas/       # Cached formula JSON
     └── downloads/      # Cached bottles
@@ -257,7 +261,7 @@ User: stout install jq
            │
            ▼
     ┌─────────────┐
-    │ State       │ Update installed.toml
+    │ State       │ Update installed.toml / Caskroom metadata
     └─────────────┘
 ```
 

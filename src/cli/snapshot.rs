@@ -164,8 +164,7 @@ async fn run_create(args: CreateArgs) -> Result<()> {
     }
 
     // Add installed casks
-    let state_path = paths.stout_dir.join("casks.json");
-    let installed_casks = InstalledCasks::load(&state_path)?;
+    let installed_casks = InstalledCasks::load(&paths)?;
     for (token, cask) in installed_casks.iter() {
         snapshot.add_cask(token, &cask.version);
     }
@@ -308,8 +307,7 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
     println!("{} '{}'...", style("Restoring snapshot").cyan(), args.name);
 
     let installed = InstalledPackages::load(&paths)?;
-    let state_path = paths.stout_dir.join("casks.json");
-    let installed_casks = InstalledCasks::load(&state_path)?;
+    let installed_casks = InstalledCasks::load(&paths)?;
 
     // With --force, reinstall everything in the snapshot. Otherwise only the
     // packages that are missing.

@@ -1,5 +1,6 @@
 //! Reinstall command - uninstall and reinstall a package
 
+use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
@@ -8,7 +9,6 @@ use stout_fetch::{DownloadCache, DownloadClient, ProgressReporter};
 use stout_index::{Database, IndexSync};
 use stout_install::{extract_bottle, link_package, relocate_bottle, unlink_package};
 use stout_state::{version_string, InstalledPackages};
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -101,13 +101,8 @@ pub async fn run(args: Args) -> Result<()> {
             // Build from HEAD
             println!("  {} Building from HEAD...", style("•").dim());
 
-            let result = super::pipeline::build_from_head(
-                name,
-                &formula,
-                &paths,
-                &build_options,
-            )
-            .await?;
+            let result =
+                super::pipeline::build_from_head(name, &formula, &paths, &build_options).await?;
 
             // Check if SHA changed
             if let Some(ref old_sha) = old_pkg.head_sha {
@@ -178,13 +173,9 @@ pub async fn run(args: Args) -> Result<()> {
                 let client = DownloadClient::new(cache, 1)?;
                 let progress = Arc::new(ProgressReporter::new());
 
-                let bottle_spec = super::pipeline::bottle_spec(
-                    &formula,
-                    name,
-                    &formula.version,
-                    &platform,
-                )
-                .expect("bottle_for_platform returned Some after check");
+                let bottle_spec =
+                    super::pipeline::bottle_spec(&formula, name, &formula.version, &platform)
+                        .expect("bottle_for_platform returned Some after check");
 
                 let bottle_paths = client
                     .download_bottles(vec![bottle_spec], progress)

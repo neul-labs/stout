@@ -70,6 +70,10 @@ stout cask uninstall --zap firefox
     application only; preferences, caches and support files are left in place,
     and stout prints a warning saying so.
 
+If stout has no install metadata for a cask (for example one installed by
+Homebrew), uninstall derives artifact paths from the cask definition. PKG
+payloads cannot be derived this way and may need to be removed manually.
+
 ### Check for Updates
 
 ```bash

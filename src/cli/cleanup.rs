@@ -11,8 +11,8 @@ use stout_fetch::DownloadCache;
 use stout_install::cellar::scan_cellar_package;
 use stout_state::{version_string, InstalledPackages, Paths};
 
-use crate::cli::util::format_bytes;
 use super::CliContext;
+use crate::cli::util::format_bytes;
 
 /// Default cleanup age in days (same as Homebrew's HOMEBREW_CLEANUP_MAX_AGE_DAYS)
 const DEFAULT_CLEANUP_DAYS: u64 = 120;
@@ -177,7 +177,10 @@ fn clean_files(
             continue;
         }
 
-        let age = metadata.modified().ok().and_then(|m| now.duration_since(m).ok());
+        let age = metadata
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok());
         if let Some(max_age) = max_age_secs {
             let Some(age) = age else { continue };
             if age.as_secs() <= max_age {

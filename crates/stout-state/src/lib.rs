@@ -21,6 +21,7 @@
 //!   sortable RFC 3339 UTC timestamp (use these instead of hand-rolled epoch
 //!   arithmetic).
 
+pub mod caskroom;
 pub mod cellar;
 mod config;
 mod error;
@@ -37,6 +38,11 @@ mod version;
 #[cfg(test)]
 mod tests;
 
+pub use caskroom::{
+    caskroom_path, count_caskroom_casks, metadata_dir, metadata_file, read_install_metadata,
+    register_cask_in_caskroom, scan_caskroom, unregister_cask_from_caskroom,
+    write_install_metadata, InstalledBrewCask,
+};
 pub use cellar::{
     count_cellar_packages, parse_brew_receipt, scan_cellar, scan_cellar_package, timestamp_to_iso,
     BrewReceipt, BrewRuntimeDep, CellarPackage,

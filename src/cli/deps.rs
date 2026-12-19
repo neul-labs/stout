@@ -1,5 +1,6 @@
 //! Deps command - show dependencies of a package
 
+use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, ValueEnum};
 use console::style;
@@ -7,7 +8,6 @@ use serde::Serialize;
 use std::collections::HashSet;
 use stout_index::{Database, IndexSync};
 use stout_state::InstalledPackages;
-use super::CliContext;
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 pub enum OutputFormat {

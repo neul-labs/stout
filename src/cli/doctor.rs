@@ -1,5 +1,6 @@
 //! Doctor command - check system health
 
+use super::CliContext;
 use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
@@ -10,7 +11,6 @@ use stout_index::Database;
 use stout_install::cellar::scan_cellar;
 use stout_install::{relocate_bottle, scan_unrelocated_files};
 use stout_state::{Config, InstalledPackages, Paths};
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -182,6 +182,30 @@ fn fix_ownership(
         None => return (Vec::new(), root_owned.to_vec()),
     };
     let running_as_root = current_uid().map(|u| u == 0).unwrap_or(false);
+
+    // Explain the password prompt before sudo emits it. Without this the
+    // prompt appears mid-line with no indication of what is being authorised.
+    if !running_as_root && !root_owned.is_empty() {
+        println!();
+        println!(
+            "    {} {} path(s) are owned by root. Restoring ownership to {}:{} requires administrator access.",
+            style("!").yellow(),
+            root_owned.len(),
+            uid,
+            gid
+        );
+        for path in root_owned {
+            println!("      {}", style(path.display().to_string()).dim());
+        }
+        println!(
+            "    {} sudo will ask for your password to run: chown -R {}:{} <path>",
+            style("!").yellow(),
+            uid,
+            gid
+        );
+        // Flush before sudo writes its prompt to the same terminal.
+        let _ = std::io::stdout().flush();
+    }
 
     let mut fixed = Vec::new();
     let mut failed = Vec::new();

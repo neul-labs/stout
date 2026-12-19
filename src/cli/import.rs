@@ -1,5 +1,6 @@
 //! Import command — import existing Homebrew packages into Stout's state
 
+use super::CliContext;
 use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
@@ -8,7 +9,6 @@ use stout_install::cask_scan::scan_caskroom;
 use stout_install::cellar::{scan_cellar, scan_cellar_package, timestamp_to_iso, CellarPackage};
 use stout_install::relocate_bottle;
 use stout_state::{InstalledPackages, Paths};
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -166,8 +166,7 @@ fn import_brew_casks(paths: &Paths, dry_run: bool, overwrite: bool) -> Result<()
         return Ok(());
     }
 
-    let cask_state_path = paths.stout_dir.join("casks.json");
-    let mut cask_state = InstalledCasks::load(&cask_state_path)?;
+    let mut cask_state = InstalledCasks::load(paths)?;
 
     crate::output::say(format!("\n{}...", style("Scanning Homebrew casks").cyan()));
 
@@ -212,7 +211,7 @@ fn import_brew_casks(paths: &Paths, dry_run: bool, overwrite: bool) -> Result<()
     }
 
     if !dry_run && cask_imported > 0 {
-        cask_state.save(&cask_state_path)?;
+        cask_state.save(paths)?;
     }
 
     crate::output::say(format!(

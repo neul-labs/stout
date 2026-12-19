@@ -1,11 +1,11 @@
 //! Link command - create symlinks for a package
 
+use super::CliContext;
 use anyhow::{bail, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_install::link_package;
 use stout_state::InstalledPackages;
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

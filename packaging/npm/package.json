@@ -30,6 +30,7 @@
   "files": [
     "bin/",
     "scripts/",
+    "fetch-binary.sh",
     "README.md",
     "LICENSE"
   ],

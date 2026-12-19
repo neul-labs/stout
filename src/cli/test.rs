@@ -3,13 +3,13 @@
 //! Runs basic smoke tests on installed packages by verifying binaries
 //! can execute with --version or --help flags.
 
+use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use std::process::Command;
 use std::time::Instant;
 use stout_state::InstalledPackages;
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

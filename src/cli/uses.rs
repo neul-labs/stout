@@ -2,12 +2,12 @@
 
 use std::collections::{HashSet, VecDeque};
 
+use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_index::{Database, DependencyType, Dependent};
 use stout_state::InstalledPackages;
-use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {

@@ -71,7 +71,6 @@ impl CliContext {
         ctx.paths.ensure_dirs()?;
         Ok(ctx)
     }
-
 }
 
 pub use stout_util::detect_platform;

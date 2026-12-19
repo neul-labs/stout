@@ -462,3 +462,41 @@ pub async fn uninstall_flatpak(app_id: &str) -> Result<()> {
 
     Ok(())
 }
+
+/// Derive the paths a Linux cask would install without actually installing it.
+///
+/// Linux casks are installed either as an AppImage plus a `~/.local/bin`
+/// symlink or as an executable copied to `~/.local/bin`. Both candidates are
+/// returned; uninstall skips paths that do not exist.
+pub(crate) fn derive_installed_artifacts(
+    cask: &Cask,
+    _prefix: &Path,
+    _appdir: &Path,
+) -> Vec<InstalledArtifact> {
+    let token = &cask.token;
+    let appimage = dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("~/.local/share"))
+        .join("stout")
+        .join("appimages")
+        .join(format!("{}.AppImage", token));
+    let bin_link = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("~"))
+        .join(".local")
+        .join("bin")
+        .join(token);
+
+    vec![
+        InstalledArtifact {
+            artifact_type: "appimage".to_string(),
+            source: token.clone(),
+            installed_path: appimage,
+            preexisting: false,
+        },
+        InstalledArtifact {
+            artifact_type: "binary".to_string(),
+            source: token.clone(),
+            installed_path: bin_link,
+            preexisting: false,
+        },
+    ]
+}
