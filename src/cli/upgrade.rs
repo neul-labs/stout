@@ -640,7 +640,8 @@ pub async fn run(args: Args) -> Result<()> {
                 }
             }
 
-            // Now that extraction succeeded, unlink and remove OLD version
+            // Now that extraction succeeded, unlink the OLD version. The old
+            // keg itself is removed only after the new links are in place.
             let old_install_path = paths.package_path(&candidate.name, &candidate.old_version);
             if old_install_path.exists() {
                 if let Err(e) = unlink_package(&old_install_path, &paths.prefix) {
@@ -655,15 +656,6 @@ pub async fn run(args: Args) -> Result<()> {
                     // Try to clean up the newly extracted version
                     let _ = remove_package(&paths.cellar, &candidate.name, &candidate.new_version);
                     continue;
-                }
-                if let Err(e) =
-                    remove_package(&paths.cellar, &candidate.name, &candidate.old_version)
-                {
-                    // Non-fatal - old files remain but new version is installed
-                    warn!(
-                        "Failed to remove old version {} of {}: {}",
-                        candidate.old_version, candidate.name, e
-                    );
                 }
             }
 
@@ -690,6 +682,21 @@ pub async fn run(args: Args) -> Result<()> {
                     affected_packages.push(candidate.name.clone());
                     // Package is extracted but not linked - user can manually fix
                     continue;
+                }
+            }
+
+            // Only now is the new version linked: remove the old keg. Doing
+            // this earlier would leave the package entirely broken if linking
+            // failed.
+            if old_install_path.exists() {
+                if let Err(e) =
+                    remove_package(&paths.cellar, &candidate.name, &candidate.old_version)
+                {
+                    // Non-fatal - old files remain but new version is linked
+                    warn!(
+                        "Failed to remove old version {} of {}: {}",
+                        candidate.old_version, candidate.name, e
+                    );
                 }
             }
 

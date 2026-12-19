@@ -20,8 +20,10 @@ pub struct BuildConfig {
     pub sha256: String,
     /// Formula name
     pub name: String,
-    /// Version
+    /// Version (bare, without a `_N` revision suffix)
     pub version: String,
+    /// Formula revision (folded into the Cellar directory name)
+    pub revision: u32,
     /// Homebrew prefix (e.g., /opt/homebrew)
     pub prefix: PathBuf,
     /// Cellar path (e.g., /opt/homebrew/Cellar)
@@ -65,8 +67,24 @@ impl SourceBuilder {
         }
     }
 
+    /// Validate the formula-controlled name/version before they are used as
+    /// path components (or in `remove_dir_all`).
+    fn validate_config(&self) -> Result<()> {
+        if !crate::extract::is_safe_component(&self.config.name) {
+            return Err(Error::InvalidName(self.config.name.clone()));
+        }
+        if !crate::extract::is_safe_component(&self.config.version) {
+            return Err(Error::InvalidName(self.config.version.clone()));
+        }
+        if self.config.source_url.starts_with('-') {
+            return Err(Error::InvalidName(self.config.source_url.clone()));
+        }
+        Ok(())
+    }
+
     /// Build the formula from source
     pub async fn build(&self) -> Result<BuildResult> {
+        self.validate_config()?;
         info!(
             "Building {} {} from source",
             self.config.name, self.config.version
@@ -90,20 +108,37 @@ impl SourceBuilder {
     /// Download the source archive
     async fn download_source(&self) -> Result<PathBuf> {
         use sha2::{Digest, Sha256};
+        use tokio::io::AsyncWriteExt;
 
-        let archive_name = self
+        // The URL is formula-controlled: never let its last segment escape the
+        // work directory or contain a query string.
+        let raw_name = self
             .config
             .source_url
-            .rsplit('/')
+            .split(['?', '#'])
             .next()
+            .and_then(|u| u.rsplit('/').next())
             .unwrap_or("source.tar.gz");
+        let archive_name = if crate::extract::is_safe_component(raw_name) {
+            raw_name
+        } else {
+            "source.tar.gz"
+        };
         let archive_path = self.work_dir.join(archive_name);
 
         info!("Downloading source from {}", self.config.source_url);
 
-        // Use reqwest to download
-        let client = reqwest::Client::new();
-        let response = client
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(600))
+            .build()
+            .map_err(|e| {
+                Error::Build(BuildError::DownloadFailed {
+                    package: self.config.name.clone(),
+                    reason: format!("Failed to build HTTP client: {}", e),
+                })
+            })?;
+        let mut response = client
             .get(&self.config.source_url)
             .send()
             .await
@@ -121,20 +156,51 @@ impl SourceBuilder {
             }));
         }
 
-        let bytes = response.bytes().await.map_err(|e| {
-            Error::Build(BuildError::DownloadFailed {
+        if response.content_length().unwrap_or(0) > MAX_SOURCE_EXTRACTED_BYTES {
+            return Err(Error::Build(BuildError::DownloadFailed {
                 package: self.config.name.clone(),
-                reason: format!("Failed to read: {}", e),
-            })
-        })?;
+                reason: "source archive is too large".to_string(),
+            }));
+        }
+
+        let mut file = tokio::fs::File::create(&archive_path).await?;
+        let mut hasher = Sha256::new();
+        let mut downloaded = 0u64;
+
+        loop {
+            let chunk = tokio::time::timeout(std::time::Duration::from_secs(120), response.chunk())
+                .await
+                .map_err(|_| {
+                    Error::Build(BuildError::DownloadFailed {
+                        package: self.config.name.clone(),
+                        reason: "download timed out (no data for 120s)".to_string(),
+                    })
+                })?
+                .map_err(|e| {
+                    Error::Build(BuildError::DownloadFailed {
+                        package: self.config.name.clone(),
+                        reason: format!("Failed to read: {}", e),
+                    })
+                })?;
+            let Some(chunk) = chunk else { break };
+            downloaded += chunk.len() as u64;
+            if downloaded > MAX_SOURCE_EXTRACTED_BYTES {
+                let _ = tokio::fs::remove_file(&archive_path).await;
+                return Err(Error::Build(BuildError::DownloadFailed {
+                    package: self.config.name.clone(),
+                    reason: "source archive is too large".to_string(),
+                }));
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
 
         // Verify checksum (skip if not provided, e.g., for git-based sources)
         if !self.config.sha256.is_empty() {
-            let mut hasher = Sha256::new();
-            hasher.update(&bytes);
             let hash = hex::encode(hasher.finalize());
-
             if hash != self.config.sha256 {
+                let _ = tokio::fs::remove_file(&archive_path).await;
                 return Err(Error::Build(BuildError::DownloadFailed {
                     package: self.config.name.clone(),
                     reason: format!(
@@ -147,7 +213,6 @@ impl SourceBuilder {
             debug!("Skipping checksum verification (no sha256 provided)");
         }
 
-        std::fs::write(&archive_path, &bytes)?;
         debug!("Downloaded and verified source archive");
 
         Ok(archive_path)
@@ -164,8 +229,37 @@ impl SourceBuilder {
         let decoder = GzDecoder::new(file);
         let mut archive = Archive::new(decoder.take(MAX_SOURCE_EXTRACTED_BYTES + 1));
 
-        // Extract to work directory
-        archive.unpack(&self.work_dir)?;
+        // Extract to the work directory. Only regular files/directories/links
+        // are allowed, with a cap on the entry count; `unpack_in` rejects
+        // absolute/`..` paths and the symlink check below catches escapes.
+        const MAX_SOURCE_ENTRIES: usize = 100_000;
+        let mut count = 0usize;
+        for entry in archive.entries()? {
+            count += 1;
+            if count > MAX_SOURCE_ENTRIES {
+                return Err(Error::Build(BuildError::ExtractionFailed {
+                    package: self.config.name.clone(),
+                    reason: format!(
+                        "source archive exceeds the maximum of {} entries",
+                        MAX_SOURCE_ENTRIES
+                    ),
+                }));
+            }
+            let mut entry = entry?;
+            let ty = entry.header().entry_type();
+            if !(ty.is_file() || ty.is_dir() || ty.is_symlink() || ty.is_hard_link()) {
+                return Err(Error::Build(BuildError::ExtractionFailed {
+                    package: self.config.name.clone(),
+                    reason: format!("unsupported entry type: {:?}", ty),
+                }));
+            }
+            if !entry.unpack_in(&self.work_dir)? {
+                return Err(Error::Build(BuildError::ExtractionFailed {
+                    package: self.config.name.clone(),
+                    reason: "archive entry escapes the work directory".to_string(),
+                }));
+            }
+        }
 
         // Detect a truncated (over-cap) stream: the `Take` reader is exhausted.
         if archive.into_inner().limit() == 0 {
@@ -207,11 +301,13 @@ impl SourceBuilder {
 
     /// Run the build process
     fn run_build(&self, source_dir: &Path) -> Result<PathBuf> {
+        let install_version =
+            stout_state::version_string(&self.config.version, self.config.revision);
         let install_path = self
             .config
             .cellar
             .join(&self.config.name)
-            .join(&self.config.version);
+            .join(install_version);
 
         info!("Building in {:?}", source_dir);
         info!("Install path: {:?}", install_path);
@@ -631,6 +727,15 @@ impl HeadBuilder {
 
     /// Build from HEAD git repository
     pub async fn build(&self) -> Result<HeadBuildResult> {
+        if !crate::extract::is_safe_component(&self.config.name) {
+            return Err(Error::InvalidName(self.config.name.clone()));
+        }
+        if self.config.git_url.starts_with('-') || self.config.branch.starts_with('-') {
+            return Err(Error::InvalidName(format!(
+                "unsafe git URL/branch: {} {}",
+                self.config.git_url, self.config.branch
+            )));
+        }
         info!(
             "Building {} from HEAD ({})",
             self.config.name, self.config.git_url
@@ -658,6 +763,9 @@ impl HeadBuilder {
 
     /// Clone the git repository
     fn clone_repository(&self) -> Result<PathBuf> {
+        if !crate::extract::is_safe_component(&self.config.name) {
+            return Err(Error::InvalidName(self.config.name.clone()));
+        }
         let repo_dir = self.work_dir.join(&self.config.name);
 
         // Remove existing directory if present
@@ -685,6 +793,9 @@ impl HeadBuilder {
                 reason: format!("repository path is not valid UTF-8: {}", repo_dir.display()),
             })
         })?;
+        // `--` terminates option parsing so a formula-supplied URL such as
+        // `--upload-pack=...` cannot be interpreted as a git option.
+        args.push("--");
         args.extend_from_slice(&[&self.config.git_url, repo_dir_str]);
 
         let status = Command::new("git").args(&args).status().map_err(|e| {

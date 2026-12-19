@@ -52,15 +52,33 @@ impl InstalledCasks {
     /// replaced atomically via [`stout_state::write_atomic`], so concurrent
     /// `stout` processes cannot interleave writes or observe a partial file.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let contents = serde_json::to_string_pretty(self)
-            .map_err(|e| Error::State(format!("Failed to serialize casks: {}", e)))?;
-
         let _lock = stout_state::StateLock::acquire(path)
             .map_err(|e| Error::State(format!("Failed to lock casks file: {}", e)))?;
+        self.save_unlocked(path)
+    }
 
+    /// Write without acquiring the lock (the caller must hold it).
+    fn save_unlocked(&self, path: &Path) -> Result<()> {
+        let contents = serde_json::to_string_pretty(self)
+            .map_err(|e| Error::State(format!("Failed to serialize casks: {}", e)))?;
         stout_state::write_atomic(path, contents)
             .map_err(|e| Error::State(format!("Failed to write casks file: {}", e)))?;
         Ok(())
+    }
+
+    /// Atomically load, mutate and save the cask state while holding the state
+    /// lock for the whole read-modify-write cycle.
+    pub fn update<F>(path: &Path, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        let lock = stout_state::StateLock::acquire(path)
+            .map_err(|e| Error::State(format!("Failed to lock casks file: {}", e)))?;
+        let mut state = Self::load(path)?;
+        f(&mut state);
+        state.save_unlocked(path)?;
+        drop(lock);
+        Ok(state)
     }
 
     /// Add an installed cask

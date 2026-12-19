@@ -30,8 +30,8 @@ pub async fn install_cask(
 ) -> Result<PathBuf> {
     let token = &cask.token;
 
-    // Check if already installed
-    let mut installed_casks = InstalledCasks::load(state_path)?;
+    // Check if already installed (advisory; the final update re-reads under lock)
+    let installed_casks = InstalledCasks::load(state_path)?;
     if installed_casks.is_installed(token) && !options.force {
         return Err(Error::InstallFailed(format!(
             "{} is already installed. Use --force to reinstall.",
@@ -113,8 +113,11 @@ pub async fn install_cask(
         artifacts,
     };
 
-    installed_casks.add(token, installed);
-    installed_casks.save(state_path)?;
+    // Re-read under the state lock so a concurrent install's entry is not
+    // overwritten by the snapshot loaded before the (long) download.
+    InstalledCasks::update(state_path, |state| {
+        state.add(token, installed);
+    })?;
 
     debug!("Installed {} to {}", token, install_result.display());
     Ok(install_result)
@@ -162,7 +165,7 @@ async fn install_artifact(
 
 /// Uninstall a cask
 pub async fn uninstall_cask(token: &str, state_path: &Path, zap: bool) -> Result<()> {
-    let mut installed_casks = InstalledCasks::load(state_path)?;
+    let installed_casks = InstalledCasks::load(state_path)?;
 
     let installed = installed_casks
         .get(token)
@@ -193,9 +196,11 @@ pub async fn uninstall_cask(token: &str, state_path: &Path, zap: bool) -> Result
         remove_path_safely(&target)?;
     }
 
-    // Remove from state
-    installed_casks.remove(token);
-    installed_casks.save(state_path)?;
+    // Remove from state under the lock, re-reading first so concurrent cask
+    // state changes are preserved.
+    InstalledCasks::update(state_path, |state| {
+        state.remove(token);
+    })?;
 
     if zap {
         debug!(

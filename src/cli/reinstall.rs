@@ -95,15 +95,10 @@ pub async fn run(args: Args) -> Result<()> {
         // Determine reinstall type
         let reinstall_as_head = args.head || (old_pkg.is_head_install() && !args.build_from_source);
 
-        // Unlink old version
-        let old_install_path = paths.cellar.join(name).join(version_string(
-            &old_pkg.version,
-            old_pkg.revision,
-        ));
-        if old_install_path.exists() {
-            println!("  {} Unlinking old version...", style("•").dim());
-            let _ = unlink_package(&old_install_path, &paths.prefix);
-        }
+        let old_install_path = paths
+            .cellar
+            .join(name)
+            .join(version_string(&old_pkg.version, old_pkg.revision));
 
         let install_path = if reinstall_as_head {
             // Build from HEAD
@@ -130,6 +125,9 @@ pub async fn run(args: Args) -> Result<()> {
                 cxx: None,
             };
 
+            if !stout_install::is_safe_component(name) {
+                anyhow::bail!("Refusing to build package with unsafe name '{}'", name);
+            }
             let work_dir = paths.stout_dir.join("build").join(name);
             let builder = HeadBuilder::new(head_config, &work_dir);
 
@@ -184,6 +182,7 @@ pub async fn run(args: Args) -> Result<()> {
                 sha256: source.sha256.clone().unwrap_or_default(),
                 name: name.clone(),
                 version: formula.version.clone(),
+                revision: formula.revision,
                 prefix: paths.prefix.clone(),
                 cellar: paths.cellar.clone(),
                 build_deps: formula.build_deps().to_vec(),
@@ -192,6 +191,9 @@ pub async fn run(args: Args) -> Result<()> {
                 cxx: None,
             };
 
+            if !stout_install::is_safe_component(name) {
+                anyhow::bail!("Refusing to build package with unsafe name '{}'", name);
+            }
             let work_dir = paths.stout_dir.join("build").join(name);
             let builder = SourceBuilder::new(build_config, &work_dir);
 
@@ -243,7 +245,9 @@ pub async fn run(args: Args) -> Result<()> {
                     .await
                     .context("Failed to download bottle")?;
 
-                let bottle_path = &bottle_paths[0];
+                let bottle_path = bottle_paths
+                    .first()
+                    .ok_or_else(|| anyhow::anyhow!("No bottle was downloaded for {}", name))?;
 
                 println!("  {} Extracting...", style("•").dim());
                 let install_path = extract_bottle(bottle_path, &paths.cellar)?;
@@ -273,6 +277,13 @@ pub async fn run(args: Args) -> Result<()> {
             .and_then(|n| n.to_str())
             .unwrap_or(&formula.version)
             .to_string();
+
+        // Only after the new keg exists do we remove the old links. A failed
+        // fetch/build above therefore leaves the package fully usable.
+        if old_install_path.exists() {
+            println!("  {} Unlinking old version...", style("•").dim());
+            let _ = unlink_package(&old_install_path, &paths.prefix);
+        }
 
         // Link new version — use overwrite since we own this package
         println!("  {} Linking...", style("•").dim());
@@ -317,12 +328,16 @@ pub async fn run(args: Args) -> Result<()> {
         if reinstall_as_head {
             // HEAD install - state already updated in the HEAD build branch
         } else {
-            // Stable install - preserve requested status
-            installed.add(
+            // Stable install - preserve requested status, install provenance
+            // and dependency list recorded by the original install.
+            installed.add_imported(
                 name,
                 &formula.version,
                 formula.revision,
                 old_pkg.requested,
+                &old_pkg.installed_by,
+                &old_pkg.installed_at,
+                old_pkg.dependencies.clone(),
             );
             // Store bottle SHA256 for future reinstall optimization
             if let Some(bottle) = formula.bottle_for_platform(&platform) {

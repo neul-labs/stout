@@ -282,7 +282,14 @@ fn resolve_with_deps(packages: &[String], db: &Database) -> Result<Vec<String>> 
         all_packages.insert(pkg.clone());
 
         for dep in db.get_dependencies(&pkg)? {
-            if !all_packages.contains(&dep.name) {
+            // Only runtime dependencies are needed to run a package; build and
+            // test dependencies are not installable requirements and would
+            // bloat (or break) the mirror.
+            if matches!(
+                dep.dep_type,
+                stout_index::DependencyType::Runtime | stout_index::DependencyType::Recommended
+            ) && !all_packages.contains(&dep.name)
+            {
                 to_process.push(dep.name);
             }
         }

@@ -69,6 +69,11 @@ pub async fn run(args: Args) -> Result<()> {
 
 /// Open a URL in the default browser
 fn open_url(url: &str) -> Result<()> {
+    // Formula homepages are untrusted input. Only hand http(s) URLs to the
+    // browser, and never to a shell.
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        bail!("Refusing to open non-HTTP URL: {}", url);
+    }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
@@ -94,8 +99,11 @@ fn open_url(url: &str) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", url])
+        // Do not use `cmd /C start`: cmd re-parses `&`/`|` in the URL and
+        // could execute arbitrary commands. rundll32 takes the URL as a single
+        // argument without a shell.
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
             .spawn()
             .context("Failed to open URL")?;
     }

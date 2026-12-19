@@ -259,6 +259,63 @@ fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<
 /// This matches what Homebrew does for formulas that use `libexec.install Dir["*"]`
 /// followed by `bin.install_symlink`, and ensures that `$FindBin::Bin`-relative
 /// paths (e.g. Perl's `use lib "$FindBin::Bin/lib"`) resolve correctly.
+/// Safely extract a tap's `.tar.gz` source artifact.
+///
+/// Rejects absolute/`..` member names, device/FIFO entries and symlinks that
+/// escape the destination (the previous `tar -xzf` invocation did none of
+/// these).
+fn extract_tap_archive(archive: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    use flate2::read::GzDecoder;
+    use std::path::Component;
+
+    const MAX_TAP_ARCHIVE_ENTRIES: usize = 100_000;
+
+    let file = std::fs::File::open(archive)?;
+    let mut entries = tar::Archive::new(GzDecoder::new(file));
+    entries.set_overwrite(true);
+
+    for (index, entry) in entries.entries()?.enumerate() {
+        if index >= MAX_TAP_ARCHIVE_ENTRIES {
+            bail!(
+                "archive exceeds the maximum of {} entries",
+                MAX_TAP_ARCHIVE_ENTRIES
+            );
+        }
+        let mut entry = entry?;
+        let path = entry.path()?.to_path_buf();
+        for component in path.components() {
+            match component {
+                Component::Normal(_) | Component::CurDir => {}
+                _ => bail!("archive member has an unsafe path: {}", path.display()),
+            }
+        }
+        let ty = entry.header().entry_type();
+        if !(ty.is_file() || ty.is_dir() || ty.is_symlink() || ty.is_hard_link()) {
+            bail!("archive contains an unsupported entry type: {:?}", ty);
+        }
+        if ty.is_hard_link() {
+            // A hardlink target must also be relative and stay in the tree.
+            let link = entry.link_name()?.unwrap_or_default().into_owned();
+            if link.is_absolute()
+                || link
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+            {
+                bail!("archive hardlink target is unsafe: {}", link.display());
+            }
+        }
+        if !entry.unpack_in(dest)? {
+            bail!(
+                "refused to extract unsafe archive entry: {}",
+                path.display()
+            );
+        }
+    }
+
+    stout_install::verify_extracted_tree(dest)?;
+    Ok(())
+}
+
 fn install_tap_formula_contents(
     content_root: &std::path::Path,
     install_path: &std::path::Path,
@@ -339,6 +396,15 @@ async fn install_tap_formulas(
         // For tap formulas, treat pre-built binaries (from stable URL) as if they were bottles
         // Extract and link them directly instead of building from source
         if let Some(stable_url) = &formula.urls.stable {
+            // Refuse to install an unsigned/unchecksummed tap artifact: an
+            // empty hash silently disables verification in stout-fetch.
+            let sha256 = stable_url.sha256.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Refusing to install {}: its tap does not publish a SHA256 checksum",
+                    name
+                )
+            })?;
+
             // Use a safe name for the cache (slashes replaced with dashes)
             let safe_formula_name = formula_name.replace('/', "-");
 
@@ -350,7 +416,7 @@ async fn install_tap_formulas(
                 version: formula.version.clone(),
                 platform: platform.clone(),
                 url: stable_url.url.clone(),
-                sha256: stable_url.sha256.clone().unwrap_or_default(),
+                sha256,
             };
 
             let bottle_paths = client
@@ -362,31 +428,20 @@ async fn install_tap_formulas(
                 // For tap formulas, the archive may not be in Homebrew bottle format
                 // Extract as a simple tar archive
                 let extract_dir = paths.stout_dir.join("tap-extract").join(&safe_formula_name);
+                // Always start from a clean directory: stale contents would
+                // otherwise influence `content_root` detection.
+                if extract_dir.exists() {
+                    std::fs::remove_dir_all(&extract_dir)?;
+                }
                 std::fs::create_dir_all(&extract_dir)?;
 
-                // Extract the archive
-                let output = std::process::Command::new("tar")
-                    .arg("-xzf")
-                    .arg(bottle_path)
-                    .current_dir(&extract_dir)
-                    .output()?;
-
-                if !output.status.success() {
-                    bail!(
-                        "Failed to extract {}: {}",
-                        formula_name,
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
+                extract_tap_archive(bottle_path, &extract_dir)?;
 
                 // Create install directory (use formula_name without tap path)
                 let install_path = paths
                     .cellar
                     .join(formula_name)
-                    .join(version_string(
-                        &formula.version,
-                        formula.revision,
-                    ));
+                    .join(version_string(&formula.version, formula.revision));
                 std::fs::create_dir_all(&install_path)?;
 
                 // Handle archives that extract to a single top-level directory
@@ -416,6 +471,9 @@ async fn install_tap_formulas(
                     true,
                     formula.runtime_deps().to_vec(),
                 );
+                // Persist per formula so a later failure cannot leave earlier
+                // tap installs in the Cellar but untracked.
+                installed.save(paths)?;
 
                 println!("  {} {}", style("✓").green(), name,);
 
@@ -563,7 +621,16 @@ async fn install_formulas(
     // Build dependency graph
     println!("\n{}...", style("Resolving dependencies").cyan());
 
-    let graph = DependencyGraph::build_from_db(db, &formula_refs, false)?;
+    let graph = if args.ignore_dependencies {
+        // Only the explicitly requested formulas: never traverse dependencies.
+        let mut graph = DependencyGraph::new();
+        for name in &formula_refs {
+            graph.add_node(name);
+        }
+        graph
+    } else {
+        DependencyGraph::build_from_db(db, &formula_refs, false)?
+    };
 
     // Create install plan
     let mut plan = InstallPlan::from_graph(
@@ -588,6 +655,43 @@ async fn install_formulas(
         },
         |name| installed.is_installed(name),
     )?;
+
+    // `--force` re-extracts and re-links explicitly requested packages even
+    // when they are already recorded as installed.
+    if args.force {
+        let forced: Vec<String> = plan
+            .already_installed
+            .iter()
+            .filter(|name| plan.requested.contains(*name))
+            .cloned()
+            .collect();
+        for name in forced {
+            let info = db.get_formula(&name).ok().flatten().or_else(|| {
+                cdn_formula_info.get(&name).map(|f| FormulaInfo {
+                    name: f.name.clone(),
+                    version: f.version.clone(),
+                    revision: f.revision,
+                    desc: f.desc.clone(),
+                    homepage: f.homepage.clone(),
+                    license: f.license.clone(),
+                    tap: f.tap.clone(),
+                    deprecated: f.flags.deprecated,
+                    disabled: f.flags.disabled,
+                    has_bottle: !f.bottles.is_empty(),
+                    json_hash: None,
+                })
+            });
+            if let Some(info) = info {
+                plan.already_installed.remove(&name);
+                plan.steps.push(InstallStep {
+                    name,
+                    version: info.version,
+                    revision: info.revision,
+                    is_dependency: false,
+                });
+            }
+        }
+    }
 
     // Verify "already installed" packages actually exist in the Cellar.
     // If the Cellar was externally modified (e.g. brew uninstall or manual rm),
@@ -1022,6 +1126,7 @@ async fn install_formulas(
                 sha256: source.sha256.clone().unwrap_or_default(),
                 name: step.name.clone(),
                 version: step.version.clone(),
+                revision: step.revision,
                 prefix: paths.prefix.clone(),
                 cellar: paths.cellar.clone(),
                 build_deps: formula.build_deps().to_vec(),
@@ -1030,6 +1135,9 @@ async fn install_formulas(
                 cxx: args.cxx.clone(),
             };
 
+            if !stout_install::is_safe_component(&step.name) {
+                anyhow::bail!("Refusing to build package with unsafe name '{}'", step.name);
+            }
             let work_dir = paths.stout_dir.join("build").join(&step.name);
             let builder = SourceBuilder::new(build_config, &work_dir);
 
@@ -1099,6 +1207,9 @@ async fn install_formulas(
                 cxx: args.cxx.clone(),
             };
 
+            if !stout_install::is_safe_component(&step.name) {
+                anyhow::bail!("Refusing to build package with unsafe name '{}'", step.name);
+            }
             let work_dir = paths.stout_dir.join("build").join(&step.name);
             let builder = HeadBuilder::new(head_config, &work_dir);
 

@@ -43,6 +43,19 @@ pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Resul
     std::fs::create_dir_all(&parent)?;
 
     let mut tmp = NamedTempFile::new_in(&parent)?;
+    // `NamedTempFile` creates the file with mode 0600. Preserve the
+    // destination's existing mode (important for mirror files served to other
+    // users) and default new files to 0644 rather than leaking 0600 onto every
+    // state/manifest/index file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o644);
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
     tmp.write_all(contents.as_ref())?;
     tmp.as_file_mut().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
@@ -117,6 +130,7 @@ impl StateLock {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&lock_path)?;
 
         let start = Instant::now();

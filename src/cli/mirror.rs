@@ -40,7 +40,12 @@ pub enum MirrorCommand {
         output: PathBuf,
 
         /// Packages to include
-        #[arg(required_unless_present = "all_installed")]
+        #[arg(required_unless_present_any = [
+            "all_installed",
+            "brewfile",
+            "casks",
+            "linux_apps"
+        ])]
         packages: Vec<String>,
 
         /// Include all installed packages
@@ -691,69 +696,50 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
         }
     }
 
-    // Find orphaned files (in mirror but not in manifest)
+    // Add Linux app files
+    for info in manifest.linux_apps.packages.values() {
+        referenced_files.insert(info.json_path.clone());
+        if let Some(artifact) = &info.appimage {
+            referenced_files.insert(artifact.path.clone());
+        }
+    }
+
+    // Checksums may reference additional files that are still in use.
+    referenced_files.extend(manifest.checksums.keys().cloned());
+
+    // Find orphaned files (in mirror but not in manifest). Walk recursively:
+    // the real layout is `formulas/data/...`, `formulas/bottles/...`, etc.
+    // Only regular files inside these data directories are candidates, so the
+    // index DB, manifest, signatures and checksum sidecars are never touched.
     let mut orphaned: Vec<PathBuf> = Vec::new();
+    const DATA_DIRS: &[&str] = &[
+        "formulas/data",
+        "formulas/bottles",
+        "casks/data",
+        "casks/artifacts",
+        "linux-apps/data",
+        "linux-apps/artifacts",
+    ];
 
-    // Check formulas directory
-    let formulas_dir = path.join("formulas");
-    if formulas_dir.exists() {
-        for entry in std::fs::read_dir(&formulas_dir)? {
-            let entry = entry?;
-            let rel_path = entry
-                .path()
-                .strip_prefix(&path)?
-                .to_string_lossy()
-                .to_string();
-            if !referenced_files.contains(&rel_path) {
-                orphaned.push(entry.path());
-            }
+    for dir in DATA_DIRS {
+        let root = path.join(dir);
+        if !root.exists() {
+            continue;
         }
-    }
-
-    // Check bottles directory
-    let bottles_dir = path.join("bottles");
-    if bottles_dir.exists() {
-        for entry in std::fs::read_dir(&bottles_dir)? {
-            let entry = entry?;
-            let rel_path = entry
-                .path()
-                .strip_prefix(&path)?
-                .to_string_lossy()
-                .to_string();
-            if !referenced_files.contains(&rel_path) {
-                orphaned.push(entry.path());
+        for entry in walkdir::WalkDir::new(&root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
             }
-        }
-    }
-
-    // Check casks directory
-    let casks_dir = path.join("casks");
-    if casks_dir.exists() {
-        for entry in std::fs::read_dir(&casks_dir)? {
-            let entry = entry?;
             let rel_path = entry
                 .path()
                 .strip_prefix(&path)?
                 .to_string_lossy()
                 .to_string();
             if !referenced_files.contains(&rel_path) {
-                orphaned.push(entry.path());
-            }
-        }
-    }
-
-    // Check artifacts directory
-    let artifacts_dir = path.join("artifacts");
-    if artifacts_dir.exists() {
-        for entry in std::fs::read_dir(&artifacts_dir)? {
-            let entry = entry?;
-            let rel_path = entry
-                .path()
-                .strip_prefix(&path)?
-                .to_string_lossy()
-                .to_string();
-            if !referenced_files.contains(&rel_path) {
-                orphaned.push(entry.path());
+                orphaned.push(entry.path().to_path_buf());
             }
         }
     }

@@ -527,15 +527,10 @@ fn is_macho_binary(path: &Path) -> bool {
 /// are skipped, so an installed package cannot shadow a tool (for example by
 /// dropping a fake `patchelf` into `<prefix>/bin`, which is commonly on `PATH`).
 fn trusted_tool_path(name: &str) -> Option<PathBuf> {
-    const TRUSTED_DIRS: &[&str] = &[
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/sbin",
-        "/usr/local/bin",
-        "/opt/homebrew/bin",
-        "/home/linuxbrew/.linuxbrew/bin",
-    ];
+    // Never include a package prefix/bin directory here: packages install
+    // into it, so a malicious bottle could shadow `install_name_tool`,
+    // `codesign`, etc. and get itself executed during a later install.
+    const TRUSTED_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
     for dir in TRUSTED_DIRS {
         let candidate = Path::new(dir).join(name);
         if candidate.is_file() {
@@ -576,7 +571,9 @@ fn is_untrusted_prefix_dir(dir: &Path) -> bool {
 fn tool_command(name: &str) -> std::process::Command {
     match trusted_tool_path(name) {
         Some(path) => std::process::Command::new(path),
-        None => std::process::Command::new(name),
+        // Fall back to an absolute system path rather than a bare name, which
+        // would re-introduce an untrusted `PATH` lookup.
+        None => std::process::Command::new(Path::new("/usr/bin").join(name)),
     }
 }
 

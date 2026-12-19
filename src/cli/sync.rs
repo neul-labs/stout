@@ -152,7 +152,7 @@ pub fn detect_drift(installed: &InstalledPackages, paths: &Paths) -> Result<Vec<
     // Scan Casks
     let brew_casks = scan_caskroom(&paths.prefix).unwrap_or_default();
     let cask_state_path = paths.stout_dir.join("casks.json");
-    let cask_state = InstalledCasks::load(&cask_state_path).unwrap_or_default();
+    let cask_state = InstalledCasks::load(&cask_state_path)?;
 
     // Check for casks installed but not in state, or version changed
     for cask in &brew_casks {
@@ -277,7 +277,7 @@ pub fn apply_changes(
     let mut applied = 0;
 
     let cask_state_path = paths.stout_dir.join("casks.json");
-    let mut cask_state = InstalledCasks::load(&cask_state_path).unwrap_or_default();
+    let mut cask_state = InstalledCasks::load(&cask_state_path)?;
 
     for change in changes {
         match change {
