@@ -22,13 +22,24 @@ async fn main() -> Result<()> {
     // every command honours them (`stout --quiet install ...`).
     output::init(cli.quiet, cli.verbose);
 
-    // Warn if running as root via sudo
-    if std::env::var("SUDO_USER").is_ok() && !cli.quiet {
-        eprintln!(
-            "warning: running stout with 'sudo' creates root-owned files in ~/.stout/,\n  \
-             Cellar formulas, and cask apps in /Applications.\n  \
-             Prefer running stout as your normal user to avoid permission errors."
-        );
+    // Refuse to run state-mutating commands as root (as Homebrew does), since
+    // they create root-owned files in ~/.stout/, the Cellar, and /Applications.
+    if std::env::var("SUDO_USER").is_ok() {
+        if cli.command.mutates_state() && std::env::var_os("STOUT_ALLOW_ROOT").is_none() {
+            anyhow::bail!(
+                "refusing to run '{}' as root: it would create root-owned files in \
+                 ~/.stout/, the Cellar, and cask app directories. Run it as your \
+                 normal user. Set STOUT_ALLOW_ROOT=1 to override.",
+                cli.command.name()
+            );
+        }
+        if !cli.quiet {
+            eprintln!(
+                "warning: running stout with 'sudo' creates root-owned files in ~/.stout/,\n  \
+                 Cellar formulas, and cask apps in /Applications.\n  \
+                 Prefer running stout as your normal user to avoid permission errors."
+            );
+        }
     }
 
     // Set STOUT_PREFIX environment variable if custom prefix is specified

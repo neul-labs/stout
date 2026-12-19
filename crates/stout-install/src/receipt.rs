@@ -89,7 +89,9 @@ impl InstallReceipt {
 pub fn write_receipt(install_path: impl AsRef<Path>, receipt: &InstallReceipt) -> Result<()> {
     let path = install_path.as_ref().join("INSTALL_RECEIPT.json");
     let json = serde_json::to_string_pretty(receipt)?;
-    std::fs::write(&path, json)?;
+    // Write atomically so an interrupted install cannot leave a truncated
+    // receipt that later fails to parse.
+    stout_state::write_atomic(&path, json).map_err(|e| crate::Error::Other(e.to_string()))?;
     Ok(())
 }
 

@@ -217,12 +217,7 @@ fn removal_roots() -> Vec<PathBuf> {
         PathBuf::from("/opt/homebrew"),
         PathBuf::from("/home/linuxbrew/.linuxbrew"),
     ];
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home);
-    }
-    if let Some(data) = dirs::data_dir() {
-        roots.push(data);
-    }
+    roots.extend(crate::home_artifact_roots());
     roots
 }
 

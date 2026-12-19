@@ -6,7 +6,7 @@
 //! - Formula and cask search and lookup
 //! - On-demand formula/cask JSON fetching
 //! - Ed25519 signature verification
-//! - Delta sync optimization
+//! - Delta sync scaffolding (delta *application* is not implemented yet)
 
 mod cask;
 mod db;

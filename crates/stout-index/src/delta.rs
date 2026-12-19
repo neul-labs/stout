@@ -238,34 +238,16 @@ impl DeltaSync {
         }
     }
 
-    /// Apply a delta update to the database
-    pub async fn apply_delta(&mut self, _db: &Database, delta: &DeltaManifest) -> Result<usize> {
-        let mut applied = 0;
-
-        // Remove deleted formulas
-        for name in &delta.formulas_removed {
-            debug!("Removing formula: {}", name);
-            // Note: actual deletion would happen in db transaction
-            self.metadata.formula_hashes.remove(name);
-            applied += 1;
-        }
-
-        // Remove deleted casks
-        for token in &delta.casks_removed {
-            debug!("Removing cask: {}", token);
-            self.metadata.cask_hashes.remove(token);
-            applied += 1;
-        }
-
-        // For added/updated formulas and casks, we'd fetch and insert them
-        // The actual fetching would be done by the caller using IndexSync
-        applied += delta.formulas_added.len();
-        applied += delta.formulas_updated.len();
-        applied += delta.casks_added.len();
-        applied += delta.casks_updated.len();
-
-        info!("Applied {} delta changes", applied);
-        Ok(applied)
+    /// Apply a delta update to the database.
+    ///
+    /// **Not implemented.** Incrementally applying a delta (inserting/updating
+    /// formulas and casks, deleting removed ones) is not wired up yet, so this
+    /// returns an error rather than silently doing nothing and reporting work.
+    /// Callers should fall back to a full index sync.
+    pub async fn apply_delta(&mut self, _db: &Database, _delta: &DeltaManifest) -> Result<usize> {
+        Err(Error::InvalidInput(
+            "delta sync is not implemented yet; a full index sync is required".to_string(),
+        ))
     }
 
     /// Update metadata after successful sync
