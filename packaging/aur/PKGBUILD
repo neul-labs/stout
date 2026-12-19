@@ -24,7 +24,7 @@ build() {
     cd "$pkgname-$pkgver"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
-    cargo build --release --locked
+    cargo build --release --locked --features man
 }
 
 check() {
@@ -54,10 +54,9 @@ package() {
     "$pkgdir/usr/bin/$pkgname" completions zsh > "$pkgdir/usr/share/zsh/site-functions/_$pkgname"
     "$pkgdir/usr/bin/$pkgname" completions fish > "$pkgdir/usr/share/fish/vendor_completions.d/$pkgname.fish"
 
-    # Install man pages
+    # Generate and install man pages
     install -dm755 "$pkgdir/usr/share/man/man1"
-    local man_dir=$(find target/release/build -name "stout-*" -type d -path "*/out" | head -1)/man
-    if [ -d "$man_dir" ]; then
-        install -m644 "$man_dir"/*.1 "$pkgdir/usr/share/man/man1/"
-    fi
+    local man_dir="$srcdir/man"
+    "$pkgdir/usr/bin/$pkgname" man --out "$man_dir"
+    install -m644 "$man_dir"/*.1 "$pkgdir/usr/share/man/man1/"
 }

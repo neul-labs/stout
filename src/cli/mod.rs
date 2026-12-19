@@ -4,7 +4,7 @@ pub mod audit;
 pub mod autoremove;
 pub mod bottle;
 pub mod bundle;
-pub mod cask;
+pub mod candidates;
 pub mod cleanup;
 pub mod completions;
 pub mod config;
@@ -20,6 +20,7 @@ pub mod install;
 pub mod link;
 pub mod list;
 pub mod lock;
+#[cfg(feature = "man")]
 pub mod man;
 pub mod mirror;
 pub mod outdated;
@@ -46,6 +47,7 @@ pub mod why;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use stout_index::IndexSync;
 use stout_state::{Config, Paths};
 
 /// Shared per-invocation setup: resolved paths and loaded configuration.
@@ -74,6 +76,15 @@ impl CliContext {
 }
 
 pub use stout_util::detect_platform;
+
+/// Build an index client for the configured server and security policy.
+pub fn index_sync(config: &Config, paths: &Paths) -> anyhow::Result<IndexSync> {
+    Ok(IndexSync::with_security_policy(
+        Some(&config.index.base_url),
+        &paths.stout_dir,
+        config.security.to_security_policy(),
+    )?)
+}
 
 #[derive(Parser)]
 #[command(
@@ -104,30 +115,31 @@ pub struct Cli {
 
 macro_rules! define_commands {
     ($(
+        $(@[$($cfg:tt)*])?
         $(#[$meta:meta])*
         $variant:ident($module:ident) => $name:literal, $mutates:literal
     ),* $(,)?) => {
         #[derive(Subcommand)]
         pub enum Command {
-            $( $(#[$meta])* $variant($module::Args), )*
+            $( $(#[cfg($($cfg)*)])? $(#[$meta])* $variant($module::Args), )*
         }
 
         impl Command {
             /// Static lower-case name of the selected subcommand.
             pub fn name(&self) -> &'static str {
-                match self { $( Self::$variant(_) => $name, )* }
+                match self { $( $(#[cfg($($cfg)*)])? Self::$variant(_) => $name, )* }
             }
 
             /// Whether this command can modify on-disk state (Cellar, cask
             /// apps, state files). Used to refuse running such commands as
             /// root, matching Homebrew.
             pub fn mutates_state(&self) -> bool {
-                match self { $( Self::$variant(_) => $mutates, )* }
+                match self { $( $(#[cfg($($cfg)*)])? Self::$variant(_) => $mutates, )* }
             }
 
             /// Dispatch to the selected command handler.
             pub async fn run(self) -> anyhow::Result<()> {
-                match self { $( Self::$variant(args) => $module::run(args).await, )* }
+                match self { $( $(#[cfg($($cfg)*)])? Self::$variant(args) => $module::run(args).await, )* }
             }
         }
     };
@@ -192,8 +204,6 @@ define_commands! {
     Config(config) => "config", false,
     /// Generate shell completions
     Completions(completions) => "completions", false,
-    /// Manage casks (applications)
-    Cask(cask) => "cask", true,
     /// Manage Brewfile bundles
     Bundle(bundle) => "bundle", true,
     /// Manage system snapshots
@@ -212,6 +222,7 @@ define_commands! {
     Test(test) => "test", false,
     /// Manage multiple installation prefixes
     Prefix(prefix) => "prefix", true,
+    @[feature = "man"]
     /// Generate man pages (hidden; used by packaging)
     #[command(hide = true)]
     Man(man) => "man", false

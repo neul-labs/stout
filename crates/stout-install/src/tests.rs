@@ -557,6 +557,38 @@ fn test_extract_allows_prefix_symlink() {
 }
 
 #[test]
+fn test_extract_rejects_symlinked_keg_root() {
+    // The first entry establishes the keg root. If it is a symlink, later
+    // entries resolve containment through the attacker's target and can
+    // overwrite files in an unrelated installed keg.
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let victim = cellar.join("victim/1.0/bin");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("openssl"), b"REAL").unwrap();
+
+    let bottle = tmp.path().join("evil.tar.gz");
+    let root_link = raw_header(
+        b"wget/1.0.0",
+        Some(b"../../Cellar/victim/1.0"),
+        tar::EntryType::Symlink,
+        0,
+    );
+    write_bottle(
+        &bottle,
+        &[
+            (root_link, b"" as &[u8]),
+            file_header(b"wget/1.0.0/bin/openssl", b"EVIL"),
+        ],
+    );
+
+    let result = extract_bottle(&bottle, &cellar);
+    assert!(matches!(result, Err(Error::InvalidBottle(_))));
+    assert_eq!(std::fs::read(victim.join("openssl")).unwrap(), b"REAL");
+    assert!(cellar.join("wget/1.0.0").symlink_metadata().is_err());
+}
+
+#[test]
 fn test_extract_rejects_cross_package_entries() {
     // A bottle must not be able to write into another package's keg (which
     // would then be linked into the prefix).

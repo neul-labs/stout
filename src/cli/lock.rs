@@ -5,28 +5,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use std::path::PathBuf;
-use stout_index::{Database, IndexSync};
+use stout_index::Database;
 use stout_state::{InstalledPackages, LockedPackage, Lockfile, Paths};
-
-/// Build CLI args to route an install through the real install path.
-fn install_args(packages: Vec<String>) -> crate::cli::install::Args {
-    crate::cli::install::Args {
-        formulas: packages,
-        ignore_dependencies: false,
-        dry_run: false,
-        build_from_source: false,
-        head: false,
-        keep_bottles: false,
-        jobs: None,
-        cc: None,
-        cxx: None,
-        force: false,
-        cask: false,
-        formula: true,
-        no_verify: false,
-        appdir: None,
-    }
-}
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -72,11 +52,7 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
     let installed = InstalledPackages::load(&paths)?;
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;
-    let sync = IndexSync::with_security_policy(
-        Some(&config.index.base_url),
-        &paths.stout_dir,
-        config.security.to_security_policy(),
-    )?;
+    let sync = super::index_sync(&config, &paths)?;
     let platform = crate::cli::detect_platform();
 
     let mut lockfile = Lockfile::new();
@@ -267,7 +243,7 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
     }
 
     println!("\n{}...", style("Installing locked packages").cyan());
-    crate::cli::install::run(install_args(to_install)).await?;
+    crate::cli::install::run(crate::cli::install::Args::batch(to_install, false, false)).await?;
 
     Ok(())
 }

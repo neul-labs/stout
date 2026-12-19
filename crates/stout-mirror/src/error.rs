@@ -34,6 +34,9 @@ pub enum Error {
     #[error("Index error: {0}")]
     Index(#[from] stout_index::Error),
 
+    #[error("Download error: {0}")]
+    Fetch(#[from] stout_fetch::Error),
+
     #[error("Mirror manifest error: {0}")]
     Manifest(String),
 

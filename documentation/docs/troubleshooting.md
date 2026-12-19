@@ -245,7 +245,7 @@ Application already installed outside of Stout.
 rm -rf /Applications/<app>.app
 
 # Or force install
-stout cask install --force <cask>
+stout install --cask --force <cask>
 ```
 
 ### "Zap leaves files behind"

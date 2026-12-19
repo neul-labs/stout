@@ -76,7 +76,7 @@ impl MirrorManifest {
     pub fn new() -> Self {
         Self {
             version: "1.0".to_string(),
-            created_at: chrono_lite_now(),
+            created_at: stout_state::now_rfc3339(),
             stout_version: env!("CARGO_PKG_VERSION").to_string(),
             platforms: Vec::new(),
             formulas: FormulaManifest::default(),
@@ -236,26 +236,6 @@ pub struct LinuxAppInfo {
     pub flatpak_id: Option<String>,
 }
 
-/// Current time as a sortable RFC 3339 UTC string.
-///
-/// Delegates to the shared [`stout_state::now_rfc3339`] helper. The previous
-/// hand-rolled implementation used a 365-day year and 30-day month and
-/// produced incorrect calendar dates.
-fn chrono_lite_now() -> String {
-    stout_state::timestamp::now_utc()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chrono_lite_now_is_iso8601_utc() {
-        let now = chrono_lite_now();
-        assert!(stout_state::timestamp::is_iso8601_utc(&now), "{now}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,8 +288,8 @@ mod tests {
     }
 
     #[test]
-    fn chrono_lite_now_is_a_valid_rfc3339_utc_timestamp() {
-        let ts = chrono_lite_now();
+    fn rfc3339_timestamp_has_expected_shape() {
+        let ts = stout_state::now_rfc3339();
         // Fixed width: YYYY-MM-DDTHH:MM:SSZ
         assert_eq!(ts.len(), 20, "unexpected timestamp: {ts}");
         assert!(ts.ends_with('Z'));

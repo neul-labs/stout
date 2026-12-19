@@ -16,8 +16,8 @@ toml.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 dirs.workspace = true
-humantime.workspace = true
 stout-index.workspace = true
+stout-util.workspace = true
 jiff.workspace = true
 tempfile.workspace = true
 

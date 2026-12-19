@@ -18,29 +18,25 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     let CliContext { paths, .. } = CliContext::load()?;
-    let mut installed = InstalledPackages::load(&paths)?;
 
-    let mut unpinned_count = 0;
+    // Hold the state lock across the load/modify/save so a concurrent command
+    // cannot overwrite the new unpins with a stale snapshot.
+    InstalledPackages::update(&paths, |installed| {
+        for name in &args.formulas {
+            if !installed.is_installed(name) {
+                eprintln!("{} {} is not installed", style("Warning:").yellow(), name);
+                continue;
+            }
 
-    for name in &args.formulas {
-        if !installed.is_installed(name) {
-            eprintln!("{} {} is not installed", style("Warning:").yellow(), name);
-            continue;
+            if !installed.is_pinned(name) {
+                println!("{} {} is not pinned", style("•").dim(), name);
+                continue;
+            }
+
+            installed.unpin(name);
+            println!("{} Unpinned {}", style("✓").green(), name);
         }
-
-        if !installed.is_pinned(name) {
-            println!("{} {} is not pinned", style("•").dim(), name);
-            continue;
-        }
-
-        installed.unpin(name);
-        unpinned_count += 1;
-        println!("{} Unpinned {}", style("✓").green(), name);
-    }
-
-    if unpinned_count > 0 {
-        installed.save(&paths)?;
-    }
+    })?;
 
     Ok(())
 }

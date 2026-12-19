@@ -705,7 +705,7 @@ Commands:
   config                  Manage configuration
 
 Options:
-  -v, --verbose           Verbose output
+  --verbose               Verbose output
   -q, --quiet             Suppress output
   --dry-run               Show what would be done
   --offline               Use cached index only

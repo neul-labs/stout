@@ -8,7 +8,7 @@ use stout_cask::InstalledCasks;
 use stout_install::cask_scan::scan_caskroom;
 use stout_install::cellar::{scan_cellar, scan_cellar_package, timestamp_to_iso, CellarPackage};
 use stout_install::relocate_bottle;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::{now_rfc3339, InstalledPackages, Paths};
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -193,7 +193,7 @@ fn import_brew_casks(paths: &Paths, dry_run: bool, overwrite: bool) -> Result<()
             continue;
         }
 
-        let timestamp = timestamp_now_iso();
+        let timestamp = now_rfc3339();
         let imported_cask = stout_cask::InstalledCask {
             version: cask
                 .version
@@ -241,13 +241,13 @@ pub fn import_cellar_package(installed: &mut InstalledPackages, pkg: &CellarPack
             let at = receipt
                 .install_time
                 .map(timestamp_to_iso)
-                .unwrap_or_else(timestamp_now_iso);
+                .unwrap_or_else(now_rfc3339);
 
             (receipt.installed_on_request, "brew", at, deps)
         }
         None => {
             // No receipt — conservative defaults
-            (true, "unknown", timestamp_now_iso(), Vec::new())
+            (true, "unknown", now_rfc3339(), Vec::new())
         }
     };
 
@@ -264,10 +264,4 @@ pub fn import_cellar_package(installed: &mut InstalledPackages, pkg: &CellarPack
         &installed_at,
         dependencies,
     );
-}
-
-pub fn timestamp_now_iso() -> String {
-    jiff::Timestamp::now()
-        .strftime("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
 }

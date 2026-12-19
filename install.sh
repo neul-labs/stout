@@ -67,6 +67,8 @@ detect_arch() {
 }
 
 # Get the target triple for this platform
+# Keep this table in sync with packaging/common/fetch-binary.sh;
+# scripts/check-packaging.sh enforces it.
 get_target() {
     local os="$1"
     local arch="$2"

@@ -7,32 +7,12 @@ use console::style;
 use std::path::{Path, PathBuf};
 use stout_bundle::{BrewEntry, Brewfile, CaskEntry, TapEntry};
 use stout_cask::{install_cask, CaskInstallOptions, InstalledCasks};
-use stout_index::{Database, IndexSync};
+use stout_index::Database;
 use stout_state::{InstalledPackages, Paths, Tap, TapManager};
 
 /// The built-in default tap is always present in [`TapManager`]; exclude it
 /// from dumps so generated Brewfiles only contain user-added taps.
 const DEFAULT_TAP: &str = "neul-labs/stout-index";
-
-/// Build the CLI args needed to route an install through the real install path.
-fn install_args(formulas: Vec<String>, cask: bool, force: bool) -> crate::cli::install::Args {
-    crate::cli::install::Args {
-        formulas,
-        ignore_dependencies: false,
-        dry_run: false,
-        build_from_source: false,
-        head: false,
-        keep_bottles: false,
-        jobs: None,
-        cc: None,
-        cxx: None,
-        force,
-        cask,
-        formula: !cask,
-        no_verify: false,
-        appdir: None,
-    }
-}
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -40,7 +20,7 @@ pub struct Args {
     pub command: Option<BundleCommand>,
 
     /// Path to Brewfile (default: ./Brewfile)
-    #[arg(long, short, global = true)]
+    #[arg(long, global = true)]
     pub file: Option<PathBuf>,
 
     /// Evaluate the Brewfile as Ruby (full DSL support). This executes the
@@ -106,11 +86,7 @@ pub struct DumpArgs {
 }
 
 #[derive(ClapArgs)]
-pub struct CheckArgs {
-    /// Show verbose output
-    #[arg(long, short)]
-    pub verbose: bool,
-}
+pub struct CheckArgs {}
 
 #[derive(ClapArgs)]
 pub struct ListArgs {
@@ -332,7 +308,12 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
         }
 
         if !formula_names.is_empty() {
-            crate::cli::install::run(install_args(formula_names, false, args.force)).await?;
+            crate::cli::install::run(crate::cli::install::Args::batch(
+                formula_names,
+                false,
+                args.force,
+            ))
+            .await?;
         }
         if formula_failures > 0 {
             anyhow::bail!(
@@ -346,11 +327,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
     if !casks_to_install.is_empty() {
         println!("\n{}...", style("Installing casks").cyan());
 
-        let sync = IndexSync::with_security_policy(
-            Some(&config.index.base_url),
-            &paths.stout_dir,
-            config.security.to_security_policy(),
-        )?;
+        let sync = super::index_sync(&config, &paths)?;
         let cache_dir = paths.stout_dir.join("cache").join("casks");
         std::fs::create_dir_all(&cache_dir)?;
 
@@ -453,7 +430,7 @@ async fn run_dump(brewfile_path: &Path, args: DumpArgs) -> Result<()> {
     Ok(())
 }
 
-async fn run_check(brewfile_path: &Path, args: CheckArgs, trust: bool) -> Result<()> {
+async fn run_check(brewfile_path: &Path, _args: CheckArgs, trust: bool) -> Result<()> {
     let brewfile = parse_brewfile(brewfile_path, trust)?;
 
     let paths = Paths::default();
@@ -482,14 +459,15 @@ async fn run_check(brewfile_path: &Path, args: CheckArgs, trust: bool) -> Result
         return Ok(());
     }
 
-    if (args.verbose || !missing_formulas.is_empty()) && !missing_formulas.is_empty() {
+    if (crate::output::is_verbose() || !missing_formulas.is_empty()) && !missing_formulas.is_empty()
+    {
         println!("{}:", style("Missing formulas").yellow());
         for name in &missing_formulas {
             println!("  {} {}", style("•").dim(), name);
         }
     }
 
-    if (args.verbose || !missing_casks.is_empty()) && !missing_casks.is_empty() {
+    if (crate::output::is_verbose() || !missing_casks.is_empty()) && !missing_casks.is_empty() {
         println!("{}:", style("Missing casks").yellow());
         for name in &missing_casks {
             println!("  {} {}", style("•").dim(), name);

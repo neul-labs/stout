@@ -45,11 +45,7 @@ pub async fn run(args: Args) -> Result<()> {
     let sync = if args.insecure {
         IndexSync::permissive(Some(&config.index.base_url), &paths.stout_dir)?
     } else {
-        IndexSync::with_security_policy(
-            Some(&config.index.base_url),
-            &paths.stout_dir,
-            config.security.to_security_policy(),
-        )?
+        super::index_sync(&config, &paths)?
     };
 
     // Open database to check current version

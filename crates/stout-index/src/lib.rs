@@ -12,6 +12,7 @@ mod db;
 mod error;
 mod formula;
 mod query;
+mod ruby;
 mod ruby_cask;
 mod ruby_formula;
 mod schema;

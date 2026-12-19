@@ -3,10 +3,12 @@
 mod hash;
 mod http;
 mod platform;
+mod tool;
 
 pub use hash::{json_hash_matches, sha256_bytes, sha256_file};
 pub use http::{read_all_capped, read_capped, Error, MAX_DOWNLOAD_SIZE};
 pub use platform::{detect_platform, macos_codename_for_major};
+pub use tool::{is_untrusted_prefix_dir, tool_command, trusted_tool_path};
 
 /// Install the process-wide rustls crypto provider exactly once.
 ///

@@ -11,6 +11,4 @@ categories = ["algorithms", "development-tools"]
 
 [dependencies]
 stout-index.workspace = true
-serde.workspace = true
 thiserror.workspace = true
-tracing.workspace = true

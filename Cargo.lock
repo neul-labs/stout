@@ -445,18 +445,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dialoguer"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25f104b501bf2364e78d0d3974cbc774f738f5865306ed128e1e0d7499c0ad96"
-dependencies = [
- "console",
- "shell-words",
- "tempfile",
- "zeroize",
-]
-
-[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -843,12 +831,6 @@ checksum = "6cb51c9a029ddc91b07a787f1d86b53ccfa49b0e86688c946ebe8d3555685dd7"
 dependencies = [
  "libm",
 ]
-
-[[package]]
-name = "humantime"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 
 [[package]]
 name = "hybrid-array"
@@ -1921,12 +1903,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shell-words"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
-
-[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2022,20 +1998,16 @@ dependencies = [
  "clap_complete",
  "clap_mangen",
  "console",
- "dialoguer",
  "dirs",
  "flate2",
  "futures-util",
- "hex",
  "humansize",
  "indicatif",
- "jiff",
  "libc",
  "rayon",
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
  "stout-audit",
  "stout-bundle",
  "stout-cask",
@@ -2065,12 +2037,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "stout-index",
  "stout-state",
  "stout-util",
  "tempfile",
  "thiserror",
- "tokio",
  "tracing",
  "zstd",
 ]
@@ -2079,14 +2049,11 @@ dependencies = [
 name = "stout-bundle"
 version = "0.3.0"
 dependencies = [
- "anyhow",
  "serde",
  "serde_json",
- "stout-index",
  "stout-state",
  "tempfile",
  "thiserror",
- "toml",
  "tracing",
 ]
 
@@ -2094,20 +2061,16 @@ dependencies = [
 name = "stout-cask"
 version = "0.3.0"
 dependencies = [
- "anyhow",
  "console",
  "dirs",
  "flate2",
- "futures-util",
- "hex",
- "indicatif",
  "reqwest",
  "serde",
  "serde_json",
- "sha2",
  "stout-fetch",
  "stout-index",
  "stout-state",
+ "stout-util",
  "tar",
  "tempfile",
  "thiserror",
@@ -2121,7 +2084,6 @@ dependencies = [
 name = "stout-fetch"
 version = "0.3.0"
 dependencies = [
- "dirs",
  "futures",
  "hex",
  "indicatif",
@@ -2140,14 +2102,12 @@ dependencies = [
 name = "stout-index"
 version = "0.3.0"
 dependencies = [
- "dirs",
  "ed25519-dalek",
  "hex",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2",
  "stout-util",
  "tempfile",
  "thiserror",
@@ -2162,7 +2122,6 @@ version = "0.3.0"
 dependencies = [
  "flate2",
  "hex",
- "jiff",
  "memchr",
  "num_cpus",
  "rayon",
@@ -2170,8 +2129,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "stout-fetch",
- "stout-index",
  "stout-state",
  "stout-util",
  "tar",
@@ -2179,7 +2136,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
- "zstd",
 ]
 
 [[package]]
@@ -2188,16 +2144,13 @@ version = "0.3.0"
 dependencies = [
  "axum",
  "dirs",
- "futures-util",
- "hex",
  "humansize",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2",
+ "stout-fetch",
  "stout-index",
- "stout-resolve",
  "stout-state",
  "stout-util",
  "tar",
@@ -2213,10 +2166,8 @@ dependencies = [
 name = "stout-resolve"
 version = "0.3.0"
 dependencies = [
- "serde",
  "stout-index",
  "thiserror",
- "tracing",
 ]
 
 [[package]]
@@ -2224,11 +2175,11 @@ name = "stout-state"
 version = "0.3.0"
 dependencies = [
  "dirs",
- "humantime",
  "jiff",
  "serde",
  "serde_json",
  "stout-index",
+ "stout-util",
  "tempfile",
  "thiserror",
  "toml",

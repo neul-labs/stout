@@ -25,6 +25,7 @@ case "$arch" in
     *) echo "unsupported architecture: $arch" >&2; exit 1 ;;
 esac
 
+# Keep this table in sync with install.sh; scripts/check-packaging.sh enforces it.
 case "$os-$arch" in
     linux-x86_64) target=x86_64-unknown-linux-gnu ;;
     linux-aarch64) target=aarch64-unknown-linux-gnu ;;

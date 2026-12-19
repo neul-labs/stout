@@ -20,10 +20,6 @@ pub struct Args {
     /// Apply all changes without prompting
     #[arg(short, long)]
     pub yes: bool,
-
-    /// Show detailed output
-    #[arg(short, long)]
-    pub verbose: bool,
 }
 
 /// A detected drift between state and Homebrew

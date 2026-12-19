@@ -146,7 +146,7 @@ Casks are macOS applications (like Firefox, VS Code) and Linux desktop apps.
 ### How do I install a cask?
 
 ```bash
-stout cask install firefox
+stout install --cask firefox
 ```
 
 ### Where are applications installed?

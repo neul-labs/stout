@@ -6,6 +6,7 @@ use crate::error::Result;
 use crate::formula::{
     Bottle, Dependencies, Formula, FormulaFlags, FormulaMeta, FormulaUrls, HeadUrlSpec, UrlSpec,
 };
+use crate::ruby::{extract_quoted, first_quoted, quoted_after_key};
 use std::collections::HashMap;
 
 /// Parse a Homebrew Ruby formula file and extract key fields into a `Formula`.
@@ -222,32 +223,6 @@ fn block_opener(bytes: &[u8], i: usize) -> Option<usize> {
         }
     }
     None
-}
-
-/// Extract a quoted string value for a given key, e.g. `key "value"`.
-pub(crate) fn extract_quoted(content: &str, key: &str) -> Option<String> {
-    let pattern = format!(r#"{} "#, key);
-    let mut search_start = 0;
-    loop {
-        let pos = content[search_start..].find(&pattern)? + search_start;
-        let after_key = pos + pattern.len();
-        let remaining = &content[after_key..];
-
-        // Only match outside comments
-        let line_before = &content[..pos];
-        let last_newline = line_before.rfind('\n').unwrap_or(0);
-        let line_prefix = &line_before[last_newline..].trim();
-        if line_prefix.starts_with('#') {
-            search_start = pos + 1;
-            continue;
-        }
-
-        if let Some(stripped) = remaining.strip_prefix('"') {
-            let end = stripped.find('"')?;
-            return Some(stripped[..end].to_string());
-        }
-        search_start = pos + 1;
-    }
 }
 
 /// Extract revision number (defaults to 0).
@@ -493,14 +468,7 @@ fn extract_caveat_line(line: &str) -> Option<String> {
     if trimmed.starts_with("<<~") {
         return None;
     }
-    // Extract between quotes
-    if let Some(start) = trimmed.find('"') {
-        let rest = &trimmed[start + 1..];
-        if let Some(end) = rest.find('"') {
-            return Some(rest[..end].to_string());
-        }
-    }
-    None
+    first_quoted(trimmed)
 }
 
 /// Extract the stable source URL (first url outside bottle block).
@@ -604,18 +572,7 @@ fn extract_head_branch(content: &str) -> Option<String> {
     let head_line = content
         .lines()
         .find(|line| line.trim().starts_with("head "))?;
-    let trimmed = head_line.trim();
-
-    if let Some(branch_start) = trimmed.find("branch:") {
-        let after = &trimmed[branch_start + 7..].trim();
-        if let Some(start) = after.find('"') {
-            let rest = &after[start + 1..];
-            if let Some(end) = rest.find('"') {
-                return Some(rest[..end].to_string());
-            }
-        }
-    }
-    None
+    quoted_after_key(head_line.trim(), "branch")
 }
 
 /// Try to infer version from the stable URL (Homebrew convention).

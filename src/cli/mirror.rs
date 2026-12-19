@@ -153,10 +153,6 @@ pub enum MirrorCommand {
 
         /// Specific packages to verify (default: all)
         packages: Vec<String>,
-
-        /// Show verbose output
-        #[arg(long, short)]
-        verbose: bool,
     },
 }
 
@@ -213,11 +209,7 @@ pub async fn run(args: Args) -> Result<()> {
             dry_run,
         } => run_prune(path, keep, dry_run).await,
 
-        MirrorCommand::Verify {
-            path,
-            packages,
-            verbose,
-        } => run_verify(path, packages, verbose).await,
+        MirrorCommand::Verify { path, packages } => run_verify(path, packages).await,
     }
 }
 
@@ -818,7 +810,8 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-async fn run_verify(path: PathBuf, packages: Vec<String>, verbose: bool) -> Result<()> {
+async fn run_verify(path: PathBuf, packages: Vec<String>) -> Result<()> {
+    let verbose = crate::output::is_verbose();
     let manifest_path = path.join("manifest.json");
     if !manifest_path.exists() {
         bail!("Invalid mirror: missing manifest.json");

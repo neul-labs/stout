@@ -5,7 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 /// True when `s` is usable as a single path component beneath a trusted root.
-pub(crate) fn is_safe_component(s: &str) -> bool {
+pub fn is_safe_component(s: &str) -> bool {
     !s.is_empty()
         && s != "."
         && s != ".."
@@ -232,7 +232,7 @@ impl Paths {
             if let (Ok(uid), Ok(gid)) = (sudo_uid.parse::<u32>(), sudo_gid.parse::<u32>()) {
                 if uid != 0 {
                     for path in &root_owned {
-                        let status = std::process::Command::new("chown")
+                        let status = stout_util::tool_command("chown")
                             .arg("-R")
                             .arg(format!("{}:{}", uid, gid))
                             .arg(path)

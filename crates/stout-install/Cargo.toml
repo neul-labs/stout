@@ -11,13 +11,10 @@ categories = ["development-tools"]
 
 [dependencies]
 stout-util.workspace = true
-stout-index.workspace = true
-stout-fetch.workspace = true
 stout-state.workspace = true
 tokio.workspace = true
 tar.workspace = true
 flate2.workspace = true
-zstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -28,7 +25,6 @@ hex.workspace = true
 num_cpus.workspace = true
 memchr.workspace = true
 rayon.workspace = true
-jiff.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]

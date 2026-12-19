@@ -30,11 +30,7 @@ pub async fn run(args: Args) -> Result<()> {
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;
 
-    let sync = IndexSync::with_security_policy(
-        Some(&config.index.base_url),
-        &paths.stout_dir,
-        config.security.to_security_policy(),
-    )?;
+    let sync = super::index_sync(&config, &paths)?;
 
     // Try formula first (unless --cask specified)
     if !args.cask {

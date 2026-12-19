@@ -6,7 +6,7 @@ use clap::Args as ClapArgs;
 use console::style;
 use std::sync::Arc;
 use stout_fetch::{DownloadCache, DownloadClient, ProgressReporter};
-use stout_index::{Database, IndexSync};
+use stout_index::Database;
 use stout_install::{extract_bottle, link_package, relocate_bottle, unlink_package};
 use stout_state::{version_string, InstalledPackages};
 
@@ -43,11 +43,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     let mut installed = InstalledPackages::load(&paths)?;
-    let sync = IndexSync::with_security_policy(
-        Some(&config.index.base_url),
-        &paths.stout_dir,
-        config.security.to_security_policy(),
-    )?;
+    let sync = super::index_sync(&config, &paths)?;
 
     let platform = super::detect_platform();
     let build_options = super::pipeline::BuildOptions::default();
@@ -69,15 +65,7 @@ pub async fn run(args: Args) -> Result<()> {
         );
 
         // Fetch formula, authenticating its JSON against the signed index hash.
-        let expected_hash = db
-            .get_formula(name)
-            .ok()
-            .flatten()
-            .and_then(|info| info.json_hash);
-        let formula = sync
-            .fetch_formula_cached(name, expected_hash.as_deref())
-            .await
-            .context(format!("Failed to fetch formula {}", name))?;
+        let formula = super::pipeline::fetch_indexed_formula(&db, &sync, name).await?;
 
         // Warn if formula version differs from installed version
         if formula.version != old_pkg.version && !old_pkg.is_head_install() {

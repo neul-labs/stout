@@ -6,7 +6,7 @@
 //! - PKG installer execution
 //! - Quarantine attribute removal
 //! - Cask state tracking
-//! - Linux app support (AppImage, Flatpak)
+//! - Linux app support (AppImage)
 
 mod download;
 mod error;
@@ -26,7 +26,6 @@ pub use install::{
 };
 pub use state::{now_timestamp, InstalledCask, InstalledCasks};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use stout_index::Cask;
 use tracing::warn;
 
@@ -89,13 +88,6 @@ pub(crate) fn remove_temp_dir(path: &Path) -> Result<()> {
 /// RAII guard for temporary directory cleanup.
 pub(crate) struct TempDirGuard(pub(crate) PathBuf);
 
-impl TempDirGuard {
-    #[allow(dead_code)]
-    pub(crate) fn new(path: PathBuf) -> Self {
-        Self(path)
-    }
-}
-
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         if self.0.exists() {
@@ -147,7 +139,7 @@ pub(crate) fn validate_archive_members(
     archive: &Path,
     root: &Path,
 ) -> Result<()> {
-    let output = Command::new(cmd)
+    let output = stout_util::tool_command(cmd)
         .args(list_args)
         .arg(archive)
         .stdin(std::process::Stdio::null())

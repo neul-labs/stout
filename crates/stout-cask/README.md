@@ -12,7 +12,7 @@ Application installation and management for macOS (.app, .pkg, .dmg) and Linux (
 
 GUI applications aren't just binaries — they come as `.app` bundles, `.dmg` disk images, `.pkg` installers, and on Linux as AppImages or Flatpaks. `stout-cask` handles all of these formats with a unified API, managing the full lifecycle from download to uninstall, including macOS quarantine attributes and application symlinks.
 
-This crate powers the `stout cask` commands but is designed as a reusable library for any Rust project that needs to install macOS or Linux applications programmatically.
+This crate powers cask support in stout's top-level commands but is designed as a reusable library for any Rust project that needs to install macOS or Linux applications programmatically.
 
 ## Features
 

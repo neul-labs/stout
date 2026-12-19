@@ -21,16 +21,6 @@ fn http_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-/// Reject a payload larger than [`MAX_MIRROR_FILE_SIZE`].
-fn check_size(len: u64) -> Result<()> {
-    if len > MAX_MIRROR_FILE_SIZE {
-        return Err(Error::Manifest(format!(
-            "download of {len} bytes exceeds the {MAX_MIRROR_FILE_SIZE}-byte mirror limit"
-        )));
-    }
-    Ok(())
-}
-
 /// Configuration for the mirror client
 #[derive(Debug, Clone)]
 pub struct MirrorClientConfig {
@@ -242,23 +232,21 @@ impl MirrorClient {
         fsutil::validate_relative_path(&bottle.path)?;
 
         let bottle_path = if self.is_file_mirror {
-            self.copy_file_bottle(&bottle.path, dest)?
-        } else {
-            self.download_http_bottle(&bottle.path, dest).await?
-        };
-
-        // Verify checksum when enabled (default).
-        if self.config.verify_checksums {
-            let actual = fsutil::sha256_file(&bottle_path)?;
-            if actual != bottle.sha256 {
-                return Err(Error::ChecksumMismatch(
-                    name.to_string(),
-                    bottle.sha256.clone(),
-                    actual,
-                ));
+            let path = self.copy_file_bottle(&bottle.path, dest)?;
+            if self.config.verify_checksums {
+                verify_checksum(&path, name, &bottle.sha256)?;
             }
-            debug!("Checksum verified for {}", name);
-        }
+            path
+        } else {
+            // The downloader verifies the checksum while streaming.
+            let expected = if self.config.verify_checksums {
+                Some(bottle.sha256.as_str())
+            } else {
+                Some("no_check")
+            };
+            self.download_http_bottle(name, &bottle.path, dest, expected)
+                .await?
+        };
 
         Ok(bottle_path)
     }
@@ -281,7 +269,13 @@ impl MirrorClient {
     }
 
     /// Download bottle from http:// mirror
-    async fn download_http_bottle(&self, relative_path: &str, dest: &Path) -> Result<PathBuf> {
+    async fn download_http_bottle(
+        &self,
+        name: &str,
+        relative_path: &str,
+        dest: &Path,
+        expected_sha256: Option<&str>,
+    ) -> Result<PathBuf> {
         let url = format!(
             "{}/{}",
             self.config.url.trim_end_matches('/'),
@@ -290,60 +284,26 @@ impl MirrorClient {
 
         debug!("Downloading bottle from {}", url);
 
-        let client = http_client();
-        let mut response = client.get(&url).send().await?;
-        if !response.status().is_success() {
-            return Err(Error::Network(response.error_for_status().unwrap_err()));
-        }
-        if let Some(len) = response.content_length() {
-            check_size(len)?;
-        }
-
         let filename = relative_path
             .rsplit('/')
             .next()
             .ok_or_else(|| Error::Manifest("Invalid bottle path".to_string()))?;
-
         let dest_file = fsutil::safe_join(dest, filename)?;
 
-        if let Some(parent) = dest_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        // Stream to a temporary file in the destination directory so the whole
-        // (up to 2 GiB) body is never buffered in memory, then persist
-        // atomically.
-        let parent = dest_file
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(Error::CreateDir)?;
-        let mut total: u64 = 0;
-        {
-            use std::io::Write as _;
-            let file = tmp.as_file_mut();
-            while let Some(chunk) = response.chunk().await? {
-                total += chunk.len() as u64;
-                check_size(total)?;
-                file.write_all(&chunk)?;
-            }
-            file.sync_all()?;
-        }
-        // NamedTempFile is created 0600; cached downloads should be readable
-        // by other tools/users consuming the cache.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tmp.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o644))
-                .map_err(Error::CreateDir)?;
-        }
-        tmp.persist(&dest_file)
-            .map_err(|e| Error::CreateDir(e.error))?;
-
-        Ok(dest_file)
+        let downloader = stout_fetch::FileDownloader::from_client(http_client());
+        downloader
+            .download(stout_fetch::FileDownload {
+                label: name,
+                url: &url,
+                dest: &dest_file,
+                expected_sha256: Some(expected_sha256.unwrap_or("no_check")),
+                max_bytes: MAX_MIRROR_FILE_SIZE,
+                progress: None,
+                bearer_token: None,
+            })
+            .await
+            .map_err(|e| map_fetch_error(e, name))
     }
-
     /// Get available platforms for a formula
     pub fn get_platforms(&self, name: &str) -> Vec<String> {
         self.manifest
@@ -371,6 +331,31 @@ impl MirrorClient {
             }
             Fallback::Silent => Ok(()),
         }
+    }
+}
+
+/// Verify a file's checksum against the manifest entry.
+fn verify_checksum(path: &Path, name: &str, expected: &str) -> Result<()> {
+    let actual = fsutil::sha256_file(path)?;
+    if actual != expected {
+        return Err(Error::ChecksumMismatch(
+            name.to_string(),
+            expected.to_string(),
+            actual,
+        ));
+    }
+    debug!("Checksum verified for {}", name);
+    Ok(())
+}
+
+/// Preserve the mirror's structured checksum error while delegating everything
+/// else to [`stout_fetch::Error`].
+fn map_fetch_error(err: stout_fetch::Error, name: &str) -> Error {
+    match err {
+        stout_fetch::Error::ChecksumMismatch {
+            expected, actual, ..
+        } => Error::ChecksumMismatch(name.to_string(), expected, actual),
+        other => Error::Fetch(other),
     }
 }
 

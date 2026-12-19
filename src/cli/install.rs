@@ -8,7 +8,37 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-const CASK_INSTALL_TIMEOUT_SECS: u64 = 300;
+// 5-minute timeout per cask install (covers large app bundles like Handbrake/Raycast)
+pub(crate) const CASK_INSTALL_TIMEOUT_SECS: u64 = 300;
+
+/// Result of installing a single resolved cask.
+pub(crate) enum CaskInstallOutcome {
+    Installed(std::path::PathBuf),
+    TimedOut,
+    Failed(stout_cask::Error),
+}
+
+/// Install one resolved cask with the standard timeout.
+///
+/// Both `install` and `upgrade` resolve casks the same way and then run them
+/// sequentially (terminal access for sudo, DMG mounting, ...), so the timeout
+/// and error classification live here rather than in each command.
+pub(crate) async fn install_one_cask(
+    cask: &stout_index::Cask,
+    paths: &Paths,
+    options: &stout_cask::CaskInstallOptions,
+) -> CaskInstallOutcome {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(CASK_INSTALL_TIMEOUT_SECS),
+        stout_cask::install_cask(cask, paths, options),
+    )
+    .await
+    {
+        Err(_elapsed) => CaskInstallOutcome::TimedOut,
+        Ok(Ok(path)) => CaskInstallOutcome::Installed(path),
+        Ok(Err(e)) => CaskInstallOutcome::Failed(e),
+    }
+}
 use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
 use stout_index::{Database, Formula, FormulaInfo, IndexSync};
 use stout_install::{link_package, scan_cellar_package, BottleInfo, ParallelInstaller};
@@ -17,7 +47,7 @@ use stout_state::{version_string, Config, InstalledPackages, Paths, TapManager};
 
 use crate::cli::util::format_bytes;
 
-#[derive(ClapArgs)]
+#[derive(ClapArgs, Default)]
 pub struct Args {
     /// Packages to install (formulas or casks)
     #[arg(value_name = "PACKAGES")]
@@ -74,6 +104,19 @@ pub struct Args {
     /// Custom application directory for casks
     #[arg(long)]
     pub appdir: Option<String>,
+}
+
+impl Args {
+    /// Build non-interactive install args for internal callers.
+    pub(crate) fn batch(formulas: Vec<String>, cask: bool, force: bool) -> Self {
+        Self {
+            formulas,
+            cask,
+            formula: !cask,
+            force,
+            ..Self::default()
+        }
+    }
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -357,11 +400,7 @@ async fn install_tap_formulas(
     paths: &Paths,
     installed: &mut InstalledPackages,
 ) -> Result<usize> {
-    let sync = IndexSync::with_security_policy(
-        Some(&config.index.base_url),
-        &paths.stout_dir,
-        config.security.to_security_policy(),
-    )?;
+    let sync = super::index_sync(config, paths)?;
 
     let platform = super::detect_platform();
 
@@ -509,6 +548,70 @@ async fn install_tap_formulas(
     Ok(formulas.len())
 }
 
+/// Register packages already present in the Cellar at the target version and
+/// return their names so the download/install loop can skip them.
+///
+/// `--force` bypasses the check so explicitly requested packages are
+/// re-extracted and re-linked.
+fn register_cellar_installs(
+    plan: &InstallPlan,
+    installed: &mut InstalledPackages,
+    paths: &Paths,
+    force: bool,
+) -> Result<HashSet<String>> {
+    let mut registered = HashSet::new();
+    if force {
+        return Ok(registered);
+    }
+
+    for step in plan.new_packages() {
+        let Some(cellar_pkg) = scan_cellar_package(&paths.cellar, &step.name)? else {
+            continue;
+        };
+        // Cellar directory names carry the revision suffix (`1.2.3_1`),
+        // so compare against the fully-qualified version string.
+        if cellar_pkg.version != version_string(&step.version, step.revision) {
+            continue;
+        }
+
+        // Already in Cellar at target version - register without downloading.
+        // Preserve existing installed_by if already tracked (stout didn't do the install).
+        if let Some(existing) = installed.get(&step.name) {
+            let existing = existing.clone();
+            installed.add_imported(
+                &step.name,
+                &step.version,
+                step.revision,
+                !step.is_dependency,
+                &existing.installed_by,
+                &existing.installed_at,
+                existing.dependencies.clone(),
+            );
+        } else {
+            // Not tracked yet - mark as "brew" since stout didn't install it.
+            installed.add_imported(
+                &step.name,
+                &step.version,
+                step.revision,
+                !step.is_dependency,
+                "brew",
+                &stout_install::cellar::timestamp_to_iso(0),
+                Vec::new(),
+            );
+        }
+        registered.insert(step.name.clone());
+        println!(
+            "  {} {} {} {}",
+            style("✓").green(),
+            step.name,
+            step.version,
+            style("(already installed, registered in stout)").dim()
+        );
+    }
+
+    Ok(registered)
+}
+
 async fn install_formulas(
     args: &Args,
     formulas: &[String],
@@ -552,13 +655,9 @@ async fn install_formulas(
     let mut cdn_formula_info: HashMap<String, Formula> = HashMap::new();
 
     let mut final_formulas = Vec::new();
-    // Hoisted out of the per-formula loop: creating an IndexSync per missing
+    // Hoisted out of the per-formula loop: creating a sync client per missing
     // formula (and per tap) re-reads/initialises state unnecessarily.
-    let lookup_sync = IndexSync::with_security_policy(
-        Some(&config.index.base_url),
-        &paths.stout_dir,
-        config.security.to_security_policy(),
-    )?;
+    let lookup_sync = super::index_sync(config, paths)?;
     for formula_name in regular_formulas {
         if db.get_formula(&formula_name)?.is_none() {
             // Formula not in database, might be in a tap
@@ -787,61 +886,14 @@ async fn install_formulas(
     }
 
     // Targeted Cellar pre-check: detect packages already in Cellar at target version
-    let mut cellar_registered: HashSet<String> = HashSet::new();
-    if !args.force {
-        for step in plan.new_packages() {
-            if let Some(cellar_pkg) = scan_cellar_package(&paths.cellar, &step.name)? {
-                // Cellar directory names carry the revision suffix (`1.2.3_1`),
-                // so compare against the fully-qualified version string.
-                if cellar_pkg.version == version_string(&step.version, step.revision) {
-                    // Already in Cellar at target version — register without downloading.
-                    // Preserve existing installed_by if already tracked (stout didn't do the install).
-                    if let Some(existing) = installed.get(&step.name) {
-                        let existing = existing.clone();
-                        installed.add_imported(
-                            &step.name,
-                            &step.version,
-                            step.revision,
-                            !step.is_dependency,
-                            &existing.installed_by,
-                            &existing.installed_at,
-                            existing.dependencies.clone(),
-                        );
-                    } else {
-                        // Not tracked yet — mark as "brew" since stout didn't install it
-                        installed.add_imported(
-                            &step.name,
-                            &step.version,
-                            step.revision,
-                            !step.is_dependency,
-                            "brew",
-                            &stout_install::cellar::timestamp_to_iso(0),
-                            Vec::new(),
-                        );
-                    }
-                    cellar_registered.insert(step.name.clone());
-                    println!(
-                        "  {} {} {} {}",
-                        style("✓").green(),
-                        step.name,
-                        step.version,
-                        style("(already installed, registered in stout)").dim()
-                    );
-                }
-            }
-        }
-    }
+    let cellar_registered = register_cellar_installs(&plan, &mut installed, paths, args.force)?;
 
     // Detect platform
     let platform = super::detect_platform();
 
     // Fetch full formula data and categorize by installation method
     println!("\n{}...", style("Fetching formula data").cyan());
-    let sync = IndexSync::with_security_policy(
-        Some(&config.index.base_url),
-        &paths.stout_dir,
-        config.security.to_security_policy(),
-    )?;
+    let sync = super::index_sync(config, paths)?;
 
     let mut bottle_installs: Vec<(InstallStep, Formula)> = Vec::new();
     let mut source_installs: Vec<(InstallStep, Formula)> = Vec::new();
@@ -859,15 +911,7 @@ async fn install_formulas(
 
         // Verify the JSON document against the hash recorded in the signed
         // index database, not just against the mirror that served it.
-        let expected_hash = db
-            .get_formula(&step.name)
-            .ok()
-            .flatten()
-            .and_then(|info| info.json_hash);
-        let formula = sync
-            .fetch_formula_cached(&step.name, expected_hash.as_deref())
-            .await
-            .context(format!("Failed to fetch formula {}", step.name))?;
+        let formula = super::pipeline::fetch_indexed_formula(db, &sync, &step.name).await?;
 
         // Verify formula version matches expected version from index
         // Verify formula version matches expected version from index.
@@ -886,11 +930,7 @@ async fn install_formulas(
                 formula.version
             );
 
-            let update_sync = IndexSync::with_security_policy(
-                Some(&config.index.base_url),
-                &paths.stout_dir,
-                config.security.to_security_policy(),
-            )?;
+            let update_sync = super::index_sync(config, paths)?;
             update_sync
                 .sync_index(paths.index_db())
                 .await
@@ -1351,14 +1391,8 @@ async fn install_casks(
             dry_run: false,
         };
 
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(CASK_INSTALL_TIMEOUT_SECS),
-            stout_cask::install_cask(&cask, paths, &install_options),
-        )
-        .await;
-
-        match result {
-            Err(_elapsed) => {
+        match install_one_cask(&cask, paths, &install_options).await {
+            CaskInstallOutcome::TimedOut => {
                 println!(
                     "  {} {} - {}",
                     style("✗").red(),
@@ -1374,11 +1408,11 @@ async fn install_casks(
                     anyhow::anyhow!("install timed out after {}s", CASK_INSTALL_TIMEOUT_SECS),
                 ));
             }
-            Ok(Ok(_install_path)) => {
+            CaskInstallOutcome::Installed(_install_path) => {
                 installed_count += 1;
                 println!("  {} {}", style("✓").green(), token);
             }
-            Ok(Err(e)) => {
+            CaskInstallOutcome::Failed(e) => {
                 println!(
                     "  {} {} - {}",
                     style("✗").red(),
