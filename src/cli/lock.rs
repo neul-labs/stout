@@ -91,16 +91,27 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
             .with_context(|| format!("package '{}' is in installed list but not found", name))?;
 
         // Prefer the index metadata (version/revision) so the recorded bottle
-        // URL and checksum line up with the recorded version.
+        // URL and checksum line up with the recorded version. Bind the fetched
+        // JSON to the signed index hash: without it, the bottle metadata could
+        // come from a newer mirror snapshot than the version we record.
         let info = db.get_formula(name)?;
-        let version = info
+        let expected_hash = info.as_ref().and_then(|i| i.json_hash.as_deref());
+        let fallback_version = info
             .as_ref()
             .map(|i| i.version.clone())
             .unwrap_or_else(|| pkg.version.clone());
-        let revision = info.as_ref().map(|i| i.revision).unwrap_or(pkg.revision);
+        let fallback_revision = info.as_ref().map(|i| i.revision).unwrap_or(pkg.revision);
 
-        let locked = match sync.fetch_formula(name).await {
+        let locked = match sync.fetch_formula_cached(name, expected_hash).await {
             Ok(formula) => {
+                // When the formula is in the signed index, its JSON is
+                // authenticated and its version is authoritative. Otherwise
+                // (Homebrew-API fallback) keep the locally recorded version.
+                let (version, revision) = if expected_hash.is_some() {
+                    (formula.version.clone(), formula.revision)
+                } else {
+                    (fallback_version, fallback_revision)
+                };
                 let dependencies = formula.dependencies.runtime.clone();
 
                 if let Some(bottle) = formula.bottle_for_platform(&platform) {
@@ -145,8 +156,8 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
                     e
                 );
                 LockedPackage {
-                    version,
-                    revision,
+                    version: fallback_version,
+                    revision: fallback_revision,
                     bottle_sha256: None,
                     bottle_url: None,
                     source_sha256: None,
@@ -226,18 +237,20 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
 
     let mut to_install: Vec<String> = Vec::new();
     for (name, pkg) in &lockfile.packages {
+        let locked = stout_state::version_string(&pkg.version, pkg.revision);
         match db.get_formula(name)? {
-            Some(info) if info.version == pkg.version => {
+            Some(info) if stout_state::version_string(&info.version, info.revision) == locked => {
                 to_install.push(name.clone());
             }
             Some(info) => {
+                let available = stout_state::version_string(&info.version, info.revision);
                 bail!(
                     "Locked version {} of '{}' is not available in the index (current: {}). \
                      Exact-version installation is not supported; run 'stout update' and \
                      regenerate the lockfile, or install with the version you need.",
-                    pkg.version,
+                    locked,
                     name,
-                    info.version
+                    available
                 );
             }
             None => {

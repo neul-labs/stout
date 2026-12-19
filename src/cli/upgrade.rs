@@ -876,13 +876,14 @@ pub async fn run(args: Args) -> Result<()> {
                 Ok(Ok(_install_path)) => {
                     casks_upgraded += 1;
 
-                    // Update Caskroom so sync sees the correct version
+                    // Update Caskroom so sync sees the correct version. Use the
+                    // cask's own (bare) token, not a tap-qualified input name.
                     if let Err(e) = stout_install::cask_scan::register_cask_in_caskroom(
                         &paths.prefix,
-                        &token,
+                        &cask.token,
                         &new_version,
                     ) {
-                        tracing::debug!("Failed to register {} in Caskroom: {}", token, e);
+                        tracing::debug!("Failed to register {} in Caskroom: {}", cask.token, e);
                     }
 
                     println!(

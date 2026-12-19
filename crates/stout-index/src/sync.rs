@@ -117,6 +117,23 @@ fn read_all_capped<R: Read>(reader: R, max: u64) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Verify a formula/cask JSON document against the signed index's `json_hash`.
+///
+/// `json_hash` covers the compressed `.json.zst` bytes as written by the index
+/// builder (see `docs/SPEC.md`), so the digest must be computed before
+/// decompression.
+fn verify_json_hash(label: &str, compressed: &[u8], expected_hash: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected_hash {
+        let actual = hex::encode(Sha256::digest(compressed));
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(Error::ChecksumMismatch(format!(
+                "{label}: expected {expected}, got {actual}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Path of the integrity sidecar written next to a cached JSON entry.
 fn cache_hash_path(cache_path: &Path) -> PathBuf {
     let mut name = cache_path
@@ -569,7 +586,10 @@ impl IndexSync {
         let signature = match &manifest.signature {
             Some(sig) => sig,
             None => {
-                if self.security_policy.allow_unsigned {
+                // `require_signature` must win over `allow_unsigned`: a policy
+                // that asks for signatures must never accept an unsigned
+                // manifest just because the development escape hatch is on.
+                if !self.security_policy.require_signature && self.security_policy.allow_unsigned {
                     warn!("Manifest is unsigned, but policy allows unsigned indexes");
                     return Ok(());
                 }
@@ -842,22 +862,18 @@ impl IndexSync {
 
         let compressed = read_capped(response, MAX_JSON_COMPRESSED_SIZE).await?;
 
-        // Decompress
-        let decoder = zstd::Decoder::new(Cursor::new(compressed))?;
-        let json_bytes = read_all_capped(decoder, MAX_JSON_DECOMPRESSED_SIZE)?;
-
         // Authenticate the document against the hash stored in the signed
         // index database. Without this, a hostile mirror can serve arbitrary
         // `bottle.url`/`bottle.sha256` values with a valid index signature.
-        if let Some(expected) = expected_hash {
-            let actual = hex::encode(Sha256::digest(&json_bytes));
-            if !actual.eq_ignore_ascii_case(expected) {
-                return Err(Error::ChecksumMismatch(format!(
-                    "formula '{}' JSON: expected {}, got {}",
-                    name, expected, actual
-                )));
-            }
-        }
+        verify_json_hash(
+            &format!("formula '{}' JSON", name),
+            &compressed,
+            expected_hash,
+        )?;
+
+        // Decompress
+        let decoder = zstd::Decoder::new(Cursor::new(compressed))?;
+        let json_bytes = read_all_capped(decoder, MAX_JSON_DECOMPRESSED_SIZE)?;
 
         // Parse
         let formula: Formula = serde_json::from_slice(&json_bytes)?;
@@ -1040,19 +1056,16 @@ impl IndexSync {
 
         let compressed = read_capped(response, MAX_JSON_COMPRESSED_SIZE).await?;
 
+        // `json_hash` covers the compressed bytes; verify before decompressing.
+        verify_json_hash(
+            &format!("cask '{}' JSON", token),
+            &compressed,
+            expected_hash,
+        )?;
+
         // Decompress
         let decoder = zstd::Decoder::new(Cursor::new(compressed))?;
         let json_bytes = read_all_capped(decoder, MAX_JSON_DECOMPRESSED_SIZE)?;
-
-        if let Some(expected) = expected_hash {
-            let actual = hex::encode(Sha256::digest(&json_bytes));
-            if !actual.eq_ignore_ascii_case(expected) {
-                return Err(Error::ChecksumMismatch(format!(
-                    "cask '{}' JSON: expected {}, got {}",
-                    token, expected, actual
-                )));
-            }
-        }
 
         // Parse
         let cask: Cask = serde_json::from_slice(&json_bytes)?;
@@ -1356,6 +1369,26 @@ mod tests {
     }
 
     #[test]
+    fn require_signature_wins_over_allow_unsigned() {
+        let dir = tempfile::tempdir().unwrap();
+        // A policy may enable the development escape hatch and still ask for
+        // signatures; the latter must win.
+        let policy = SecurityPolicy {
+            require_signature: true,
+            max_signature_age: 7 * 24 * 60 * 60,
+            additional_keys: vec![],
+            allow_unsigned: true,
+        };
+        let sync = IndexSync::with_security_policy(Some("https://example.com"), dir.path(), policy)
+            .unwrap();
+        let m = manifest(None, &"00".repeat(32), now());
+        assert!(matches!(
+            sync.verify_manifest_signature(&m),
+            Err(Error::SignatureMissing)
+        ));
+    }
+
+    #[test]
     fn strict_policy_accepts_valid_signature() {
         let signing_key = SigningKey::from_bytes(&[21u8; 32]);
         let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
@@ -1377,6 +1410,24 @@ mod tests {
 
         let m = manifest(Some(signature), &sha, signed_at);
         sync.verify_manifest_signature(&m).unwrap();
+    }
+
+    #[test]
+    fn json_hash_covers_compressed_bytes() {
+        let raw = br#"{"name":"jq"}"#;
+        let compressed = zstd::encode_all(raw.as_slice(), 19).unwrap();
+        let expected = hex::encode(Sha256::digest(&compressed));
+
+        verify_json_hash("formula 'jq' JSON", &compressed, Some(&expected)).unwrap();
+
+        // Hashing the decompressed document must not be accepted; this is the
+        // regression that made every formula fetch fail against the published
+        // index.
+        let decompressed_hash = hex::encode(Sha256::digest(raw));
+        assert!(matches!(
+            verify_json_hash("formula 'jq' JSON", &compressed, Some(&decompressed_hash)),
+            Err(Error::ChecksumMismatch(_))
+        ));
     }
 
     #[test]

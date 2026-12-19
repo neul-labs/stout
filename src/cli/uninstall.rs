@@ -110,6 +110,19 @@ fn paths_cellar_has(cellar_packages: &[stout_install::CellarPackage], name: &str
     cellar_packages.iter().any(|pkg| pkg.name == name)
 }
 
+/// Whether `name` refers to a tracked cask.
+///
+/// Tap-qualified casks (`user/tap/foo`) are tracked under their bare token
+/// (`foo`), so accept either form.
+fn cask_is_installed(state: &stout_cask::InstalledCasks, name: &str) -> bool {
+    if state.is_installed(name) {
+        return true;
+    }
+    name.rsplit('/')
+        .next()
+        .is_some_and(|bare| bare != name && state.is_installed(bare))
+}
+
 pub async fn run(args: Args) -> Result<()> {
     if args.formulas.is_empty() {
         bail!("No packages specified");
@@ -126,7 +139,7 @@ pub async fn run(args: Args) -> Result<()> {
         let is_cask_installed = !args.formula
             && stout_cask::InstalledCasks::load(&cask_state_path)
                 .ok()
-                .is_some_and(|c| c.is_installed(name));
+                .is_some_and(|c| cask_is_installed(&c, name));
 
         if args.cask {
             uninstall_cask(name, &cask_state_path, &paths, args.zap, args.dry_run).await?;

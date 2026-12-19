@@ -139,6 +139,16 @@ pub enum MacOsRequirement {
 }
 
 impl Cask {
+    /// Architecture key used by [`url_specs`](Self::url_specs) and
+    /// [`download_url`](Self::download_url).
+    fn current_arch() -> &'static str {
+        if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "intel"
+        }
+    }
+
     /// Get the display name (first name or token)
     pub fn display_name(&self) -> &str {
         self.name.first().map(|s| s.as_str()).unwrap_or(&self.token)
@@ -168,17 +178,25 @@ impl Cask {
     /// Get the download URL for the current architecture
     pub fn download_url(&self) -> Option<&str> {
         // Check architecture-specific URLs first
-        let arch = if cfg!(target_arch = "aarch64") {
-            "arm64"
-        } else {
-            "intel"
-        };
-
-        if let Some(spec) = self.url_specs.get(arch) {
+        if let Some(spec) = self.url_specs.get(Self::current_arch()) {
             return Some(&spec.url);
         }
 
         self.url.as_deref()
+    }
+
+    /// Get the SHA256 for the artifact selected by [`download_url`](Self::download_url).
+    ///
+    /// The top-level `sha256` is parsed for the index builder's architecture,
+    /// which may differ from the client's. When the current architecture has a
+    /// URL spec, its checksum is the one that matches the URL we will download.
+    pub fn download_sha256(&self) -> Option<&str> {
+        if let Some(spec) = self.url_specs.get(Self::current_arch()) {
+            if let Some(hash) = &spec.sha256 {
+                return Some(hash);
+            }
+        }
+        self.sha256.as_str()
     }
 
     /// Get formula dependencies
@@ -189,5 +207,67 @@ impl Cask {
     /// Get cask dependencies
     pub fn cask_deps(&self) -> &[String] {
         &self.depends_on.cask
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cask(url_specs: HashMap<String, UrlSpec>, sha256: CaskSha256) -> Cask {
+        Cask {
+            token: "test".to_string(),
+            name: Vec::new(),
+            version: "1.0".to_string(),
+            desc: None,
+            homepage: None,
+            tap: String::new(),
+            url: Some("https://example.com/generic.dmg".to_string()),
+            sha256,
+            artifacts: Vec::new(),
+            depends_on: CaskDependsOn::default(),
+            caveats: None,
+            auto_updates: false,
+            deprecated: false,
+            disabled: false,
+            container: None,
+            url_specs,
+        }
+    }
+
+    #[test]
+    fn download_sha256_matches_the_selected_architecture() {
+        let mut url_specs = HashMap::new();
+        url_specs.insert(
+            Cask::current_arch().to_string(),
+            UrlSpec {
+                url: "https://example.com/current.dmg".to_string(),
+                sha256: Some("current-hash".to_string()),
+            },
+        );
+        // A spec for the other architecture must never be used.
+        let other = if Cask::current_arch() == "arm64" {
+            "intel"
+        } else {
+            "arm64"
+        };
+        url_specs.insert(
+            other.to_string(),
+            UrlSpec {
+                url: "https://example.com/other.dmg".to_string(),
+                sha256: Some("other-hash".to_string()),
+            },
+        );
+
+        let cask = cask(url_specs, CaskSha256::Hash("generic-hash".to_string()));
+        assert_eq!(cask.download_url(), Some("https://example.com/current.dmg"));
+        assert_eq!(cask.download_sha256(), Some("current-hash"));
+    }
+
+    #[test]
+    fn download_sha256_falls_back_to_the_top_level_hash() {
+        let cask = cask(HashMap::new(), CaskSha256::Hash("generic-hash".to_string()));
+        assert_eq!(cask.download_url(), Some("https://example.com/generic.dmg"));
+        assert_eq!(cask.download_sha256(), Some("generic-hash"));
     }
 }

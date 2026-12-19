@@ -93,14 +93,20 @@ impl Paths {
         self.stout_dir.join("state").join("history.json")
     }
 
-    /// Formula cache directory
+    /// Formula cache directory.
+    ///
+    /// Must match `IndexSync`'s cache layout (`<stout_dir>/formulas`); the
+    /// accessor previously pointed at an unused `<stout_dir>/cache/formulas`.
     pub fn formula_cache(&self) -> PathBuf {
-        self.stout_dir.join("cache").join("formulas")
+        self.stout_dir.join("formulas")
     }
 
-    /// Download cache directory
+    /// Download cache directory.
+    ///
+    /// Must match `DownloadCache::downloads_dir()` for a cache rooted at
+    /// `stout_dir` (`<stout_dir>/downloads`).
     pub fn download_cache(&self) -> PathBuf {
-        self.stout_dir.join("cache").join("downloads")
+        self.stout_dir.join("downloads")
     }
 
     /// Ensure all directories exist

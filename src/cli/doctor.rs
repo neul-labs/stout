@@ -379,7 +379,17 @@ pub async fn run(args: Args) -> Result<()> {
                 for pkg in cellar_packages {
                     match installed.get(&pkg.name) {
                         None => added += 1,
-                        Some(state_pkg) if state_pkg.version != pkg.version => changed += 1,
+                        // `pkg.version` is the Cellar directory name, which may
+                        // carry a `_N` revision suffix; compare the composed
+                        // version so a revisioned keg is not reported as drift.
+                        Some(state_pkg)
+                            if stout_state::version_string(
+                                &state_pkg.version,
+                                state_pkg.revision,
+                            ) != pkg.version =>
+                        {
+                            changed += 1
+                        }
                         _ => {}
                     }
                 }

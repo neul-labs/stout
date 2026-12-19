@@ -193,6 +193,20 @@ pub(crate) fn normalize_lexical(p: &Path) -> PathBuf {
 
 /// Walk an extracted tree and refuse any symlink whose target escapes `root`.
 pub(crate) fn verify_extracted_tree(root: &Path) -> Result<()> {
+    verify_extracted_tree_allowing(root, &[])
+}
+
+/// Like [`verify_extracted_tree`], but symlinks that resolve into one of
+/// `allowed_targets` are accepted even though they leave `root`.
+///
+/// Mounted DMGs conventionally carry a top-level `Applications` symlink
+/// pointing at the real `/Applications` as a drag-and-drop hint; that is a
+/// legitimate destination, not an escape. Any other out-of-tree target is
+/// still rejected.
+pub(crate) fn verify_extracted_tree_allowing(
+    root: &Path,
+    allowed_targets: &[PathBuf],
+) -> Result<()> {
     for entry in walkdir::WalkDir::new(root).follow_links(false).into_iter() {
         let entry = entry
             .map_err(|e| Error::InstallFailed(format!("failed to walk extracted tree: {}", e)))?;
@@ -207,7 +221,11 @@ pub(crate) fn verify_extracted_tree(root: &Path) -> Result<()> {
             path.parent().unwrap_or(root).join(&target)
         };
         let normalized = normalize_lexical(&resolved);
-        if !is_within(&normalized, root) {
+        let allowed = is_within(&normalized, root)
+            || allowed_targets
+                .iter()
+                .any(|dest| is_within(&normalized, dest));
+        if !allowed {
             return Err(Error::InstallFailed(format!(
                 "archive symlink escapes extraction directory: {} -> {}",
                 path.display(),
@@ -362,6 +380,40 @@ pub fn get_download_extension(cask: &Cask, url: &str) -> &'static str {
         "tar.xz"
     } else {
         "tar.gz" // Default: prefer a format our archive extractor always supports
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::{verify_extracted_tree, verify_extracted_tree_allowing};
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn allows_symlink_into_allowlisted_destination_only() {
+        let root = tempfile::tempdir().unwrap();
+        let appdir = tempfile::tempdir().unwrap();
+        symlink(appdir.path(), root.path().join("Applications")).unwrap();
+
+        // Without an allowlist the out-of-tree link is rejected.
+        assert!(verify_extracted_tree(root.path()).is_err());
+        // With the install destination allowlisted it is accepted.
+        assert!(
+            verify_extracted_tree_allowing(root.path(), &[appdir.path().to_path_buf()]).is_ok()
+        );
+
+        // Any other out-of-tree link is still rejected.
+        symlink("/etc", root.path().join("Evil")).unwrap();
+        assert!(
+            verify_extracted_tree_allowing(root.path(), &[appdir.path().to_path_buf()]).is_err()
+        );
+    }
+
+    #[test]
+    fn accepts_symlinks_inside_the_tree() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        symlink("sub", root.path().join("link")).unwrap();
+        assert!(verify_extracted_tree(root.path()).is_ok());
     }
 }
 

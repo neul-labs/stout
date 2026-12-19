@@ -637,17 +637,39 @@ impl Database {
                 .query_map([], |row| row.get::<_, String>(1))?
                 .collect::<std::result::Result<_, _>>()?;
 
-            // Some sources may name the cask column `token` instead of `cask`.
+            // Some sources may name the cask column `token` instead of `cask`,
+            // and the published cask index stores the dependency in
+            // `dep_value` rather than `dep_name`.
             let cask_col = if dep_columns.contains("cask") {
                 "cask"
             } else if dep_columns.contains("token") {
                 "token"
             } else {
-                "cask"
+                return Err(crate::error::Error::InvalidIndex(
+                    "cask index is missing required column 'cask' or 'token' in cask_dependencies"
+                        .to_string(),
+                ));
             };
+            let dep_name_col = if dep_columns.contains("dep_name") {
+                "dep_name"
+            } else if dep_columns.contains("dep_value") {
+                "dep_value"
+            } else {
+                return Err(crate::error::Error::InvalidIndex(
+                    "cask index is missing required column 'dep_name' or 'dep_value' in cask_dependencies"
+                        .to_string(),
+                ));
+            };
+            if !dep_columns.contains("dep_type") {
+                return Err(crate::error::Error::InvalidIndex(
+                    "cask index is missing required column 'dep_type' in cask_dependencies"
+                        .to_string(),
+                ));
+            }
 
-            let dep_query =
-                format!("SELECT {cask_col} AS cask, dep_name, dep_type FROM cask_dependencies");
+            let dep_query = format!(
+                "SELECT {cask_col} AS cask, {dep_name_col} AS dep_name, dep_type FROM cask_dependencies"
+            );
             let mut stmt = source.conn.prepare(&dep_query)?;
             let deps = stmt
                 .query_map([], |row| {
@@ -885,6 +907,58 @@ mod import_tests {
         assert_eq!(cask.json_hash, None);
         assert!(!cask.deprecated);
         assert!(!cask.disabled);
+    }
+
+    #[test]
+    fn imports_cask_dependencies_from_dep_value_schema() {
+        let source_conn = Connection::open_in_memory().unwrap();
+        source_conn
+            .execute_batch(
+                "CREATE TABLE casks (token TEXT PRIMARY KEY, version TEXT NOT NULL);
+                 CREATE TABLE cask_dependencies (
+                     cask TEXT NOT NULL,
+                     dep_type TEXT NOT NULL,
+                     dep_value TEXT NOT NULL
+                 );
+                 INSERT INTO casks (token, version) VALUES ('docker', '1.0');
+                 INSERT INTO cask_dependencies (cask, dep_type, dep_value)
+                     VALUES ('docker', 'formula', 'docker-cli');",
+            )
+            .unwrap();
+        let source = database_with(source_conn);
+
+        let mut db = Database::open_memory().unwrap();
+        assert_eq!(db.import_casks_from(&source).unwrap(), 1);
+        assert_eq!(
+            db.get_cask_dependents("docker-cli").unwrap(),
+            vec!["docker".to_string()]
+        );
+    }
+
+    #[test]
+    fn imports_cask_dependencies_from_dep_name_schema() {
+        let source_conn = Connection::open_in_memory().unwrap();
+        source_conn
+            .execute_batch(
+                "CREATE TABLE casks (token TEXT PRIMARY KEY, version TEXT NOT NULL);
+                 CREATE TABLE cask_dependencies (
+                     cask TEXT NOT NULL,
+                     dep_name TEXT NOT NULL,
+                     dep_type TEXT NOT NULL
+                 );
+                 INSERT INTO casks (token, version) VALUES ('docker', '1.0');
+                 INSERT INTO cask_dependencies (cask, dep_name, dep_type)
+                     VALUES ('docker', 'docker-cli', 'formula');",
+            )
+            .unwrap();
+        let source = database_with(source_conn);
+
+        let mut db = Database::open_memory().unwrap();
+        assert_eq!(db.import_casks_from(&source).unwrap(), 1);
+        assert_eq!(
+            db.get_cask_dependents("docker-cli").unwrap(),
+            vec!["docker".to_string()]
+        );
     }
 
     #[test]

@@ -130,24 +130,17 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
             .ok_or_else(|| Error::PackageNotFound(package.clone()))?;
 
         // Fetch the formula JSON (zstd-compressed on the index server).
-        let json_bytes = source.fetch_zstd_json(&source.formula_url(package)).await?;
+        let json = source.fetch_zstd_json(&source.formula_url(package)).await?;
 
-        if let Some(expected) = &formula_info.json_hash {
-            let actual = fsutil::sha256_bytes(&json_bytes);
-            if &actual != expected {
-                return Err(Error::ChecksumMismatch(
-                    package.clone(),
-                    expected.clone(),
-                    actual,
-                ));
-            }
-        }
+        // `json_hash` covers the compressed bytes, and preserving them keeps
+        // the mirrored document byte-identical to the upstream index entry.
+        verify_json_hash(package, &json.compressed, formula_info.json_hash.as_deref())?;
 
         let json_path = format!("formulas/data/{}/{}.json.zst", first_char(package), package);
         let json_dest = fsutil::safe_join(&config.output, &json_path)?;
-        fsutil::write_zstd_atomic(&json_dest, &json_bytes)?;
+        fsutil::write_atomic(&json_dest, &json.compressed)?;
 
-        let formula: Formula = serde_json::from_slice(&json_bytes)?;
+        let formula: Formula = serde_json::from_slice(&json.decompressed)?;
 
         let mut pkg_info = PackageInfo {
             version: formula_info.version.clone(),
@@ -197,24 +190,15 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
             .get_cask(token)?
             .ok_or_else(|| Error::PackageNotFound(token.clone()))?;
 
-        let json_bytes = source.fetch_zstd_json(&source.cask_url(token)).await?;
+        let json = source.fetch_zstd_json(&source.cask_url(token)).await?;
 
-        if let Some(expected) = &cask_info.json_hash {
-            let actual = fsutil::sha256_bytes(&json_bytes);
-            if &actual != expected {
-                return Err(Error::ChecksumMismatch(
-                    token.clone(),
-                    expected.clone(),
-                    actual,
-                ));
-            }
-        }
+        verify_json_hash(token, &json.compressed, cask_info.json_hash.as_deref())?;
 
         let json_path = format!("casks/data/{}/{}.json.zst", first_char(token), token);
         let json_dest = fsutil::safe_join(&config.output, &json_path)?;
-        fsutil::write_zstd_atomic(&json_dest, &json_bytes)?;
+        fsutil::write_atomic(&json_dest, &json.compressed)?;
 
-        let cask: Cask = serde_json::from_slice(&json_bytes)?;
+        let cask: Cask = serde_json::from_slice(&json.decompressed)?;
         let artifact = download_cask_artifact(&source.client, &config.output, &cask).await?;
         if let Some(a) = &artifact {
             manifest.total_size += a.size;
@@ -510,6 +494,31 @@ fn first_char(s: &str) -> char {
     s.chars().next().unwrap_or('_')
 }
 
+/// A JSON document downloaded from the source index, in both wire and
+/// decompressed form.
+struct ZstdJson {
+    compressed: Vec<u8>,
+    decompressed: Vec<u8>,
+}
+
+/// Verify a JSON document against the source index's `json_hash`.
+///
+/// The hash covers the compressed `.json.zst` bytes (see `docs/SPEC.md`), not
+/// the decompressed JSON.
+fn verify_json_hash(name: &str, compressed: &[u8], expected: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected {
+        let actual = fsutil::sha256_bytes(compressed);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(Error::ChecksumMismatch(
+                name.to_string(),
+                expected.to_string(),
+                actual,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Detects and fetches source index data.
 struct SourceIndex {
     base_url: String,
@@ -553,7 +562,7 @@ impl SourceIndex {
         )
     }
 
-    async fn fetch_zstd_json(&self, url: &str) -> Result<Vec<u8>> {
+    async fn fetch_zstd_json(&self, url: &str) -> Result<ZstdJson> {
         const MAX_JSON_COMPRESSED: u64 = 32 * 1024 * 1024;
         const MAX_JSON_DECOMPRESSED: u64 = 64 * 1024 * 1024;
 
@@ -574,17 +583,24 @@ impl SourceIndex {
             compressed.extend_from_slice(&chunk);
         }
 
-        let decoder = zstd::Decoder::new(std::io::Cursor::new(compressed))?;
-        let mut out = Vec::new();
-        decoder
-            .take(MAX_JSON_DECOMPRESSED + 1)
-            .read_to_end(&mut out)?;
-        if out.len() as u64 > MAX_JSON_DECOMPRESSED {
-            return Err(Error::Manifest(format!(
-                "{url}: decompressed JSON exceeds the {MAX_JSON_DECOMPRESSED} byte limit"
-            )));
-        }
-        Ok(out)
+        let decompressed = {
+            let decoder = zstd::Decoder::new(std::io::Cursor::new(&compressed))?;
+            let mut out = Vec::new();
+            decoder
+                .take(MAX_JSON_DECOMPRESSED + 1)
+                .read_to_end(&mut out)?;
+            if out.len() as u64 > MAX_JSON_DECOMPRESSED {
+                return Err(Error::Manifest(format!(
+                    "{url}: decompressed JSON exceeds the {MAX_JSON_DECOMPRESSED} byte limit"
+                )));
+            }
+            out
+        };
+
+        Ok(ZstdJson {
+            compressed,
+            decompressed,
+        })
     }
 
     /// Fetch the upstream signed manifest and extract its signature info.
@@ -737,6 +753,21 @@ mod tests {
         let db = sample_db();
         let resolved = resolve_with_deps(&["jq".to_string()], &db).unwrap();
         assert_eq!(resolved, vec!["jq".to_string(), "oniguruma".to_string()]);
+    }
+
+    #[test]
+    fn json_hash_covers_compressed_bytes() {
+        let raw = br#"{"name":"jq"}"#;
+        let compressed = zstd::encode_all(raw.as_slice(), 19).unwrap();
+        let expected = fsutil::sha256_bytes(&compressed);
+
+        verify_json_hash("jq", &compressed, Some(&expected)).unwrap();
+
+        let decompressed_hash = fsutil::sha256_bytes(raw);
+        assert!(matches!(
+            verify_json_hash("jq", &compressed, Some(&decompressed_hash)),
+            Err(Error::ChecksumMismatch(_, _, _))
+        ));
     }
 
     #[test]
