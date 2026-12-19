@@ -4,6 +4,7 @@ use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
 use stout_state::{InstalledPackage, InstalledPackages, Paths};
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -45,7 +46,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
 
     let show_formulas = !args.cask;
     let show_casks = !args.formula;

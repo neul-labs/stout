@@ -4,6 +4,7 @@ use anyhow::{bail, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_state::{InstalledPackages, PackageHistory, Paths};
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -19,7 +20,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     let installed = InstalledPackages::load(&paths)?;
 
     // Check if package is installed

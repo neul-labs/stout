@@ -4,13 +4,11 @@ use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use std::sync::Arc;
-use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
+use stout_fetch::{DownloadCache, DownloadClient, ProgressReporter};
 use stout_index::{Database, IndexSync};
-use stout_install::{
-    extract_bottle, link_package, relocate_bottle, unlink_package, write_receipt, BuildConfig,
-    HeadBuildConfig, HeadBuilder, InstallReceipt, RuntimeDependency, SourceBuilder,
-};
-use stout_state::{version_string, Config, InstalledPackages, Paths};
+use stout_install::{extract_bottle, link_package, relocate_bottle, unlink_package};
+use stout_state::{version_string, InstalledPackages};
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -35,9 +33,7 @@ pub async fn run(args: Args) -> Result<()> {
         bail!("No formulas specified");
     }
 
-    let paths = Paths::default();
-    paths.ensure_dirs()?;
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load_for_write()?;
 
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;
@@ -54,6 +50,7 @@ pub async fn run(args: Args) -> Result<()> {
     )?;
 
     let platform = super::detect_platform();
+    let build_options = super::pipeline::BuildOptions::default();
 
     for name in &args.formulas {
         // Check if installed
@@ -102,44 +99,15 @@ pub async fn run(args: Args) -> Result<()> {
 
         let install_path = if reinstall_as_head {
             // Build from HEAD
-            let head_url = formula.urls.head.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "No HEAD URL available for {}. Use -s for stable source builds.",
-                    name
-                )
-            })?;
-
             println!("  {} Building from HEAD...", style("•").dim());
 
-            let head_config = HeadBuildConfig {
-                git_url: head_url.url.clone(),
-                branch: head_url
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| "master".to_string()),
-                name: name.clone(),
-                prefix: paths.prefix.clone(),
-                cellar: paths.cellar.clone(),
-                jobs: None,
-                cc: None,
-                cxx: None,
-                build_deps: formula.build_deps().to_vec(),
-                tool_deps: formula.tool_deps(),
-            };
-
-            if !stout_install::is_safe_component(name) {
-                anyhow::bail!("Refusing to build package with unsafe name '{}'", name);
-            }
-            let work_dir = paths.stout_dir.join("build").join(name);
-            let builder = HeadBuilder::new(head_config, &work_dir);
-
-            let result = builder
-                .build()
-                .await
-                .context(format!("Failed to build {} from HEAD", name))?;
-
-            // Cleanup build directory
-            let _ = std::fs::remove_dir_all(&work_dir);
+            let result = super::pipeline::build_from_head(
+                name,
+                &formula,
+                &paths,
+                &build_options,
+            )
+            .await?;
 
             // Check if SHA changed
             if let Some(ref old_sha) = old_pkg.head_sha {
@@ -171,42 +139,17 @@ pub async fn run(args: Args) -> Result<()> {
             result.install_path
         } else if args.build_from_source || formula.bottle_for_platform(&platform).is_none() {
             // Build from source
-            let source = formula
-                .urls
-                .stable
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("No source URL available for {}", name))?;
-
             println!("  {} Building from source...", style("•").dim());
 
-            let build_config = BuildConfig {
-                source_url: source.url.clone(),
-                sha256: source.sha256.clone().unwrap_or_default(),
-                name: name.clone(),
-                version: formula.version.clone(),
-                revision: formula.revision,
-                prefix: paths.prefix.clone(),
-                cellar: paths.cellar.clone(),
-                build_deps: formula.build_deps().to_vec(),
-                tool_deps: formula.tool_deps(),
-                jobs: None,
-                cc: None,
-                cxx: None,
-            };
-
-            if !stout_install::is_safe_component(name) {
-                anyhow::bail!("Refusing to build package with unsafe name '{}'", name);
-            }
-            let work_dir = paths.stout_dir.join("build").join(name);
-            let builder = SourceBuilder::new(build_config, &work_dir);
-
-            let result = builder
-                .build()
-                .await
-                .context(format!("Failed to build {} from source", name))?;
-
-            // Cleanup build directory
-            let _ = std::fs::remove_dir_all(&work_dir);
+            let result = super::pipeline::build_from_source(
+                name,
+                &formula,
+                &formula.version,
+                formula.revision,
+                &paths,
+                &build_options,
+            )
+            .await?;
 
             result.install_path
         } else {
@@ -235,13 +178,13 @@ pub async fn run(args: Args) -> Result<()> {
                 let client = DownloadClient::new(cache, 1)?;
                 let progress = Arc::new(ProgressReporter::new());
 
-                let bottle_spec = BottleSpec {
-                    name: name.clone(),
-                    version: formula.version.clone(),
-                    platform: platform.clone(),
-                    url: bottle.url.clone(),
-                    sha256: bottle.sha256.clone(),
-                };
+                let bottle_spec = super::pipeline::bottle_spec(
+                    &formula,
+                    name,
+                    &formula.version,
+                    &platform,
+                )
+                .expect("bottle_for_platform returned Some after check");
 
                 let bottle_paths = client
                     .download_bottles(vec![bottle_spec], progress)
@@ -320,30 +263,18 @@ pub async fn run(args: Args) -> Result<()> {
         }
 
         // Write receipt
-        let runtime_deps: Vec<RuntimeDependency> = formula
-            .runtime_deps()
-            .iter()
-            .filter_map(|dep| {
-                db.get_formula(dep)
-                    .ok()
-                    .flatten()
-                    .map(|info| RuntimeDependency {
-                        full_name: dep.clone(),
-                        version: info.version,
-                        revision: Some(info.revision),
-                    })
-            })
-            .collect();
+        let runtime_deps = super::pipeline::runtime_dependencies(&db, &formula);
 
-        let receipt = if reinstall_as_head
+        let from_source = reinstall_as_head
             || args.build_from_source
-            || formula.bottle_for_platform(&platform).is_none()
-        {
-            InstallReceipt::new_source(&formula.tap, old_pkg.requested, runtime_deps)
-        } else {
-            InstallReceipt::new_bottle(&formula.tap, old_pkg.requested, runtime_deps)
-        };
-        write_receipt(&install_path, &receipt)?;
+            || formula.bottle_for_platform(&platform).is_none();
+        super::pipeline::write_install_receipt(
+            &install_path,
+            &formula,
+            old_pkg.requested,
+            from_source,
+            runtime_deps,
+        )?;
 
         // Update installed state, storing the *bare* version with the revision
         // kept separately so future upgrades/cleanups compose the Cellar name

@@ -24,7 +24,6 @@ build() {
     cd "$pkgname-$pkgver"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
-    export STOUT_GEN_MAN=1
     cargo build --release --locked
 }
 

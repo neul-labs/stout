@@ -5,7 +5,8 @@ use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use std::path::PathBuf;
 use stout_index::{Database, IndexSync};
-use stout_state::{Config, InstalledPackages, LockedPackage, Lockfile, Paths};
+use stout_state::{InstalledPackages, LockedPackage, Lockfile, Paths};
+use super::CliContext;
 
 /// Build CLI args to route an install through the real install path.
 fn install_args(packages: Vec<String>) -> crate::cli::install::Args {
@@ -67,11 +68,8 @@ pub async fn run(args: Args) -> Result<()> {
 }
 
 async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
-    let paths = Paths::default();
-    paths.ensure_dirs()?;
+    let CliContext { paths, config } = CliContext::load_for_write()?;
     let installed = InstalledPackages::load(&paths)?;
-
-    let config = Config::load(&paths)?;
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;
     let sync = IndexSync::with_security_policy(

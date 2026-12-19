@@ -4,7 +4,8 @@ use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
 use serde::Serialize;
-use stout_state::{HistoryAction, PackageHistory, Paths};
+use stout_state::{HistoryAction, PackageHistory};
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -47,7 +48,7 @@ pub async fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     let history = PackageHistory::load(&paths)?;
 
     if let Some(formula) = &args.formula {

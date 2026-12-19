@@ -5,10 +5,10 @@ mod output;
 
 use anyhow::Result;
 use clap::Parser;
-use cli::{Cli, Command};
+use cli::Cli;
 use tracing_subscriber::EnvFilter;
 
-/// Documented exit code for a policy violation (see docs/commands.md).
+/// Documented exit code for a policy violation (see documentation/docs/commands.md).
 const EXIT_POLICY: i32 = 6;
 
 /// Marker error so `exit_code` can distinguish policy violations from generic
@@ -34,7 +34,7 @@ async fn main() {
 }
 
 /// Map a (possibly context-wrapped) error to the exit code documented in
-/// docs/commands.md: 3 = package not found, 4 = dependency resolution failure,
+/// documentation/docs/commands.md: 3 = package not found, 4 = dependency resolution failure,
 /// 5 = signature/checksum failure, 6 = policy violation. Everything else is a
 /// generic failure (1).
 fn fetch_exit_code(e: &stout_fetch::Error) -> i32 {
@@ -151,53 +151,7 @@ async fn run() -> Result<()> {
         std::env::set_var("STOUT_PREFIX", prefix);
     }
 
-    // Record an anonymous local analytics event (no-op unless the user has
-    // opted in via `stout analytics on`). Only the command name is recorded;
-    // errors are never allowed to break the command being run.
-    let _ = cli::analytics::record_event("command", cli.command.name()).await;
-
-    match cli.command {
-        Command::Install(args) => cli::install::run(args).await,
-        Command::Uninstall(args) => cli::uninstall::run(args).await,
-        Command::Reinstall(args) => cli::reinstall::run(args).await,
-        Command::Search(args) => cli::search::run(args).await,
-        Command::Info(args) => cli::info::run(args).await,
-        Command::List(args) => cli::list::run(args).await,
-        Command::Outdated(args) => cli::outdated::run(args).await,
-        Command::Update(args) => cli::update::run(args).await,
-        Command::Upgrade(args) => cli::upgrade::run(args).await,
-        Command::Autoremove(args) => cli::autoremove::run(args).await,
-        Command::Cleanup(args) => cli::cleanup::run(args).await,
-        Command::Deps(args) => cli::deps::run(args).await,
-        Command::Uses(args) => cli::uses::run(args).await,
-        Command::Why(args) => cli::why::run(args).await,
-        Command::History(args) => cli::history::run(args).await,
-        Command::Rollback(args) => cli::rollback::run(args).await,
-        Command::Switch(args) => cli::switch::run(args).await,
-        Command::Pin(args) => cli::pin::run(args).await,
-        Command::Unpin(args) => cli::unpin::run(args).await,
-        Command::Link(args) => cli::link::run(args).await,
-        Command::Unlink(args) => cli::unlink::run(args).await,
-        Command::Home(args) => cli::home::run(args).await,
-        Command::Import(args) => cli::import::run(args).await,
-        Command::Tap(args) => cli::tap::run(args).await,
-        Command::Lock(args) => cli::lock::run(args).await,
-        Command::Services(args) => cli::services::run(args).await,
-        Command::Doctor(args) => cli::doctor::run(args).await,
-        Command::Config(args) => cli::config::run(args).await,
-        Command::Completions(args) => cli::completions::run(args).await,
-        Command::Cask(args) => cli::cask::run(args).await,
-        Command::Bundle(args) => cli::bundle::run(args).await,
-        Command::Snapshot(args) => cli::snapshot::run(args).await,
-        Command::Sync(args) => cli::sync::run(args).await,
-        Command::Audit(args) => cli::audit::run(args).await,
-        Command::Mirror(args) => cli::mirror::run(args).await,
-        Command::Bottle(args) => cli::bottle::run(args).await,
-        Command::Create(args) => cli::create::run(args).await,
-        Command::Test(args) => cli::test::run(args).await,
-        Command::Analytics(args) => cli::analytics::run(args).await,
-        Command::Prefix(args) => cli::prefix::run(args).await,
-    }
+    cli.command.run().await
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 /// True when `s` is usable as a single path component beneath a trusted root.
-fn is_safe_component(s: &str) -> bool {
+pub(crate) fn is_safe_component(s: &str) -> bool {
     !s.is_empty()
         && s != "."
         && s != ".."

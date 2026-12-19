@@ -3,7 +3,8 @@
 use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
-use stout_state::{Config, Paths};
+
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {}
@@ -14,8 +15,7 @@ pub async fn run(_args: Args) -> Result<()> {
         return Ok(());
     }
 
-    let paths = Paths::default();
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load()?;
 
     println!("{}", style("STOUT_VERSION").green().bold());
     println!("  {}", env!("CARGO_PKG_VERSION"));

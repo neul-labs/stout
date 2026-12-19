@@ -45,19 +45,16 @@
             darwin.apple_sdk.frameworks.SystemConfiguration
           ];
 
-          STOUT_GEN_MAN = "1";
-
           postInstall = ''
             installShellCompletion --cmd stout \
               --bash <($out/bin/stout completions bash) \
               --zsh <($out/bin/stout completions zsh) \
               --fish <($out/bin/stout completions fish)
 
-            # Install man pages
-            manDir=$(find target -name "stout-*" -type d -path "*/out" | head -1)/man
-            if [ -d "$manDir" ]; then
-              installManPage $manDir/*.1
-            fi
+            # Generate and install man pages
+            mkdir -p man
+            $out/bin/stout man --out man
+            installManPage man/*.1
           '';
 
           meta = with pkgs.lib; {

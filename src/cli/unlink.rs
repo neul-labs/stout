@@ -4,7 +4,8 @@ use anyhow::{bail, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_install::unlink_package;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::InstalledPackages;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -17,7 +18,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     let installed = InstalledPackages::load(&paths)?;
 
     let pkg = installed

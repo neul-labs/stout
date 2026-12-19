@@ -10,6 +10,7 @@ keywords = ["package-installation", "homebrew", "bottle", "source-build", "packa
 categories = ["development-tools"]
 
 [dependencies]
+stout-util.workspace = true
 stout-index.workspace = true
 stout-fetch.workspace = true
 stout-state.workspace = true

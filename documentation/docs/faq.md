@@ -319,7 +319,7 @@ repository, which is what every client downloads via `stout update`.
 
 ### What Rust version is required?
 
-The workspace `Cargo.toml` pins `rust-version = "1.85"`. Earlier versions
+The workspace `Cargo.toml` pins `rust-version = "1.88"`. Earlier versions
 will fail to compile from source.
 
 ### Which crates make up stout?

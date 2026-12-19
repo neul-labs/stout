@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_index::Database;
-use stout_state::Paths;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -25,7 +25,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
 
     // Open the database
     let db = Database::open(paths.index_db())

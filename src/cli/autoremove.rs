@@ -6,9 +6,10 @@ use clap::Args as ClapArgs;
 use console::style;
 use stout_index::Database;
 use stout_install::{scan_cellar, unlink_package};
-use stout_state::{InstalledPackages, Paths};
+use stout_state::InstalledPackages;
 
 use super::services;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -18,7 +19,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     let mut installed = InstalledPackages::load(&paths)?;
 
     crate::output::say(format!(

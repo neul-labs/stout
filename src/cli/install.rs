@@ -6,14 +6,12 @@ use console::style;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
+use super::CliContext;
 
 const CASK_INSTALL_TIMEOUT_SECS: u64 = 300;
 use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
 use stout_index::{Database, Formula, FormulaInfo, IndexSync};
-use stout_install::{
-    link_package, scan_cellar_package, write_receipt, BottleInfo, BuildConfig, HeadBuildConfig,
-    HeadBuilder, InstallReceipt, ParallelInstaller, RuntimeDependency, SourceBuilder,
-};
+use stout_install::{link_package, scan_cellar_package, BottleInfo, ParallelInstaller};
 use stout_resolve::{DependencyGraph, InstallPlan, InstallStep};
 use stout_state::{version_string, Config, InstalledPackages, Paths, TapManager};
 
@@ -85,10 +83,7 @@ pub async fn run(args: Args) -> Result<()> {
         bail!("No packages specified");
     }
 
-    let paths = Paths::default();
-    paths.ensure_dirs()?;
-
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load_for_write()?;
 
     // Open database
     let db = Database::open(paths.index_db())
@@ -476,8 +471,13 @@ async fn install_tap_formulas(
                 // Link the installation to the prefix
                 let _link_result = link_package(&install_path, &paths.prefix, false)?;
 
-                let receipt = InstallReceipt::new_bottle(&formula.tap, true, Vec::new());
-                write_receipt(&install_path, &receipt)?;
+                super::pipeline::write_install_receipt(
+                    &install_path,
+                    &formula,
+                    true,
+                    false,
+                    Vec::new(),
+                )?;
 
                 installed.add_with_deps(
                     formula_name,
@@ -958,16 +958,15 @@ async fn install_formulas(
                 }
                 source_installs.push((fresh_step, fresh_formula));
             } else {
-                let bottle = fresh_formula
-                    .bottle_for_platform(&platform)
-                    .expect("bottle_for_platform returned None after None check");
-                bottle_specs.push(BottleSpec {
-                    name: fresh_step.name.clone(),
-                    version: fresh_step.version.clone(),
-                    platform: platform.clone(),
-                    url: bottle.url.clone(),
-                    sha256: bottle.sha256.clone(),
-                });
+                bottle_specs.push(
+                    super::pipeline::bottle_spec(
+                        &fresh_formula,
+                        &fresh_step.name,
+                        &fresh_step.version,
+                        &platform,
+                    )
+                    .expect("bottle_for_platform returned Some after check"),
+                );
                 bottle_installs.push((fresh_step, fresh_formula));
             }
             continue;
@@ -1001,16 +1000,10 @@ async fn install_formulas(
             }
             source_installs.push((step.clone(), formula));
         } else {
-            let bottle = formula
-                .bottle_for_platform(&platform)
-                .expect("bottle_for_platform returned None after None check");
-            bottle_specs.push(BottleSpec {
-                name: step.name.clone(),
-                version: step.version.clone(),
-                platform: platform.clone(),
-                url: bottle.url.clone(),
-                sha256: bottle.sha256.clone(),
-            });
+            bottle_specs.push(
+                super::pipeline::bottle_spec(&formula, &step.name, &step.version, &platform)
+                    .expect("bottle_for_platform returned Some after check"),
+            );
             bottle_installs.push((step.clone(), formula));
         }
     }
@@ -1058,24 +1051,15 @@ async fn install_formulas(
 
         // Write receipts and update state (must be sequential for state consistency)
         for ((step, formula), result) in bottle_installs.iter().zip(install_results.iter()) {
-            let runtime_deps: Vec<RuntimeDependency> = formula
-                .runtime_deps()
-                .iter()
-                .filter_map(|dep| {
-                    db.get_formula(dep)
-                        .ok()
-                        .flatten()
-                        .map(|info| RuntimeDependency {
-                            full_name: dep.clone(),
-                            version: info.version,
-                            revision: Some(info.revision),
-                        })
-                })
-                .collect();
+            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
 
-            let receipt =
-                InstallReceipt::new_bottle(&formula.tap, !step.is_dependency, runtime_deps);
-            write_receipt(&result.install_path, &receipt)?;
+            super::pipeline::write_install_receipt(
+                &result.install_path,
+                formula,
+                !step.is_dependency,
+                false,
+                runtime_deps,
+            )?;
 
             installed.add_with_deps(
                 &step.name,
@@ -1113,17 +1097,17 @@ async fn install_formulas(
         }
     }
 
+    let build_options = super::pipeline::BuildOptions {
+        jobs: args.jobs,
+        cc: args.cc.clone(),
+        cxx: args.cxx.clone(),
+    };
+
     // Build from source
     if !source_installs.is_empty() {
         println!("\n{}...", style("Building from source").cyan());
 
         for (step, formula) in &source_installs {
-            let source = formula
-                .urls
-                .stable
-                .as_ref()
-                .expect("stable URL should exist for source builds");
-
             println!(
                 "  {} {} {} (from source)",
                 style("Building").yellow(),
@@ -1131,52 +1115,27 @@ async fn install_formulas(
                 step.version
             );
 
-            let build_config = BuildConfig {
-                source_url: source.url.clone(),
-                sha256: source.sha256.clone().unwrap_or_default(),
-                name: step.name.clone(),
-                version: step.version.clone(),
-                revision: step.revision,
-                prefix: paths.prefix.clone(),
-                cellar: paths.cellar.clone(),
-                build_deps: formula.build_deps().to_vec(),
-                tool_deps: formula.tool_deps(),
-                jobs: args.jobs,
-                cc: args.cc.clone(),
-                cxx: args.cxx.clone(),
-            };
-
-            if !stout_install::is_safe_component(&step.name) {
-                anyhow::bail!("Refusing to build package with unsafe name '{}'", step.name);
-            }
-            let work_dir = paths.stout_dir.join("build").join(&step.name);
-            let builder = SourceBuilder::new(build_config, &work_dir);
-
-            let result = builder
-                .build()
-                .await
-                .context(format!("Failed to build {} from source", step.name))?;
+            let result = super::pipeline::build_from_source(
+                &step.name,
+                formula,
+                &step.version,
+                step.revision,
+                paths,
+                &build_options,
+            )
+            .await?;
 
             let _link_result = link_package(&result.install_path, &paths.prefix, false)?;
 
-            let runtime_deps: Vec<RuntimeDependency> = formula
-                .runtime_deps()
-                .iter()
-                .filter_map(|dep| {
-                    db.get_formula(dep)
-                        .ok()
-                        .flatten()
-                        .map(|info| RuntimeDependency {
-                            full_name: dep.clone(),
-                            version: info.version,
-                            revision: Some(info.revision),
-                        })
-                })
-                .collect();
+            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
 
-            let receipt =
-                InstallReceipt::new_source(&formula.tap, !step.is_dependency, runtime_deps);
-            write_receipt(&result.install_path, &receipt)?;
+            super::pipeline::write_install_receipt(
+                &result.install_path,
+                formula,
+                !step.is_dependency,
+                true,
+                runtime_deps,
+            )?;
 
             installed.add_with_deps(
                 &step.name,
@@ -1185,8 +1144,6 @@ async fn install_formulas(
                 !step.is_dependency,
                 formula.runtime_deps().to_vec(),
             );
-
-            let _ = std::fs::remove_dir_all(&work_dir);
 
             println!("  {} {} {}", style("✓").green(), step.name, step.version);
             // Persist after each package so an error on a later package cannot
@@ -1200,57 +1157,27 @@ async fn install_formulas(
         println!("\n{}...", style("Building from HEAD").cyan());
 
         for (step, formula) in &head_installs {
-            let head_url = formula.urls.head.as_ref().expect("head URL should exist");
-
             println!("  {} {} (from HEAD)", style("Building").yellow(), step.name);
 
-            let head_config = HeadBuildConfig {
-                git_url: head_url.url.clone(),
-                branch: head_url
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| "master".to_string()),
-                name: step.name.clone(),
-                prefix: paths.prefix.clone(),
-                cellar: paths.cellar.clone(),
-                jobs: args.jobs,
-                cc: args.cc.clone(),
-                cxx: args.cxx.clone(),
-                build_deps: formula.build_deps().to_vec(),
-                tool_deps: formula.tool_deps(),
-            };
-
-            if !stout_install::is_safe_component(&step.name) {
-                anyhow::bail!("Refusing to build package with unsafe name '{}'", step.name);
-            }
-            let work_dir = paths.stout_dir.join("build").join(&step.name);
-            let builder = HeadBuilder::new(head_config, &work_dir);
-
-            let result = builder
-                .build()
-                .await
-                .context(format!("Failed to build {} from HEAD", step.name))?;
+            let result = super::pipeline::build_from_head(
+                &step.name,
+                formula,
+                paths,
+                &build_options,
+            )
+            .await?;
 
             let _link_result = link_package(&result.install_path, &paths.prefix, false)?;
 
-            let runtime_deps: Vec<RuntimeDependency> = formula
-                .runtime_deps()
-                .iter()
-                .filter_map(|dep| {
-                    db.get_formula(dep)
-                        .ok()
-                        .flatten()
-                        .map(|info| RuntimeDependency {
-                            full_name: dep.clone(),
-                            version: info.version,
-                            revision: Some(info.revision),
-                        })
-                })
-                .collect();
+            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
 
-            let receipt =
-                InstallReceipt::new_source(&formula.tap, !step.is_dependency, runtime_deps);
-            write_receipt(&result.install_path, &receipt)?;
+            super::pipeline::write_install_receipt(
+                &result.install_path,
+                formula,
+                !step.is_dependency,
+                true,
+                runtime_deps,
+            )?;
 
             installed.add_head(
                 &step.name,
@@ -1259,8 +1186,6 @@ async fn install_formulas(
                 !step.is_dependency,
                 formula.runtime_deps().to_vec(),
             );
-
-            let _ = std::fs::remove_dir_all(&work_dir);
 
             println!(
                 "  {} {} {}",

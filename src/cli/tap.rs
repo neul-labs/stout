@@ -4,6 +4,7 @@ use anyhow::{bail, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use stout_state::{Paths, Tap, TapManager};
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -38,7 +39,7 @@ pub enum TapCommand {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     let mut tap_manager = TapManager::load(&paths)?;
 
     match args.command {
@@ -96,6 +97,7 @@ async fn add_tap(
     // Verify the tap exists by checking the GitHub repository
     println!("{}...", style(format!("Adding tap {}", tap_name)).cyan());
 
+    stout_util::install_crypto_provider();
     let client = reqwest::Client::builder()
         .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
         .build()?;

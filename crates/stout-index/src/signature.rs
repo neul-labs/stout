@@ -10,7 +10,6 @@
 use crate::error::{Error, Result};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
@@ -24,7 +23,7 @@ pub const DEFAULT_PUBLIC_KEY_HEX: &str =
 /// Build the canonical signed string for an index manifest.
 ///
 /// This is the single source of truth for the signed payload and MUST match
-/// the server-side signing implementation (see `docs/SECURITY.md`):
+/// the server-side signing implementation (see `documentation/docs/security.md`):
 ///
 /// ```text
 /// stout-index:v{version}:{index_sha256}:{signed_at}:{index_version}:{formula_count}:{cask_count}
@@ -261,27 +260,12 @@ fn parse_public_key(hex_key: &str) -> Result<VerifyingKey> {
 
 /// Compute SHA-256 hash of a file, streaming it in fixed-size chunks.
 pub fn compute_file_sha256(path: &Path) -> Result<String> {
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    stout_util::sha256_file(path).map_err(Error::from)
 }
 
 /// Compute SHA-256 hash of data
 pub fn compute_sha256(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let hash = hasher.finalize();
-    hex::encode(hash)
+    stout_util::sha256_bytes(data)
 }
 
 /// Trusted key configuration

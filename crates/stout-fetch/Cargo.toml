@@ -10,6 +10,7 @@ keywords = ["download", "async", "http-client", "progress-bar", "cache"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
+stout-util.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 sha2.workspace = true

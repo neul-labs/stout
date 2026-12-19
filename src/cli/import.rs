@@ -8,6 +8,7 @@ use stout_install::cask_scan::scan_caskroom;
 use stout_install::cellar::{scan_cellar, scan_cellar_package, timestamp_to_iso, CellarPackage};
 use stout_install::relocate_bottle;
 use stout_state::{InstalledPackages, Paths};
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -24,7 +25,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     paths.ensure_dirs()?;
 
     let mut installed = InstalledPackages::load(&paths)?;

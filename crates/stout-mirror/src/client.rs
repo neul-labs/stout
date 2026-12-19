@@ -12,6 +12,7 @@ const MAX_MIRROR_FILE_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 /// Build an HTTP client with connection/request timeouts so a stalled mirror
 /// cannot hang the process indefinitely.
 fn http_client() -> reqwest::Client {
+    stout_util::install_crypto_provider();
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(std::time::Duration::from_secs(3600))

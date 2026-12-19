@@ -6,7 +6,8 @@ use console::style;
 use serde::Serialize;
 use std::collections::HashSet;
 use stout_index::{Database, IndexSync};
-use stout_state::{Config, InstalledPackages, Paths};
+use stout_state::InstalledPackages;
+use super::CliContext;
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 pub enum OutputFormat {
@@ -88,8 +89,7 @@ pub struct DepsGraph {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load()?;
 
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;

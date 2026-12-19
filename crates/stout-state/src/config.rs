@@ -14,8 +14,6 @@ pub struct Config {
     #[serde(default)]
     pub cache: CacheConfig,
     #[serde(default)]
-    pub analytics: AnalyticsConfig,
-    #[serde(default)]
     pub security: SecurityConfig,
     #[serde(default)]
     pub sync: SyncConfig,
@@ -58,13 +56,6 @@ pub struct CacheConfig {
     /// Download cache TTL in seconds
     #[serde(default = "default_download_ttl")]
     pub download_ttl: u64,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct AnalyticsConfig {
-    /// Enable anonymous usage analytics (opt-in)
-    #[serde(default)]
-    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

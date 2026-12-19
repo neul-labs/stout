@@ -61,6 +61,7 @@ pub struct DownloadClient {
 impl DownloadClient {
     /// Create a new download client with specified concurrency limit
     pub fn new(cache: DownloadCache, max_concurrent: usize) -> Result<Self> {
+        stout_util::install_crypto_provider();
         let client = Client::builder()
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
             // Bound connection setup and the overall request so a stalled
@@ -347,6 +348,7 @@ impl FileDownloader {
     }
 
     pub fn new() -> Result<Self> {
+        stout_util::install_crypto_provider();
         let client = Client::builder()
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(30))

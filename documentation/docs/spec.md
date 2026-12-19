@@ -171,10 +171,10 @@ Python scripts that:
 3. Build SQLite index with compressed JSON blobs
 4. Push to GitHub repository as a release artifact
 
-#### Script: `scripts/sync.py`
+#### Index builder
 
 ```
-Usage: python scripts/sync.py [--full | --incremental]
+The index is built by the separate `neul-labs/stout-index` repository.
 
 Options:
   --full         Rebuild entire index from scratch

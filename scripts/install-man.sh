@@ -13,17 +13,12 @@ if [ ! -f "Cargo.toml" ]; then
     exit 1
 fi
 
-echo "Building stout with man page generation..."
-STOUT_GEN_MAN=1 cargo build --release
+echo "Building stout..."
+cargo build --release
 
-# Find the man pages in the build output
-OUT_DIR=$(find target/release/build -name "stout-*" -type d -path "*/out" 2>/dev/null | head -1)
-MAN_SRC="${OUT_DIR}/man"
-
-if [ ! -d "$MAN_SRC" ]; then
-    echo "Error: Man pages not found. Build may have failed."
-    exit 1
-fi
+MAN_SRC="man"
+rm -rf "$MAN_SRC"
+./target/release/stout man --out "$MAN_SRC"
 
 echo "Installing man pages to ${MAN_DIR}..."
 mkdir -p "$MAN_DIR"
