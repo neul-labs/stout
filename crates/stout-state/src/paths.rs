@@ -312,8 +312,11 @@ impl Paths {
     }
 }
 
-/// Detect the Homebrew prefix based on platform
-fn detect_homebrew_prefix() -> PathBuf {
+/// Detect the Homebrew prefix based on platform.
+///
+/// Shared by the state, config, and cask layers so they cannot disagree about
+/// where Homebrew lives.
+pub fn detect_homebrew_prefix() -> PathBuf {
     // Check common locations for existing Homebrew installations
     let candidates = [
         "/opt/homebrew",              // macOS ARM

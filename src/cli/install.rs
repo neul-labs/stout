@@ -941,6 +941,20 @@ async fn install_formulas(
     crate::outln!("\n{}...", style("Fetching formula data").cyan());
     let sync = super::index_sync(config, paths)?;
 
+    // Fetch formula JSON concurrently: each fetch is an independent cache
+    // validation + HTTP round trip, and a large dependency set would otherwise
+    // serialize dozens of them before any bottle download starts.
+    let fetch_names: Vec<String> = plan
+        .new_packages()
+        .filter(|step| !cellar_registered.contains(&step.name))
+        .map(|step| step.name.clone())
+        .collect();
+    let mut prefetched: HashMap<String, std::result::Result<Formula, String>> =
+        super::pipeline::fetch_indexed_formulas(db, &sync, &fetch_names, 8)
+            .await?
+            .into_iter()
+            .collect();
+
     let mut bottle_installs: Vec<(InstallStep, Formula)> = Vec::new();
     let mut source_installs: Vec<(InstallStep, Formula)> = Vec::new();
     let mut head_installs: Vec<(InstallStep, Formula)> = Vec::new();
@@ -955,9 +969,13 @@ async fn install_formulas(
             continue;
         }
 
-        // Verify the JSON document against the hash recorded in the signed
-        // index database, not just against the mirror that served it.
-        let formula = super::pipeline::fetch_indexed_formula(db, &sync, &step.name).await?;
+        // The JSON was fetched concurrently above and is bound to the hash
+        // recorded in the signed index database.
+        let formula = match prefetched.remove(&step.name) {
+            Some(Ok(formula)) => formula,
+            Some(Err(e)) => bail!("Failed to fetch formula {}: {}", step.name, e),
+            None => bail!("Formula {} was not fetched (internal error)", step.name),
+        };
 
         // Verify formula version matches expected version from index
         // Verify formula version matches expected version from index.
@@ -1138,21 +1156,12 @@ async fn install_formulas(
             .await
             .context("Parallel installation failed")?;
 
-        // Record state, then write receipts (must be sequential for state
-        // consistency). State comes first: if the receipt write fails the keg
-        // is still tracked, instead of being installed and linked but
-        // invisible to list/cleanup/autoremove.
-        for ((step, formula), result) in bottle_installs.iter().zip(install_results.iter()) {
-            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
-
-            // Persist after each package (under the state lock) so an error on
-            // a later package cannot discard the state of bottles already
-            // installed, and so a concurrent run's entries are preserved. The
-            // extraction/linking above happened outside the lock.
-            let bottle_sha256 = formula
-                .bottle_for_platform(&platform)
-                .map(|bottle| bottle.sha256.clone());
-            InstalledPackages::update(paths, |state| {
+        // Record every installed bottle in one state update. Doing this per
+        // package would rescan the Cellar and fsync the state file N times.
+        // State is written before receipts so a receipt failure leaves the keg
+        // tracked rather than installed but invisible.
+        InstalledPackages::update(paths, |state| {
+            for (step, formula) in &bottle_installs {
                 state.add_with_deps(
                     &step.name,
                     &step.version,
@@ -1160,13 +1169,19 @@ async fn install_formulas(
                     !step.is_dependency,
                     formula.runtime_deps().to_vec(),
                 );
-                if let Some(sha) = bottle_sha256 {
+                if let Some(sha) = formula
+                    .bottle_for_platform(&platform)
+                    .map(|bottle| bottle.sha256.clone())
+                {
                     if let Some(pkg) = state.packages.get_mut(&step.name) {
                         pkg.bottle_sha256 = Some(sha);
                     }
                 }
-            })?;
+            }
+        })?;
 
+        for ((step, formula), result) in bottle_installs.iter().zip(install_results.iter()) {
+            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
             super::pipeline::write_install_receipt(
                 &result.install_path,
                 formula,
@@ -1205,6 +1220,7 @@ async fn install_formulas(
     if !source_installs.is_empty() {
         crate::outln!("\n{}...", style("Building from source").cyan());
 
+        let mut source_results: Vec<(&InstallStep, &Formula, std::path::PathBuf)> = Vec::new();
         for (step, formula) in &source_installs {
             crate::outln!(
                 "  {} {} {} (from source)",
@@ -1224,22 +1240,13 @@ async fn install_formulas(
             .await?;
 
             let _link_result = link_package(&result.install_path, &paths.prefix, false)?;
+            source_results.push((step, formula, result.install_path));
+        }
 
-            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
-
-            super::pipeline::write_install_receipt(
-                &result.install_path,
-                formula,
-                !step.is_dependency,
-                true,
-                runtime_deps,
-            )?;
-
-            crate::outln!("  {} {} {}", style("✓").green(), step.name, step.version);
-            // Persist after each package under the state lock so an error on a
-            // later package cannot discard the state of source builds already
-            // installed.
-            InstalledPackages::update(paths, |state| {
+        // One state update for the whole source phase; per-package updates
+        // would rescan the Cellar and fsync the state file each time.
+        InstalledPackages::update(paths, |state| {
+            for (step, formula, _) in &source_results {
                 state.add_with_deps(
                     &step.name,
                     &step.version,
@@ -1247,7 +1254,19 @@ async fn install_formulas(
                     !step.is_dependency,
                     formula.runtime_deps().to_vec(),
                 );
-            })?;
+            }
+        })?;
+
+        for (step, formula, install_path) in &source_results {
+            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
+            super::pipeline::write_install_receipt(
+                install_path,
+                formula,
+                !step.is_dependency,
+                true,
+                runtime_deps,
+            )?;
+            crate::outln!("  {} {} {}", style("✓").green(), step.name, step.version);
         }
     }
 
@@ -1255,6 +1274,8 @@ async fn install_formulas(
     if !head_installs.is_empty() {
         crate::outln!("\n{}...", style("Building from HEAD").cyan());
 
+        let mut head_results: Vec<(&InstallStep, &Formula, std::path::PathBuf, String, String)> =
+            Vec::new();
         for (step, formula) in &head_installs {
             crate::outln!("  {} {} (from HEAD)", style("Building").yellow(), step.name);
 
@@ -1263,35 +1284,38 @@ async fn install_formulas(
                     .await?;
 
             let _link_result = link_package(&result.install_path, &paths.prefix, false)?;
+            head_results.push((
+                step,
+                formula,
+                result.install_path,
+                result.short_sha,
+                result.commit_sha,
+            ));
+        }
 
+        // One state update for the whole HEAD phase.
+        InstalledPackages::update(paths, |state| {
+            for (step, formula, _, short_sha, commit_sha) in &head_results {
+                state.add_head(
+                    &step.name,
+                    short_sha,
+                    commit_sha,
+                    !step.is_dependency,
+                    formula.runtime_deps().to_vec(),
+                );
+            }
+        })?;
+
+        for (step, formula, install_path, short_sha, _) in &head_results {
             let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
-
             super::pipeline::write_install_receipt(
-                &result.install_path,
+                install_path,
                 formula,
                 !step.is_dependency,
                 true,
                 runtime_deps,
             )?;
-
-            crate::outln!(
-                "  {} {} {}",
-                style("✓").green(),
-                step.name,
-                result.short_sha
-            );
-            // Persist after each package under the state lock so an error on a
-            // later package cannot discard the state of HEAD builds already
-            // installed.
-            InstalledPackages::update(paths, |state| {
-                state.add_head(
-                    &step.name,
-                    &result.short_sha,
-                    &result.commit_sha,
-                    !step.is_dependency,
-                    formula.runtime_deps().to_vec(),
-                );
-            })?;
+            crate::outln!("  {} {} {}", style("✓").green(), step.name, short_sha);
         }
     }
 
@@ -1299,10 +1323,9 @@ async fn install_formulas(
     if !args.keep_bottles && !bottle_paths.is_empty() {
         let mut cleaned = 0u64;
         for path in &bottle_paths {
-            if path.exists() {
-                if let Ok(meta) = std::fs::metadata(path) {
-                    cleaned += meta.len();
-                }
+            // One stat call: `metadata` also tells us whether the file exists.
+            if let Ok(meta) = std::fs::metadata(path) {
+                cleaned += meta.len();
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -1525,27 +1548,69 @@ pub(crate) async fn resolve_casks(
     paths: &Paths,
 ) -> Vec<CaskDownload> {
     use futures_util::stream::{FuturesUnordered, StreamExt};
+    use std::sync::Arc;
     use stout_cask;
 
     let index_base_url = config.index.base_url.clone();
     let security_policy = config.security.to_security_policy();
     let stout_dir = paths.stout_dir.clone();
 
+    // One client/pool/signature verifier for the whole batch instead of one per
+    // cask, and bounded concurrency so a large Brewfile cannot open an
+    // unbounded number of HTTP requests.
+    let sync = match IndexSync::with_security_policy(
+        Some(&index_base_url),
+        &stout_dir,
+        security_policy,
+    ) {
+        Ok(sync) => Arc::new(sync),
+        Err(e) => {
+            let message = format!("failed to create sync: {}", e);
+            return tokens
+                .iter()
+                .map(|token| {
+                    CaskDownload::failure(token.clone(), anyhow::anyhow!("{}", message))
+                })
+                .collect();
+        }
+    };
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(
+        config.install.parallel_downloads.max(1) as usize,
+    ));
+
     let mut futures: FuturesUnordered<_> = tokens
         .iter()
         .enumerate()
         .map(|(idx, token)| {
             let token = token.to_string();
-            let index_base_url = index_base_url.clone();
-            let stout_dir = stout_dir.clone();
-            let security_policy = security_policy.clone();
-            // Do not swallow index read errors: `None` disables the
-            // signed-json_hash binding and allows an unauthenticated fetch.
-            let expected_hash = db
-                .get_cask(&token)
-                .map(|info| info.and_then(|info| info.json_hash));
+            let sync = Arc::clone(&sync);
+            let semaphore = Arc::clone(&semaphore);
 
             async move {
+                let _permit = match semaphore.acquire().await {
+                    Ok(permit) => permit,
+                    Err(e) => {
+                        return (
+                            idx,
+                            CaskDownload::failure(
+                                token,
+                                anyhow::anyhow!("cask resolution cancelled: {}", e),
+                            ),
+                        )
+                    }
+                };
+
+                // One lookup per token: it provides both the signed hash and
+                // the existence check. Do not swallow read errors: `None`
+                // would disable the signed-json_hash binding.
+                let is_tap_cask = token.matches('/').count() == 2;
+                let (expected_hash, exists) = match db.get_cask(&token) {
+                    Ok(info) => (
+                        Ok(info.as_ref().and_then(|info| info.json_hash.clone())),
+                        info.is_some(),
+                    ),
+                    Err(e) => (Err(e), false),
+                };
                 let expected_hash = match expected_hash {
                     Ok(hash) => hash,
                     Err(e) => {
@@ -1558,49 +1623,15 @@ pub(crate) async fn resolve_casks(
                         )
                     }
                 };
-
-                // Verify cask exists in database (tap casks are fetched directly)
-                let is_tap_cask = token.matches('/').count() == 2;
-                if !is_tap_cask {
-                    match db.get_cask(&token) {
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            return (
-                                idx,
-                                CaskDownload::failure(
-                                    token.clone(),
-                                    stout_index::Error::CaskNotFound(token).into(),
-                                ),
-                            )
-                        }
-                        Err(e) => {
-                            return (
-                                idx,
-                                CaskDownload::failure(
-                                    token,
-                                    anyhow::Error::new(e).context("database error"),
-                                ),
-                            )
-                        }
-                    }
+                if !is_tap_cask && !exists {
+                    return (
+                        idx,
+                        CaskDownload::failure(
+                            token.clone(),
+                            stout_index::Error::CaskNotFound(token).into(),
+                        ),
+                    );
                 }
-
-                let sync = match IndexSync::with_security_policy(
-                    Some(&index_base_url),
-                    &stout_dir,
-                    security_policy,
-                ) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return (
-                            idx,
-                            CaskDownload::failure(
-                                token,
-                                anyhow::Error::new(e).context("failed to create sync"),
-                            ),
-                        )
-                    }
-                };
 
                 let cask = match sync
                     .fetch_cask_cached(&token, expected_hash.as_deref())

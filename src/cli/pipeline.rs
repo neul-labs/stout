@@ -55,6 +55,41 @@ pub async fn fetch_indexed_formula(db: &Database, sync: &IndexSync, name: &str) 
         .with_context(|| format!("Failed to fetch formula {}", name))
 }
 
+/// Fetch several indexed formulas concurrently, preserving the signed-hash
+/// binding for each one.
+///
+/// Database lookups stay on this thread (they are synchronous), and the JSON
+/// fetches are bounded by `concurrency`. Each entry's error is returned
+/// alongside its name so callers can report per-package failures.
+pub async fn fetch_indexed_formulas(
+    db: &Database,
+    sync: &IndexSync,
+    names: &[String],
+    concurrency: usize,
+) -> Result<Vec<(String, std::result::Result<Formula, String>)>> {
+    use futures_util::stream::{self, StreamExt};
+
+    let mut expected = Vec::with_capacity(names.len());
+    for name in names {
+        // Propagate index read errors rather than treating them as unhashed.
+        expected.push((name.clone(), db.get_formula(name)?.and_then(|info| info.json_hash)));
+    }
+
+    let concurrency = concurrency.max(1);
+    let fetched = stream::iter(expected.into_iter().map(|(name, hash)| async move {
+        let result = sync
+            .fetch_formula_cached(&name, hash.as_deref())
+            .await
+            .map_err(|e| e.to_string());
+        (name, result)
+    }))
+    .buffer_unordered(concurrency)
+    .collect::<Vec<_>>()
+    .await;
+
+    Ok(fetched)
+}
+
 /// Build a [`BottleSpec`] for `platform`, if the formula has a bottle for it.
 pub fn bottle_spec(
     formula: &Formula,
@@ -136,9 +171,15 @@ pub async fn build_from_source(
 
     let work_dir = paths.stout_dir.join("build").join(name);
     let builder = SourceBuilder::new(config, &work_dir);
-    let result = builder
-        .build()
+    // Download on the runtime, then run the synchronous extraction/configure/
+    // make phase on the blocking pool so a long build cannot park a worker.
+    let archive = builder
+        .prepare()
         .await
+        .with_context(|| format!("Failed to prepare source build for {}", name))?;
+    let result = tokio::task::spawn_blocking(move || builder.build_from_archive(&archive))
+        .await
+        .map_err(|e| anyhow::anyhow!("source build task failed: {}", e))?
         .with_context(|| format!("Failed to build {} from source", name))?;
     let _ = std::fs::remove_dir_all(&work_dir);
     Ok(result)
@@ -176,9 +217,11 @@ pub async fn build_from_head(
 
     let work_dir = paths.stout_dir.join("build").join(name);
     let builder = HeadBuilder::new(config, &work_dir);
-    let result = builder
-        .build()
+    // Clone and build are fully synchronous (including the git clone), so run
+    // them on the blocking pool.
+    let result = tokio::task::spawn_blocking(move || builder.build_blocking())
         .await
+        .map_err(|e| anyhow::anyhow!("HEAD build task failed: {}", e))?
         .with_context(|| format!("Failed to build {} from HEAD", name))?;
     let _ = std::fs::remove_dir_all(&work_dir);
     Ok(result)

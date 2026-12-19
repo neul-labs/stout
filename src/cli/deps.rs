@@ -138,7 +138,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     if args.count {
-        println!("{}", deps.len());
+        crate::outln!("{}", deps.len());
         return Ok(());
     }
 
@@ -154,7 +154,7 @@ pub async fn run(args: Args) -> Result<()> {
     };
 
     if deps.is_empty() && !matches!(format, OutputFormat::Json) {
-        println!(
+        crate::outln!(
             "{} has no dependencies{}",
             style(&args.formula).cyan(),
             if args.installed { " installed" } else { "" }
@@ -164,7 +164,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     match format {
         OutputFormat::Tree => {
-            println!("{}", style(&args.formula).cyan().bold());
+            crate::outln!("{}", style(&args.formula).cyan().bold());
             print_dep_tree(&sync, &installed, &deps, 1, &mut HashSet::new()).await?;
         }
         OutputFormat::Graph => {
@@ -180,7 +180,7 @@ pub async fn run(args: Args) -> Result<()> {
                 } else {
                     style("○").dim()
                 };
-                println!("{} {}", status, dep);
+                crate::outln!("{} {}", status, dep);
             }
         }
     }
@@ -205,10 +205,10 @@ async fn print_dot_graph(
     build_graph(root, deps, sync, &mut nodes, &mut edges, &mut visited).await?;
 
     // Output DOT format
-    println!("digraph dependencies {{");
-    println!("  rankdir=LR;");
-    println!("  node [shape=box];");
-    println!();
+    crate::outln!("digraph dependencies {{");
+    crate::outln!("  rankdir=LR;");
+    crate::outln!("  node [shape=box];");
+    crate::outln!();
 
     // Style nodes based on installed status
     for node in &nodes {
@@ -218,16 +218,16 @@ async fn print_dot_graph(
             "gray"
         };
         let style = if node == root { "bold" } else { "solid" };
-        println!("  \"{}\" [color={}, style={}];", node, color, style);
+        crate::outln!("  \"{}\" [color={}, style={}];", node, color, style);
     }
-    println!();
+    crate::outln!();
 
     // Output edges
     for (from, to) in &edges {
-        println!("  \"{}\" -> \"{}\";", from, to);
+        crate::outln!("  \"{}\" -> \"{}\";", from, to);
     }
 
-    println!("}}");
+    crate::outln!("}}");
     Ok(())
 }
 
@@ -326,7 +326,7 @@ async fn print_dep_tree(
             style("○").dim()
         };
 
-        println!("{}{}{} {}", indent, prefix, status, dep);
+        crate::outln!("{}{}{} {}", indent, prefix, status, dep);
 
         // Recursively show dependencies (avoid cycles)
         if !visited.contains(dep) {
@@ -363,7 +363,7 @@ async fn print_dep_tree_with_indent(
             style("○").dim()
         };
 
-        println!("{}{}{} {}", base_indent, prefix, status, dep);
+        crate::outln!("{}{}{} {}", base_indent, prefix, status, dep);
 
         if !visited.contains(dep) {
             visited.insert(dep.clone());

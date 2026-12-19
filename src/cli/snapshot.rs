@@ -3,7 +3,7 @@
 use anyhow::{bail, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use stout_bundle::{Snapshot, SnapshotManager};
 use stout_cask::InstalledCasks;
 use stout_state::{InstalledPackages, Paths};
@@ -165,14 +165,14 @@ async fn run_create(args: CreateArgs) -> Result<()> {
     // Save snapshot
     let path = manager.save(&snapshot)?;
 
-    println!(
+    crate::outln!(
         "{} Created snapshot '{}' with {} formulas and {} casks",
         style("✓").green(),
         args.name,
         snapshot.formula_count(),
         snapshot.cask_count()
     );
-    println!("  Saved to: {}", path.display());
+    crate::outln!("  Saved to: {}", path.display());
 
     Ok(())
 }
@@ -190,26 +190,26 @@ async fn run_list(args: ListArgs) -> Result<()> {
     }
 
     if snapshots.is_empty() {
-        println!("No snapshots found.");
-        println!(
+        crate::outln!("No snapshots found.");
+        crate::outln!(
             "{}",
             style("Use 'stout snapshot create <name>' to create one.").dim()
         );
         return Ok(());
     }
 
-    println!("{} snapshot(s):\n", snapshots.len());
+    crate::outln!("{} snapshot(s):\n", snapshots.len());
 
     for snap in snapshots {
-        print!("{} ", style(&snap.name).green().bold());
-        print!(
+        crate::outprint!("{} ", style(&snap.name).green().bold());
+        crate::outprint!(
             "({} formulas, {} casks)",
             snap.formula_count, snap.cask_count
         );
-        println!(" {}", style(&snap.created_at).dim());
+        crate::outln!(" {}", style(&snap.created_at).dim());
 
         if let Some(desc) = &snap.description {
-            println!("  {}", style(desc).dim());
+            crate::outln!("  {}", style(desc).dim());
         }
     }
 
@@ -227,58 +227,58 @@ async fn run_show(args: ShowArgs) -> Result<()> {
         return Ok(());
     }
 
-    println!("{}: {}", style("Name").bold(), snapshot.name);
-    println!("{}: {}", style("Created").bold(), snapshot.created_at);
-    println!(
+    crate::outln!("{}: {}", style("Name").bold(), snapshot.name);
+    crate::outln!("{}: {}", style("Created").bold(), snapshot.created_at);
+    crate::outln!(
         "{}: {}",
         style("stout version").bold(),
         snapshot.stout_version
     );
 
     if let Some(desc) = &snapshot.description {
-        println!("{}: {}", style("Description").bold(), desc);
+        crate::outln!("{}: {}", style("Description").bold(), desc);
     }
 
-    println!();
+    crate::outln!();
 
     // Formulas
     if !snapshot.formulas.is_empty() {
-        println!(
+        crate::outln!(
             "{} ({}):",
             style("Formulas").bold(),
             snapshot.formulas.len()
         );
         for f in &snapshot.formulas {
             let marker = if f.requested { "●" } else { "○" };
-            println!(
+            crate::outln!(
                 "  {} {} {}",
                 style(marker).dim(),
                 f.name,
                 style(&f.version).dim()
             );
         }
-        println!();
+        crate::outln!();
     }
 
     // Casks
     if !snapshot.casks.is_empty() {
-        println!("{} ({}):", style("Casks").bold(), snapshot.casks.len());
+        crate::outln!("{} ({}):", style("Casks").bold(), snapshot.casks.len());
         for c in &snapshot.casks {
-            println!(
+            crate::outln!(
                 "  {} {} {}",
                 style("●").dim(),
                 c.token,
                 style(&c.version).dim()
             );
         }
-        println!();
+        crate::outln!();
     }
 
     // Pinned
     if !snapshot.pinned.is_empty() {
-        println!("{} ({}):", style("Pinned").bold(), snapshot.pinned.len());
+        crate::outln!("{} ({}):", style("Pinned").bold(), snapshot.pinned.len());
         for name in &snapshot.pinned {
-            println!("  {} {}", style("📌").dim(), name);
+            crate::outln!("  {} {}", style("📌").dim(), name);
         }
     }
 
@@ -291,7 +291,7 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
 
     let snapshot = manager.load(&args.name)?;
 
-    println!("{} '{}'...", style("Restoring snapshot").cyan(), args.name);
+    crate::outln!("{} '{}'...", style("Restoring snapshot").cyan(), args.name);
 
     let installed = InstalledPackages::load(&paths)?;
     let installed_casks = InstalledCasks::load(&paths)?;
@@ -313,7 +313,7 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
     }
 
     if formulas_to_restore.is_empty() && casks_to_restore.is_empty() {
-        println!(
+        crate::outln!(
             "{} All packages in snapshot are already installed.",
             style("✓").green()
         );
@@ -322,21 +322,21 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
 
     // Show what would be installed
     if !formulas_to_restore.is_empty() {
-        println!("\n{}:", style("Formulas to install").bold());
+        crate::outln!("\n{}:", style("Formulas to install").bold());
         for name in &formulas_to_restore {
-            println!("  {} {}", style("+").green(), name);
+            crate::outln!("  {} {}", style("+").green(), name);
         }
     }
 
     if !casks_to_restore.is_empty() {
-        println!("\n{}:", style("Casks to install").bold());
+        crate::outln!("\n{}:", style("Casks to install").bold());
         for token in &casks_to_restore {
-            println!("  {} {}", style("+").green(), token);
+            crate::outln!("  {} {}", style("+").green(), token);
         }
     }
 
     if args.dry_run {
-        println!("\n{}", style("Dry run - no changes made.").yellow());
+        crate::outln!("\n{}", style("Dry run - no changes made.").yellow());
         return Ok(());
     }
 
@@ -345,7 +345,7 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
     let restored_casks = casks_to_restore.len();
 
     if !formulas_to_restore.is_empty() {
-        println!("\n{}...", style("Installing formulas").cyan());
+        crate::outln!("\n{}...", style("Installing formulas").cyan());
         crate::cli::install::run(crate::cli::install::Args::batch(
             formulas_to_restore,
             false,
@@ -355,7 +355,7 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
     }
 
     if !casks_to_restore.is_empty() {
-        println!("\n{}...", style("Installing casks").cyan());
+        crate::outln!("\n{}...", style("Installing casks").cyan());
         crate::cli::install::run(crate::cli::install::Args::batch(
             casks_to_restore,
             true,
@@ -364,7 +364,7 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
         .await?;
     }
 
-    println!(
+    crate::outln!(
         "\n{} Restored snapshot '{}' ({} formulas, {} casks)",
         style("✓").green().bold(),
         args.name,
@@ -384,27 +384,22 @@ async fn run_delete(args: DeleteArgs) -> Result<()> {
     }
 
     if !args.force {
-        if !crate::output::is_interactive() {
-            bail!(
+        match crate::output::confirm(&format!("Delete snapshot '{}'?", args.name), false)? {
+            Some(true) => {}
+            Some(false) => {
+                crate::outln!("Cancelled.");
+                return Ok(());
+            }
+            None => bail!(
                 "Refusing to delete snapshot '{}' without confirmation. \
                  Use --force in a non-interactive terminal.",
                 args.name
-            );
-        }
-        print!("Delete snapshot '{}'? [y/N] ", args.name);
-        io::stdout().flush()?;
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-
-        if !input.trim().eq_ignore_ascii_case("y") {
-            println!("Cancelled.");
-            return Ok(());
+            ),
         }
     }
 
     manager.delete(&args.name)?;
-    println!("{} Deleted snapshot '{}'", style("✓").green(), args.name);
+    crate::outln!("{} Deleted snapshot '{}'", style("✓").green(), args.name);
 
     Ok(())
 }
@@ -417,13 +412,14 @@ async fn run_export(args: ExportArgs) -> Result<()> {
 
     if let Some(file) = args.file {
         stout_state::write_atomic(&file, json.as_bytes())?;
-        println!(
+        crate::outln!(
             "{} Exported snapshot '{}' to {}",
             style("✓").green(),
             args.name,
             file.display()
         );
     } else {
+        // Machine-readable data must be emitted even with `--quiet`.
         println!("{}", json);
     }
 
@@ -462,7 +458,7 @@ async fn run_import(args: ImportArgs) -> Result<()> {
     }
 
     manager.save(&snapshot)?;
-    println!(
+    crate::outln!(
         "{} Imported snapshot '{}'",
         style("✓").green(),
         snapshot.name

@@ -200,16 +200,7 @@ fn import_brew_casks(paths: &Paths, dry_run: bool, overwrite: bool) -> Result<()
 
                 cask_state.add(
                     &cask.token,
-                    stout_cask::InstalledCask {
-                        version: cask
-                            .version
-                            .clone()
-                            .unwrap_or_else(|| "unknown".to_string()),
-                        installed_at: now_rfc3339(),
-                        artifact_path: std::path::PathBuf::from(""),
-                        auto_updates: false,
-                        artifacts: Vec::new(),
-                    },
+                    stout_cask::InstalledCask::imported(cask.version.clone(), now_rfc3339()),
                 );
                 cask_imported += 1;
 

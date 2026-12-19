@@ -83,7 +83,7 @@ async fn run_create(
         .get(&package)
         .ok_or_else(|| anyhow::anyhow!("Package '{}' is not installed", package))?;
 
-    println!(
+    crate::outln!(
         "\n{} bottle for {} {}...\n",
         style("Creating").cyan().bold(),
         package,
@@ -117,15 +117,15 @@ async fn run_create(
     let result = create_bottle(&pkg_path, &bottle_path, &package, &version)
         .context("Failed to create bottle")?;
 
-    println!("{}", style("Bottle created successfully!").green().bold());
-    println!("  Path: {}", bottle_path.display());
-    println!("  Size: {}", format_size(result.size, BINARY));
-    println!("  SHA256: {}", result.sha256);
-    println!();
+    crate::outln!("{}", style("Bottle created successfully!").green().bold());
+    crate::outln!("  Path: {}", bottle_path.display());
+    crate::outln!("  Size: {}", format_size(result.size, BINARY));
+    crate::outln!("  SHA256: {}", result.sha256);
+    crate::outln!();
 
     // Print usage hint
-    println!("{}", style("To install this bottle:").dim());
-    println!("  stout install --bottle {}", bottle_path.display());
+    crate::outln!("{}", style("To install this bottle:").dim());
+    crate::outln!("  stout install --bottle {}", bottle_path.display());
 
     Ok(())
 }
@@ -139,7 +139,7 @@ async fn run_info(bottle: PathBuf) -> Result<()> {
     let decoder = GzDecoder::new(file);
     let mut archive = Archive::new(decoder);
 
-    println!(
+    crate::outln!(
         "\n{} {}\n",
         style("Bottle:").cyan().bold(),
         bottle.display()
@@ -147,10 +147,10 @@ async fn run_info(bottle: PathBuf) -> Result<()> {
 
     // Get file size
     let metadata = std::fs::metadata(&bottle)?;
-    println!("  Size: {}", format_size(metadata.len(), BINARY));
+    crate::outln!("  Size: {}", format_size(metadata.len(), BINARY));
 
     // List contents
-    println!("\n{}:", style("Contents").bold());
+    crate::outln!("\n{}:", style("Contents").bold());
     let mut file_count = 0;
     let mut total_size = 0u64;
 
@@ -163,17 +163,17 @@ async fn run_info(bottle: PathBuf) -> Result<()> {
 
         // Only show first 20 entries
         if file_count <= 20 {
-            println!("  {} ({})", path.display(), format_size(size, BINARY));
+            crate::outln!("  {} ({})", path.display(), format_size(size, BINARY));
         }
     }
 
     if file_count > 20 {
-        println!("  ... and {} more files", file_count - 20);
+        crate::outln!("  ... and {} more files", file_count - 20);
     }
 
-    println!("\n  Total files: {}", file_count);
-    println!("  Uncompressed size: {}", format_size(total_size, BINARY));
-    println!();
+    crate::outln!("\n  Total files: {}", file_count);
+    crate::outln!("  Uncompressed size: {}", format_size(total_size, BINARY));
+    crate::outln!();
 
     Ok(())
 }
@@ -183,7 +183,7 @@ async fn run_verify(bottle: PathBuf) -> Result<()> {
         bail!("Bottle not found: {}", bottle.display());
     }
 
-    println!(
+    crate::outln!(
         "\n{} {}...\n",
         style("Verifying").cyan().bold(),
         bottle.display()
@@ -192,10 +192,10 @@ async fn run_verify(bottle: PathBuf) -> Result<()> {
     // Calculate SHA256
     let hash = stout_util::sha256_file(&bottle)?;
 
-    println!("  SHA256: {}", hash);
+    crate::outln!("  SHA256: {}", hash);
 
     // Verify archive integrity
-    print!("  Archive integrity: ");
+    crate::outprint!("  Archive integrity: ");
     let file = std::fs::File::open(&bottle)?;
     let decoder = GzDecoder::new(file);
     let mut archive = Archive::new(decoder);
@@ -208,12 +208,12 @@ async fn run_verify(bottle: PathBuf) -> Result<()> {
     }
 
     if errors == 0 {
-        println!("{}", style("OK").green());
+        crate::outln!("{}", style("OK").green());
     } else {
-        println!("{} ({} errors)", style("FAILED").red(), errors);
+        crate::outln!("{} ({} errors)", style("FAILED").red(), errors);
     }
 
-    println!();
+    crate::outln!();
 
     if errors > 0 {
         bail!("Bottle verification failed");

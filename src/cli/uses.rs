@@ -79,7 +79,7 @@ pub async fn run(args: Args) -> Result<()> {
     };
 
     if results.is_empty() {
-        println!(
+        crate::outln!(
             "No {} packages depend on {}",
             if args.installed { "installed" } else { "" },
             style(&args.formula).cyan()
@@ -94,7 +94,7 @@ pub async fn run(args: Args) -> Result<()> {
         .filter(|d| seen.insert(d.formula.clone()))
         .collect();
 
-    println!(
+    crate::outln!(
         "{} {} {} package{} that {} {}:",
         style("==>").blue().bold(),
         results.len(),
@@ -114,7 +114,7 @@ pub async fn run(args: Args) -> Result<()> {
         } else {
             style("○").dim()
         };
-        println!(
+        crate::outln!(
             "  {} {} {} {}",
             marker,
             dep.formula,

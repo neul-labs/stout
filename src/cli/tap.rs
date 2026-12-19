@@ -83,12 +83,12 @@ async fn add_tap(paths: &Paths, name: &str, custom_url: Option<&str>) -> Result<
     // Read-only check against the current file so an existing tap is reported
     // without doing any (slow) network work.
     if TapManager::load(paths)?.contains(&tap_name) {
-        println!("{} Tap '{}' is already added", style("•").dim(), tap_name);
+        crate::outln!("{} Tap '{}' is already added", style("•").dim(), tap_name);
         return Ok(());
     }
 
     // Verify the tap exists by checking the GitHub repository
-    println!("{}...", style(format!("Adding tap {}", tap_name)).cyan());
+    crate::outln!("{}...", style(format!("Adding tap {}", tap_name)).cyan());
 
     stout_util::install_crypto_provider();
     let client = reqwest::Client::builder()
@@ -127,13 +127,13 @@ async fn add_tap(paths: &Paths, name: &str, custom_url: Option<&str>) -> Result<
                 Ok(true)
             })?;
             if !added {
-                println!("{} Tap '{}' is already added", style("•").dim(), tap_name);
+                crate::outln!("{} Tap '{}' is already added", style("•").dim(), tap_name);
                 return Ok(());
             }
 
-            println!("\n{} Added tap '{}'", style("✓").green(), tap_name);
-            println!("  {}: {}", style("URL").dim(), url);
-            println!(
+            crate::outln!("\n{} Added tap '{}'", style("✓").green(), tap_name);
+            crate::outln!("  {}: {}", style("URL").dim(), url);
+            crate::outln!(
                 "\n{}",
                 style("Run 'stout update' to sync the new tap").dim()
             );
@@ -174,7 +174,7 @@ fn remove_tap(paths: &Paths, name: &str) -> Result<()> {
         bail!("Tap '{}' is not installed", name);
     }
 
-    println!("{} Removed tap '{}'", style("✓").green(), name);
+    crate::outln!("{} Removed tap '{}'", style("✓").green(), name);
 
     Ok(())
 }
@@ -183,12 +183,12 @@ fn list_taps(manager: &TapManager) -> Result<()> {
     let taps = manager.list();
 
     if taps.is_empty() {
-        println!("\n{}", style("No taps configured.").dim());
-        println!("{}", style("Run 'stout tap add <name>' to add a tap").dim());
+        crate::outln!("\n{}", style("No taps configured.").dim());
+        crate::outln!("{}", style("Run 'stout tap add <name>' to add a tap").dim());
         return Ok(());
     }
 
-    println!("\n{}:\n", style("Installed taps").cyan());
+    crate::outln!("\n{}:\n", style("Installed taps").cyan());
 
     for tap in taps {
         let pinned = if tap.pinned {
@@ -197,10 +197,10 @@ fn list_taps(manager: &TapManager) -> Result<()> {
             String::new()
         };
 
-        println!("  {} {}{}", style("•").green(), tap.name, pinned);
-        println!("    {}", style(&tap.url).dim());
+        crate::outln!("  {} {}{}", style("•").green(), tap.name, pinned);
+        crate::outln!("    {}", style(&tap.url).dim());
     }
 
-    println!();
+    crate::outln!();
     Ok(())
 }

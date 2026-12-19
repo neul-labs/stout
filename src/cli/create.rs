@@ -53,7 +53,7 @@ pub async fn run(args: Args) -> Result<()> {
 }
 
 async fn create_formula(args: Args) -> Result<()> {
-    println!(
+    crate::outln!(
         "\n{} formula from {}...\n",
         style("Creating").cyan().bold(),
         args.url
@@ -72,17 +72,17 @@ async fn create_formula(args: Args) -> Result<()> {
         None => extract_version_from_url(&args.url).unwrap_or_else(|| "1.0.0".to_string()),
     };
 
-    println!("  Name: {}", style(&name).green());
-    println!("  Version: {}", style(&version).green());
+    crate::outln!("  Name: {}", style(&name).green());
+    crate::outln!("  Version: {}", style(&version).green());
 
     // Calculate SHA256 if needed
     let sha256 = if args.skip_download {
         "REPLACE_WITH_SHA256".to_string()
     } else {
-        println!("  {}...", style("Calculating SHA256").dim());
+        crate::outln!("  {}...", style("Calculating SHA256").dim());
         calculate_sha256(&args.url).await?
     };
-    println!("  SHA256: {}", style(&sha256).dim());
+    crate::outln!("  SHA256: {}", style(&sha256).dim());
 
     // Generate formula content
     let formula = generate_formula(
@@ -102,16 +102,16 @@ async fn create_formula(args: Args) -> Result<()> {
     // Write formula
     std::fs::write(&output_path, &formula)?;
 
-    println!(
+    crate::outln!(
         "\n{} Formula created: {}\n",
         style("✓").green().bold(),
         output_path.display()
     );
 
-    println!("{}", style("Next steps:").bold());
-    println!("  1. Edit the formula to add build instructions");
-    println!("  2. Test with: stout test {}", name);
-    println!(
+    crate::outln!("{}", style("Next steps:").bold());
+    crate::outln!("  1. Edit the formula to add build instructions");
+    crate::outln!("  2. Test with: stout test {}", name);
+    crate::outln!(
         "  3. Audit with: stout audit --formula {}",
         output_path.display()
     );
@@ -120,7 +120,7 @@ async fn create_formula(args: Args) -> Result<()> {
 }
 
 async fn create_cask(args: Args) -> Result<()> {
-    println!(
+    crate::outln!(
         "\n{} cask from {}...\n",
         style("Creating").cyan().bold(),
         args.url
@@ -139,17 +139,17 @@ async fn create_cask(args: Args) -> Result<()> {
         None => extract_version_from_url(&args.url).unwrap_or_else(|| "1.0.0".to_string()),
     };
 
-    println!("  Token: {}", style(&name).green());
-    println!("  Version: {}", style(&version).green());
+    crate::outln!("  Token: {}", style(&name).green());
+    crate::outln!("  Version: {}", style(&version).green());
 
     // Calculate SHA256 if needed
     let sha256 = if args.skip_download {
         "REPLACE_WITH_SHA256".to_string()
     } else {
-        println!("  {}...", style("Calculating SHA256").dim());
+        crate::outln!("  {}...", style("Calculating SHA256").dim());
         calculate_sha256(&args.url).await?
     };
-    println!("  SHA256: {}", style(&sha256).dim());
+    crate::outln!("  SHA256: {}", style(&sha256).dim());
 
     // Determine app name
     let app_name = args.desc.as_deref().unwrap_or(&name);
@@ -171,15 +171,15 @@ async fn create_cask(args: Args) -> Result<()> {
     // Write cask
     std::fs::write(&output_path, &cask)?;
 
-    println!(
+    crate::outln!(
         "\n{} Cask created: {}\n",
         style("✓").green().bold(),
         output_path.display()
     );
 
-    println!("{}", style("Next steps:").bold());
-    println!("  1. Edit the cask to specify artifacts (app, pkg, binary, etc.)");
-    println!(
+    crate::outln!("{}", style("Next steps:").bold());
+    crate::outln!("  1. Edit the cask to specify artifacts (app, pkg, binary, etc.)");
+    crate::outln!(
         "  2. Audit with: stout audit --cask {}",
         output_path.display()
     );
@@ -313,8 +313,18 @@ async fn calculate_sha256(url: &str) -> Result<String> {
         bail!("Failed to download: HTTP {}", response.status());
     }
 
-    let bytes = response.bytes().await?;
-    Ok(stout_util::sha256_bytes(&bytes))
+    // Hash the body as it streams: a large tarball must not be buffered
+    // entirely in memory just to compute its checksum.
+    use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
+
+    let mut stream = response.bytes_stream();
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("Failed while reading download body")?;
+        hasher.update(&chunk);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Reject names that would escape `--output` or produce an invalid filename.

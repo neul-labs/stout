@@ -107,7 +107,7 @@ pub fn cask_updates(
         if !requested.is_empty() && !requested.contains(token.as_str()) {
             continue;
         }
-        if cask.version == "unknown" {
+        if cask.version == stout_cask::UNKNOWN_CASK_VERSION {
             continue;
         }
 

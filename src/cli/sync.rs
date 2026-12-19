@@ -65,44 +65,43 @@ pub async fn run(args: Args) -> Result<()> {
         super::first_run::check_first_run_import(&mut installed, &paths)?;
     }
 
-    println!("\n{}...", style("Scanning Homebrew").cyan());
+    crate::outln!("\n{}...", style("Scanning Homebrew").cyan());
     let changes = detect_drift(&installed, &paths)?;
 
     if changes.is_empty() {
-        println!("\n{}", style("State is in sync with Homebrew.").green());
+        crate::outln!("\n{}", style("State is in sync with Homebrew.").green());
         return Ok(());
     }
 
     print_changes(&changes);
 
     if args.dry_run {
-        println!("\n{}", style("Dry run - no changes made.").yellow());
+        crate::outln!("\n{}", style("Dry run - no changes made.").yellow());
         return Ok(());
     }
 
     // Prompt unless --yes
     if !args.yes {
-        if !crate::output::is_interactive() {
-            println!(
-                "\n{}",
-                style("Non-interactive terminal. Use --yes to apply changes.").yellow()
-            );
-            return Ok(());
-        }
-        eprint!("\n{} ", style("Apply changes? [Y/n]").bold());
-        let mut input = String::new();
-        std::io::stdin().read_line(&mut input)?;
-        let input = input.trim().to_lowercase();
-        if input == "n" || input == "no" {
-            println!("{}", style("Cancelled.").dim());
-            return Ok(());
+        match crate::output::confirm("Apply changes?", true)? {
+            Some(true) => {}
+            Some(false) => {
+                crate::outln!("{}", style("Cancelled.").dim());
+                return Ok(());
+            }
+            None => {
+                crate::outln!(
+                    "\n{}",
+                    style("Non-interactive terminal. Use --yes to apply changes.").yellow()
+                );
+                return Ok(());
+            }
         }
     }
 
     // `apply_changes` persists both state files under their own locks.
     let applied = apply_changes(&mut installed, &changes, &paths, false)?;
 
-    println!("\n{} {} changes", style("Synced").green().bold(), applied);
+    crate::outln!("\n{} {} changes", style("Synced").green().bold(), applied);
 
     Ok(())
 }
@@ -196,12 +195,12 @@ pub fn detect_drift(installed: &InstalledPackages, paths: &Paths) -> Result<Vec<
 }
 
 fn print_changes(changes: &[DriftChange]) {
-    println!("\n{}:\n", style("Changes detected").cyan());
+    crate::outln!("\n{}:\n", style("Changes detected").cyan());
 
     for change in changes {
         match change {
             DriftChange::FormulaAdded { name, version } => {
-                println!(
+                crate::outln!(
                     "  {} {} {}  {}",
                     style("+").green(),
                     name,
@@ -210,7 +209,7 @@ fn print_changes(changes: &[DriftChange]) {
                 );
             }
             DriftChange::FormulaRemoved { name, version } => {
-                println!(
+                crate::outln!(
                     "  {} {} {}  {}",
                     style("-").red(),
                     name,
@@ -223,7 +222,7 @@ fn print_changes(changes: &[DriftChange]) {
                 old_version,
                 new_version,
             } => {
-                println!(
+                crate::outln!(
                     "  {} {} {} → {}  {}",
                     style("~").yellow(),
                     name,
@@ -233,7 +232,7 @@ fn print_changes(changes: &[DriftChange]) {
                 );
             }
             DriftChange::CaskAdded { token, .. } => {
-                println!(
+                crate::outln!(
                     "  {} {}  {}",
                     style("+").green(),
                     token,
@@ -241,7 +240,7 @@ fn print_changes(changes: &[DriftChange]) {
                 );
             }
             DriftChange::CaskRemoved { token } => {
-                println!(
+                crate::outln!(
                     "  {} {}  {}",
                     style("-").red(),
                     token,
@@ -253,7 +252,7 @@ fn print_changes(changes: &[DriftChange]) {
                 old_version,
                 new_version,
             } => {
-                println!(
+                crate::outln!(
                     "  {} {} {} → {}  {}",
                     style("~").yellow(),
                     token,
@@ -313,7 +312,7 @@ pub fn apply_changes(
                     if let Some(pkg) = cellar_added.get(name) {
                         import_cellar_package(state, pkg);
                         if !quiet {
-                            println!(
+                            crate::outln!(
                                 "  {} Added {} {}",
                                 style("✓").green(),
                                 name,
@@ -326,7 +325,7 @@ pub fn apply_changes(
                 DriftChange::FormulaRemoved { name, .. } => {
                     state.remove(name);
                     if !quiet {
-                        println!("  {} Removed {} from tracking", style("✓").green(), name);
+                        crate::outln!("  {} Removed {} from tracking", style("✓").green(), name);
                     }
                     applied += 1;
                 }
@@ -336,7 +335,7 @@ pub fn apply_changes(
                     if let Some(pkg) = state.get(name).cloned() {
                         if pkg.pinned {
                             if !quiet {
-                                println!(
+                                crate::outln!(
                                     "  {} Skipped {} (pinned at {})",
                                     style("!").yellow(),
                                     name,
@@ -361,7 +360,7 @@ pub fn apply_changes(
                             pkg.dependencies.clone(),
                         );
                         if !quiet {
-                            println!(
+                            crate::outln!(
                                 "  {} Updated {} to {}",
                                 style("✓").green(),
                                 name,
@@ -389,22 +388,16 @@ pub fn apply_changes(
                     DriftChange::CaskAdded { token, version } => {
                         cask_state.add(
                             token,
-                            stout_cask::InstalledCask {
-                                version: version.clone().unwrap_or_else(|| "unknown".to_string()),
-                                installed_at: now_rfc3339(),
-                                artifact_path: std::path::PathBuf::from(""),
-                                auto_updates: false,
-                                artifacts: Vec::new(),
-                            },
+                            stout_cask::InstalledCask::imported(version.clone(), now_rfc3339()),
                         );
                         if !quiet {
-                            println!("  {} Added cask {}", style("✓").green(), token);
+                            crate::outln!("  {} Added cask {}", style("✓").green(), token);
                         }
                     }
                     DriftChange::CaskRemoved { token } => {
                         cask_state.remove(token);
                         if !quiet {
-                            println!(
+                            crate::outln!(
                                 "  {} Removed cask {} from tracking",
                                 style("✓").green(),
                                 token
@@ -419,7 +412,7 @@ pub fn apply_changes(
                             cask.version =
                                 new_version.clone().unwrap_or_else(|| "unknown".to_string());
                             if !quiet {
-                                println!(
+                                crate::outln!(
                                     "  {} Updated cask {} to {}",
                                     style("✓").green(),
                                     token,

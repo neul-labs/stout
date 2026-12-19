@@ -114,32 +114,9 @@ fn default_cellar() -> String {
 }
 
 fn default_prefix() -> String {
-    // Use platform-appropriate defaults
-    #[cfg(target_os = "macos")]
-    {
-        #[cfg(target_arch = "aarch64")]
-        return "/opt/homebrew".to_string();
-        #[cfg(not(target_arch = "aarch64"))]
-        return "/usr/local".to_string();
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        // Linux: use ~/.local/stout for user-level installs
-        if let Some(home) = dirs::home_dir() {
-            return home
-                .join(".local")
-                .join("stout")
-                .to_string_lossy()
-                .to_string();
-        }
-        "/home/linuxbrew/.linuxbrew".to_string()
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        "/opt/homebrew".to_string()
-    }
+    crate::detect_homebrew_prefix()
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn default_parallel() -> u32 {

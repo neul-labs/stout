@@ -261,28 +261,28 @@ async fn run_create(
         platforms
     };
 
-    println!(
+    crate::outln!(
         "\n{} mirror at {}\n",
         style("Creating").cyan().bold(),
         output.display()
     );
 
     if dry_run {
-        println!("{}", style("DRY RUN - no files will be written").yellow());
+        crate::outln!("{}", style("DRY RUN - no files will be written").yellow());
     }
 
-    println!("  Formulas: {}", pkgs.len());
-    println!("  Casks: {}", casks.len());
-    println!("  Linux apps: {}", linux_apps.len());
-    println!("  Platforms: {:?}", target_platforms);
-    println!("  Include deps: {}", !no_deps);
-    println!();
+    crate::outln!("  Formulas: {}", pkgs.len());
+    crate::outln!("  Casks: {}", casks.len());
+    crate::outln!("  Linux apps: {}", linux_apps.len());
+    crate::outln!("  Platforms: {:?}", target_platforms);
+    crate::outln!("  Include deps: {}", !no_deps);
+    crate::outln!();
 
     if dry_run {
         // Show what would be included
-        println!("{}", style("Would include:").bold());
+        crate::outln!("{}", style("Would include:").bold());
         for pkg in &pkgs {
-            println!("  - {}", pkg);
+            crate::outln!("  - {}", pkg);
         }
         return Ok(());
     }
@@ -299,10 +299,10 @@ async fn run_create(
 
     let manifest = create_mirror(config, &db).await?;
 
-    println!();
-    println!("{}", style("Mirror created successfully!").green().bold());
-    println!("  {} formulas", manifest.formulas.count);
-    println!("  {} total size", format_size(manifest.total_size, BINARY));
+    crate::outln!();
+    crate::outln!("{}", style("Mirror created successfully!").green().bold());
+    crate::outln!("  {} formulas", manifest.formulas.count);
+    crate::outln!("  {} total size", format_size(manifest.total_size, BINARY));
 
     Ok(())
 }
@@ -320,7 +320,7 @@ async fn run_serve(path: PathBuf, port: u16, bind: String, log_access: bool) -> 
         );
     }
 
-    println!(
+    crate::outln!(
         "\n{} mirror from {}\n",
         style("Serving").cyan().bold(),
         path.display()
@@ -356,18 +356,18 @@ async fn run_info(path: PathBuf, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&manifest)?);
     } else {
-        println!("\n{} Information\n", style("Mirror").cyan().bold());
-        println!("  Version: {}", manifest.version);
-        println!("  Created: {}", manifest.created_at);
-        println!("  stout version: {}", manifest.stout_version);
-        println!();
-        println!("  Formulas: {}", manifest.formulas.count);
-        println!("  Casks: {}", manifest.casks.count);
-        println!("  Linux apps: {}", manifest.linux_apps.count);
-        println!();
-        println!("  Platforms: {:?}", manifest.platforms);
-        println!("  Total size: {}", format_size(manifest.total_size, BINARY));
-        println!();
+        crate::outln!("\n{} Information\n", style("Mirror").cyan().bold());
+        crate::outln!("  Version: {}", manifest.version);
+        crate::outln!("  Created: {}", manifest.created_at);
+        crate::outln!("  stout version: {}", manifest.stout_version);
+        crate::outln!();
+        crate::outln!("  Formulas: {}", manifest.formulas.count);
+        crate::outln!("  Casks: {}", manifest.casks.count);
+        crate::outln!("  Linux apps: {}", manifest.linux_apps.count);
+        crate::outln!();
+        crate::outln!("  Platforms: {:?}", manifest.platforms);
+        crate::outln!("  Total size: {}", format_size(manifest.total_size, BINARY));
+        crate::outln!();
     }
 
     Ok(())
@@ -383,7 +383,7 @@ async fn run_outdated(path: PathBuf, json: bool) -> Result<()> {
     let paths = Paths::default();
     let db = Database::open(paths.index_db())?;
 
-    println!(
+    crate::outln!(
         "\n{} for outdated packages in mirror...\n",
         style("Checking").cyan().bold()
     );
@@ -411,19 +411,19 @@ async fn run_outdated(path: PathBuf, json: bool) -> Result<()> {
             .collect();
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else if outdated.is_empty() {
-        println!("{}", style("All packages are up to date!").green());
+        crate::outln!("{}", style("All packages are up to date!").green());
     } else {
-        println!("{} packages outdated:\n", outdated.len());
+        crate::outln!("{} packages outdated:\n", outdated.len());
         for (name, mirror_ver, latest_ver) in &outdated {
-            println!(
+            crate::outln!(
                 "  {} {} -> {}",
                 style(name).white().bold(),
                 style(mirror_ver).red(),
                 style(latest_ver).green()
             );
         }
-        println!();
-        println!(
+        crate::outln!();
+        crate::outln!(
             "Run '{}' to update",
             style(format!("stout mirror update {}", path.display())).cyan()
         );
@@ -443,16 +443,16 @@ async fn run_update(
         bail!("Invalid mirror: missing manifest.json");
     }
 
-    let mut manifest = MirrorManifest::load(&manifest_path)?;
+    let manifest = MirrorManifest::load(&manifest_path)?;
 
-    println!(
+    crate::outln!(
         "\n{} mirror at {}\n",
         style("Updating").cyan().bold(),
         path.display()
     );
 
     if dry_run {
-        println!("{}", style("DRY RUN - no files will be modified").yellow());
+        crate::outln!("{}", style("DRY RUN - no files will be modified").yellow());
     }
 
     // Load the index to check for updates
@@ -481,7 +481,7 @@ async fn run_update(
                     if latest.version != current_info.version
                         || latest.revision != current_info.revision
                     {
-                        println!(
+                        crate::outln!(
                             "  {} {} -> {}",
                             style(name).white().bold(),
                             style(&current_info.version).red(),
@@ -489,14 +489,12 @@ async fn run_update(
                         );
                         changed.push(name.clone());
                     } else {
-                        if verbose_output() {
-                            println!("  {} is up to date", name);
-                        }
+                        crate::output::detail(format!("  {} is up to date", name));
                         skipped += 1;
                     }
                 }
                 None => {
-                    println!(
+                    crate::outln!(
                         "  {} {} (removed from upstream)",
                         style(name).white().bold(),
                         current_info.version
@@ -512,8 +510,8 @@ async fn run_update(
     }
 
     if dry_run {
-        println!();
-        println!(
+        crate::outln!();
+        crate::outln!(
             "{} Would update {} packages, skip {}",
             style("DRY RUN:").yellow(),
             changed.len(),
@@ -523,8 +521,8 @@ async fn run_update(
     }
 
     if changed.is_empty() {
-        println!();
-        println!(
+        crate::outln!();
+        crate::outln!(
             "{} {} packages updated, {} skipped (nothing to do)",
             style("✓").green(),
             0,
@@ -559,14 +557,13 @@ async fn run_update(
 
     let staged = create_mirror(config, &db).await?;
 
-    let mut updated = 0usize;
+    // Collect the staged entries and merge them into a freshly loaded
+    // manifest under the lock: another `stout mirror update` may have added
+    // packages while this one was downloading.
+    let mut new_entries: Vec<(String, stout_mirror::PackageInfo)> = Vec::new();
     for name in &changed {
         let Some(info) = staged.formulas.packages.get(name).cloned() else {
-            eprintln!(
-                "  {} Could not stage an update for '{}'",
-                style("✗").red(),
-                name
-            );
+            crate::output::warn(format!("Could not stage an update for '{}'", name));
             continue;
         };
 
@@ -577,22 +574,26 @@ async fn run_update(
             copy_mirror_file(&staging, &path, &bottle.path)?;
         }
 
-        manifest.add_formula(name, info);
-        updated += 1;
+        new_entries.push((name.clone(), info));
     }
 
     // Clean up staging regardless of merge outcome.
     let _ = std::fs::remove_dir_all(&staging);
 
+    let _lock = stout_state::StateLock::acquire(&manifest_path)?;
+    let mut manifest = MirrorManifest::load(&manifest_path)?;
+    let updated = new_entries.len();
+    for (name, info) in new_entries {
+        manifest.add_formula(&name, info);
+    }
     manifest.created_at = stout_state::now_rfc3339();
     manifest.total_size = recompute_total_size(&manifest);
 
     let contents = serde_json::to_string_pretty(&manifest)?;
-    let _lock = stout_state::StateLock::acquire(&manifest_path)?;
     stout_state::write_atomic(&manifest_path, contents)?;
 
-    println!();
-    println!(
+    crate::outln!();
+    crate::outln!(
         "{} {} packages updated, {} skipped",
         style("✓").green(),
         updated,
@@ -633,11 +634,6 @@ fn recompute_total_size(manifest: &MirrorManifest) -> u64 {
     total
 }
 
-/// Helper to check if verbose output is enabled
-fn verbose_output() -> bool {
-    std::env::var("STOUT_VERBOSE").is_ok()
-}
-
 async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
     let manifest_path = path.join("manifest.json");
     if !manifest_path.exists() {
@@ -661,7 +657,7 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
 
     let manifest = MirrorManifest::load(&manifest_path)?;
 
-    println!(
+    crate::outln!(
         "\n{} mirror at {} (keeping {} versions)\n",
         style("Pruning").cyan().bold(),
         path.display(),
@@ -669,7 +665,7 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
     );
 
     if dry_run {
-        println!("{}", style("DRY RUN - no files will be removed").yellow());
+        crate::outln!("{}", style("DRY RUN - no files will be removed").yellow());
     }
 
     // Collect all files referenced in the manifest
@@ -740,8 +736,8 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
     }
 
     if orphaned.is_empty() {
-        println!("  {} No orphaned files found", style("✓").green());
-        println!();
+        crate::outln!("  {} No orphaned files found", style("✓").green());
+        crate::outln!();
         return Ok(());
     }
 
@@ -753,22 +749,22 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
         }
     }
 
-    println!(
+    crate::outln!(
         "  Found {} orphaned file{} ({})",
         orphaned.len(),
         if orphaned.len() == 1 { "" } else { "s" },
         humansize::format_size(total_size, BINARY)
     );
-    println!();
+    crate::outln!();
 
     if dry_run {
-        println!(
+        crate::outln!(
             "{} Would remove {} orphaned files:",
             style("DRY RUN:").yellow(),
             orphaned.len()
         );
         for p in &orphaned {
-            println!("    {}", p.display());
+            crate::outln!("    {}", p.display());
         }
     } else {
         let mut removed = 0;
@@ -777,13 +773,11 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
         for p in orphaned {
             match std::fs::remove_file(&p) {
                 Ok(_) => {
-                    if verbose_output() {
-                        println!("  Removed {}", p.display());
-                    }
+                    crate::output::detail(format!("  Removed {}", p.display()));
                     removed += 1;
                 }
                 Err(e) => {
-                    println!(
+                    crate::outln!(
                         "  {} Failed to remove {}: {}",
                         style("✗").red(),
                         p.display(),
@@ -794,11 +788,11 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
             }
         }
 
-        println!();
+        crate::outln!();
         if failed == 0 {
-            println!("{} Removed {} orphaned files", style("✓").green(), removed);
+            crate::outln!("{} Removed {} orphaned files", style("✓").green(), removed);
         } else {
-            println!(
+            crate::outln!(
                 "{} Removed {}, {} failed",
                 style("!").yellow(),
                 removed,
@@ -819,7 +813,7 @@ async fn run_verify(path: PathBuf, packages: Vec<String>) -> Result<()> {
 
     let manifest = MirrorManifest::load(&manifest_path)?;
 
-    println!(
+    crate::outln!(
         "\n{} mirror at {}\n",
         style("Verifying").cyan().bold(),
         path.display()
@@ -835,8 +829,8 @@ async fn run_verify(path: PathBuf, packages: Vec<String>) -> Result<()> {
     let mut verified = 0;
 
     // Check manifest
-    print!("  Checking manifest.json... ");
-    println!("{}", style("✓").green());
+    crate::outprint!("  Checking manifest.json... ");
+    crate::outln!("{}", style("✓").green());
     verified += 1;
 
     // Check formula bottles
@@ -845,25 +839,25 @@ async fn run_verify(path: PathBuf, packages: Vec<String>) -> Result<()> {
             for (platform, bottle) in &info.bottles {
                 let bottle_path = path.join(&bottle.path);
                 if verbose {
-                    print!("  Checking {}/{} bottle... ", name, platform);
+                    crate::outprint!("  Checking {}/{} bottle... ", name, platform);
                 }
 
                 if bottle_path.exists() {
                     // Verify checksum
                     if let Err(e) = verify_file_checksum(&bottle_path, &bottle.sha256) {
                         if verbose {
-                            println!("{} {}", style("✗").red(), e);
+                            crate::outln!("{} {}", style("✗").red(), e);
                         }
                         errors += 1;
                     } else {
                         if verbose {
-                            println!("{}", style("✓").green());
+                            crate::outln!("{}", style("✓").green());
                         }
                         verified += 1;
                     }
                 } else {
                     if verbose {
-                        println!("{}", style("✗ missing").red());
+                        crate::outln!("{}", style("✗ missing").red());
                     }
                     errors += 1;
                 }
@@ -871,18 +865,18 @@ async fn run_verify(path: PathBuf, packages: Vec<String>) -> Result<()> {
         }
     }
 
-    println!();
+    crate::outln!();
     if errors == 0 {
-        println!("{} {} files verified", style("✓").green(), verified);
+        crate::outln!("{} {} files verified", style("✓").green(), verified);
     } else {
-        println!(
+        crate::outln!(
             "{} {} files verified, {} errors",
             style("!").yellow(),
             verified,
             errors
         );
     }
-    println!();
+    crate::outln!();
 
     if errors > 0 {
         bail!("Mirror verification failed with {} errors", errors);

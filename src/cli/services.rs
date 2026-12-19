@@ -214,7 +214,7 @@ async fn stop_service(name: &str) -> Result<()> {
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                eprintln!("{} {}", style("Warning:").yellow(), stderr);
+                crate::output::warn(stderr.trim());
             }
         }
 
@@ -283,7 +283,7 @@ async fn run_service(name: &str) -> Result<()> {
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                eprintln!("{} {}", style("Warning:").yellow(), stderr.trim());
+                crate::output::warn(stderr.trim());
             }
         }
 
@@ -395,20 +395,18 @@ pub fn stop_package_service(name: &str, install_path: &std::path::Path) -> bool 
                 Ok(o) if o.status.success() => stopped_any = true,
                 Ok(o) => {
                     let stderr = String::from_utf8_lossy(&o.stderr);
-                    eprintln!("  {} {}", style("Warning:").yellow(), stderr.trim());
+                    crate::output::warn(stderr.trim());
                 }
                 Err(e) => {
-                    eprintln!(
-                        "  {} Failed to stop service for {}: {}",
-                        style("Warning:").yellow(),
-                        name,
-                        e
-                    );
+                    crate::output::warn(format!(
+                        "Failed to stop service for {}: {}",
+                        name, e
+                    ));
                 }
             }
         }
         if stopped_any {
-            println!("  {} Stopped service for {}", style("✓").green(), name);
+            crate::outln!("  {} Stopped service for {}", style("✓").green(), name);
         }
         stopped_any
     }

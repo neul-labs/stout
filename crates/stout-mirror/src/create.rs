@@ -415,10 +415,11 @@ async fn download_cask_artifact(
     })?;
     let size = download_and_verify(client, url, sha, &dest).await?;
 
-    let sha256 = fsutil::sha256_file(&dest)?;
+    // `download_and_verify` already hashed the streamed bytes and compared
+    // them to `sha`; re-reading the finished file would hash it twice.
     Ok(Some(ArtifactInfo {
         path: rel_path,
-        sha256,
+        sha256: sha.to_string(),
         size,
     }))
 }

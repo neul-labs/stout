@@ -62,7 +62,7 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
 
     let mut lockfile = Lockfile::new();
 
-    println!("{}...", style("Generating lockfile").cyan());
+    crate::outln!("{}...", style("Generating lockfile").cyan());
 
     for name in installed.names() {
         let pkg = installed
@@ -87,14 +87,13 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
                     formula.version == installed_version && formula.revision == installed_revision;
 
                 if !matches_installed {
-                    eprintln!(
-                        "  {} '{}' is installed at {} but the index has {}; \
+                    crate::output::warn(format!(
+                        "'{}' is installed at {} but the index has {}; \
                          recording the installed version without an artifact",
-                        style("!").yellow(),
                         name,
                         stout_state::version_string(&installed_version, installed_revision),
                         stout_state::version_string(&formula.version, formula.revision)
-                    );
+                    ));
                     LockedPackage {
                         version: installed_version,
                         revision: installed_revision,
@@ -122,11 +121,10 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
                         dependencies,
                     )
                 } else {
-                    eprintln!(
-                        "  {} No bottle or source URL for '{}'; recording version only",
-                        style("!").yellow(),
+                    crate::output::warn(format!(
+                        "No bottle or source URL for '{}'; recording version only",
                         name
-                    );
+                    ));
                     LockedPackage {
                         version: installed_version,
                         revision: installed_revision,
@@ -140,12 +138,10 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
                 }
             }
             Err(e) => {
-                eprintln!(
-                    "  {} Could not fetch formula data for '{}': {}",
-                    style("!").yellow(),
-                    name,
-                    e
-                );
+                crate::output::warn(format!(
+                    "Could not fetch formula data for '{}': {}",
+                    name, e
+                ));
                 LockedPackage {
                     version: installed_version,
                     revision: installed_revision,
@@ -169,12 +165,12 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
     // serialised path as an incremental update would.
     let lockfile = Lockfile::update(&output_path, |state| *state = lockfile)?;
 
-    println!(
+    crate::outln!(
         "\n{} Generated lockfile with {} packages",
         style("✓").green(),
         lockfile.packages.len()
     );
-    println!("  {}: {}", style("Output").dim(), output_path.display());
+    crate::outln!("  {}: {}", style("Output").dim(), output_path.display());
 
     Ok(())
 }
@@ -185,7 +181,7 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
     let lockfile = Lockfile::load(&lockfile_path)
         .context(format!("Failed to load lockfile from {:?}", lockfile_path))?;
 
-    println!(
+    crate::outln!(
         "{}...",
         style(format!(
             "Installing from lockfile ({})",
@@ -195,7 +191,7 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
     );
 
     if !lockfile.matches_platform() {
-        println!(
+        crate::outln!(
             "\n{} Lockfile was created for {}, current platform is {}-{}",
             style("warning:").yellow(),
             lockfile.platform,
@@ -204,7 +200,7 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
         );
     }
 
-    println!("\n{} packages to install:\n", lockfile.packages.len());
+    crate::outln!("\n{} packages to install:\n", lockfile.packages.len());
 
     for (name, pkg) in &lockfile.packages {
         let source = if pkg.built_from_source {
@@ -212,7 +208,7 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
         } else {
             "(bottle)"
         };
-        println!(
+        crate::outln!(
             "  {} {} {} {}",
             style("•").dim(),
             name,
@@ -245,7 +241,7 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
             .as_deref()
             == Some(locked.as_str())
         {
-            println!(
+            crate::outln!(
                 "  {} {} {} {}",
                 style("✓").green(),
                 name,
@@ -288,7 +284,7 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
 
     // Reinstall the exact bottles recorded in the lockfile.
     if !locked_specs.is_empty() {
-        println!(
+        crate::outln!(
             "\n{} {} exact-version bottles...",
             style("Downloading").cyan(),
             locked_specs.len()
@@ -343,7 +339,7 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
             PackageHistory::update(&paths, |history| {
                 history.record_install(name, &pkg.version, pkg.revision);
             })?;
-            println!(
+            crate::outln!(
                 "  {} {} {}",
                 style("✓").green(),
                 name,
@@ -354,9 +350,9 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
 
     if to_install.is_empty() && locked_meta.is_empty() {
         if skipped == 0 {
-            println!("\n{}", style("Lockfile contains no packages.").yellow());
+            crate::outln!("\n{}", style("Lockfile contains no packages.").yellow());
         } else {
-            println!(
+            crate::outln!(
                 "\n{} All locked packages are already installed.",
                 style("✓").green()
             );
@@ -365,7 +361,7 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
     }
 
     if !to_install.is_empty() {
-        println!("\n{}...", style("Installing locked packages").cyan());
+        crate::outln!("\n{}...", style("Installing locked packages").cyan());
         crate::cli::install::run(crate::cli::install::Args::batch(to_install, false, false))
             .await?;
     }
@@ -379,14 +375,14 @@ async fn show_lockfile(file: Option<PathBuf>) -> Result<()> {
     let lockfile = Lockfile::load(&lockfile_path)
         .context(format!("Failed to load lockfile from {:?}", lockfile_path))?;
 
-    println!("\n{}", style("Lockfile contents").cyan());
-    println!("  {}: {}", style("Version").dim(), lockfile.version);
-    println!("  {}: {}", style("Platform").dim(), lockfile.platform);
-    println!("  {}: {}", style("Created").dim(), lockfile.created_at);
-    println!("  {}: {}", style("Packages").dim(), lockfile.packages.len());
+    crate::outln!("\n{}", style("Lockfile contents").cyan());
+    crate::outln!("  {}: {}", style("Version").dim(), lockfile.version);
+    crate::outln!("  {}: {}", style("Platform").dim(), lockfile.platform);
+    crate::outln!("  {}: {}", style("Created").dim(), lockfile.created_at);
+    crate::outln!("  {}: {}", style("Packages").dim(), lockfile.packages.len());
 
     if !lockfile.packages.is_empty() {
-        println!("\n{}:\n", style("Packages").cyan());
+        crate::outln!("\n{}:\n", style("Packages").cyan());
 
         for (name, pkg) in &lockfile.packages {
             let source = if pkg.built_from_source {
@@ -394,7 +390,7 @@ async fn show_lockfile(file: Option<PathBuf>) -> Result<()> {
             } else {
                 "bottle"
             };
-            println!(
+            crate::outln!(
                 "  {} {} ({}, rev {})",
                 style(name).green(),
                 style(&pkg.version).dim(),
@@ -403,7 +399,7 @@ async fn show_lockfile(file: Option<PathBuf>) -> Result<()> {
             );
 
             if !pkg.dependencies.is_empty() {
-                println!(
+                crate::outln!(
                     "    {}: {}",
                     style("deps").dim(),
                     pkg.dependencies.join(", ")
@@ -412,7 +408,7 @@ async fn show_lockfile(file: Option<PathBuf>) -> Result<()> {
         }
     }
 
-    println!();
+    crate::outln!();
     Ok(())
 }
 

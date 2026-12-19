@@ -90,8 +90,18 @@ impl SourceBuilder {
         Ok(())
     }
 
-    /// Build the formula from source
+    /// Build the formula from source.
     pub async fn build(&self) -> Result<BuildResult> {
+        let archive_path = self.prepare().await?;
+        self.build_from_archive(&archive_path)
+    }
+
+    /// Prepare a clean work directory and download the source archive.
+    ///
+    /// Separate from [`Self::build_from_archive`] so callers can download on
+    /// the async runtime and run the (long, synchronous) extraction/build on a
+    /// blocking thread.
+    pub async fn prepare(&self) -> Result<PathBuf> {
         self.validate_config()?;
         info!(
             "Building {} {} from source",
@@ -111,15 +121,16 @@ impl SourceBuilder {
         }
         std::fs::create_dir_all(&self.work_dir)?;
 
-        // Download source
-        let archive_path = self.download_source().await?;
+        self.download_source().await
+    }
 
-        // Extract source
-        let source_dir = self.extract_source(&archive_path)?;
-
-        // Build
+    /// Extract and build from an archive previously returned by [`Self::prepare`].
+    ///
+    /// This is entirely synchronous (tar extraction plus configure/make/cmake)
+    /// and must not be called directly on a tokio worker.
+    pub fn build_from_archive(&self, archive_path: &Path) -> Result<BuildResult> {
+        let source_dir = self.extract_source(archive_path)?;
         let install_path = self.run_build(&source_dir)?;
-
         Ok(BuildResult { install_path })
     }
 
@@ -981,6 +992,11 @@ impl HeadBuilder {
 
     /// Build from HEAD git repository
     pub async fn build(&self) -> Result<HeadBuildResult> {
+        self.build_blocking()
+    }
+
+    /// Synchronous clone-and-build. Callers must run this on a blocking thread.
+    pub fn build_blocking(&self) -> Result<HeadBuildResult> {
         if !crate::extract::is_safe_component(&self.config.name) {
             return Err(Error::InvalidName(self.config.name.clone()));
         }

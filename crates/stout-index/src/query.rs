@@ -33,7 +33,7 @@ impl<'a> Query<'a> {
         if fts_query.is_empty() {
             return Ok(Vec::new());
         }
-        self.db.search(&fts_query, limit)
+        self.db.search_fts(&fts_query, limit)
     }
 
     /// List all formulas

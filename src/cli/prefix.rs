@@ -336,13 +336,18 @@ fn prefixes_file() -> Result<PathBuf> {
     Ok(paths.stout_dir.join("prefixes.txt"))
 }
 
-fn register_prefix(path: &std::path::Path) -> Result<()> {
+/// Read-modify-write the prefix registry under its lock and atomically.
+///
+/// Concurrent `stout prefix create/delete` runs must not lose registrations,
+/// and a crash mid-write must not truncate prefixes.txt.
+fn update_prefix_registry(mutate: impl FnOnce(&mut Vec<PathBuf>)) -> Result<()> {
     let file_path = prefixes_file()?;
-    let mut prefixes = list_prefixes()?;
-
-    if !prefixes.contains(&path.to_path_buf()) {
-        prefixes.push(path.to_path_buf());
+    if let Some(parent) = file_path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
+    let _lock = stout_state::StateLock::acquire(&file_path)?;
+    let mut prefixes = list_prefixes()?;
+    mutate(&mut prefixes);
 
     let content: String = prefixes
         .iter()
@@ -350,24 +355,20 @@ fn register_prefix(path: &std::path::Path) -> Result<()> {
         .collect::<Vec<_>>()
         .join("\n");
 
-    std::fs::write(file_path, content)?;
+    stout_state::write_atomic(&file_path, content.as_bytes())?;
     Ok(())
 }
 
+fn register_prefix(path: &std::path::Path) -> Result<()> {
+    update_prefix_registry(|prefixes| {
+        if !prefixes.contains(&path.to_path_buf()) {
+            prefixes.push(path.to_path_buf());
+        }
+    })
+}
+
 fn unregister_prefix(path: &std::path::Path) -> Result<()> {
-    let file_path = prefixes_file()?;
-    let prefixes = list_prefixes()?;
-
-    let filtered: Vec<_> = prefixes.into_iter().filter(|p| p != path).collect();
-
-    let content: String = filtered
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    std::fs::write(file_path, content)?;
-    Ok(())
+    update_prefix_registry(|prefixes| prefixes.retain(|p| p != path))
 }
 
 fn list_prefixes() -> Result<Vec<PathBuf>> {

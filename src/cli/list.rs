@@ -162,7 +162,7 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
         if args.cask {
             return Ok(()); // Skip silently when only showing casks
         }
-        println!("\n{}", style("No packages installed.").dim());
+        crate::outln!("\n{}", style("No packages installed.").dim());
         return Ok(());
     }
 
@@ -170,12 +170,12 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
 
     if packages.is_empty() {
         if !args.cask {
-            println!("\n{}", style("No packages match the filter.").dim());
+            crate::outln!("\n{}", style("No packages match the filter.").dim());
         }
         return Ok(());
     }
 
-    println!(
+    crate::outln!(
         "\n{} ({}):\n",
         style("Installed formulas").cyan(),
         packages.len()
@@ -197,7 +197,7 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
 
     // Print header
     if !args.versions && !args.paths {
-        println!(
+        crate::outln!(
             "  {:<name_w$}  {:<ver_w$}  {:<src_w$}  {}",
             style("Name").dim(),
             style("Version").dim(),
@@ -207,7 +207,7 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
             ver_w = max_ver,
             src_w = max_source,
         );
-        println!(
+        crate::outln!(
             "  {}",
             style("─".repeat(max_name + max_ver + max_source + 30)).dim(),
         );
@@ -219,17 +219,17 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
                 name,
                 &stout_state::version_string(&pkg.version, pkg.revision),
             );
-            println!(
+            crate::outln!(
                 "  {:<width$}  {}",
                 style(name).green(),
                 path.display(),
                 width = max_name
             );
         } else if args.versions {
-            println!("  {} {}", style(name).green(), style(&pkg.version).dim());
+            crate::outln!("  {} {}", style(name).green(), style(&pkg.version).dim());
         } else {
             let req_marker = if pkg.requested { "" } else { " (dep)" };
-            println!(
+            crate::outln!(
                 "  {:<name_w$}  {:<ver_w$}  {:<src_w$}  {}{}",
                 style(name).green(),
                 style(&pkg.version).dim(),
@@ -266,7 +266,7 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
             parts.push(format!("{} unknown", unknown_count));
         }
 
-        println!(
+        crate::outln!(
             "\n{}: {} packages ({})",
             style("Total").dim(),
             packages.len(),
@@ -274,7 +274,7 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
         );
     }
 
-    println!();
+    crate::outln!();
     Ok(())
 }
 
@@ -285,14 +285,14 @@ fn list_casks(args: &Args, paths: &Paths) -> Result<()> {
         if args.formula {
             return Ok(()); // Skip silently when only showing formulas
         }
-        println!("\n{}", style("No casks installed.").dim());
+        crate::outln!("\n{}", style("No casks installed.").dim());
         return Ok(());
     }
 
     let mut casks: Vec<_> = installed_casks.iter().collect();
     casks.sort_by(|a, b| a.0.cmp(b.0));
 
-    println!(
+    crate::outln!(
         "\n{} ({}):\n",
         style("Installed casks").magenta(),
         casks.len()
@@ -302,13 +302,13 @@ fn list_casks(args: &Args, paths: &Paths) -> Result<()> {
 
     for (token, cask) in &casks {
         if args.versions {
-            println!(
+            crate::outln!(
                 "  {} {}",
                 style(token).magenta(),
                 style(&cask.version).dim()
             );
         } else {
-            println!(
+            crate::outln!(
                 "  {:<name_w$}  {}  {}",
                 style(token).magenta(),
                 style(&cask.version).dim(),
@@ -318,8 +318,8 @@ fn list_casks(args: &Args, paths: &Paths) -> Result<()> {
         }
     }
 
-    println!("\n{}: {} casks", style("Total").dim(), casks.len());
+    crate::outln!("\n{}: {} casks", style("Total").dim(), casks.len());
 
-    println!();
+    crate::outln!();
     Ok(())
 }

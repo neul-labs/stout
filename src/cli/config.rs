@@ -17,63 +17,63 @@ pub async fn run(_args: Args) -> Result<()> {
 
     let CliContext { paths, config } = CliContext::load()?;
 
-    println!("{}", style("STOUT_VERSION").green().bold());
-    println!("  {}", env!("CARGO_PKG_VERSION"));
+    crate::outln!("{}", style("STOUT_VERSION").green().bold());
+    crate::outln!("  {}", env!("CARGO_PKG_VERSION"));
 
-    println!("\n{}", style("ORIGIN").green().bold());
-    println!("  https://github.com/neul-labs/stout");
+    crate::outln!("\n{}", style("ORIGIN").green().bold());
+    crate::outln!("  https://github.com/neul-labs/stout");
 
-    println!("\n{}", style("HOMEBREW_PREFIX").green().bold());
-    println!("  {}", paths.prefix.display());
+    crate::outln!("\n{}", style("HOMEBREW_PREFIX").green().bold());
+    crate::outln!("  {}", paths.prefix.display());
 
-    println!("\n{}", style("HOMEBREW_CELLAR").green().bold());
-    println!("  {}", paths.cellar.display());
+    crate::outln!("\n{}", style("HOMEBREW_CELLAR").green().bold());
+    crate::outln!("  {}", paths.cellar.display());
 
-    println!("\n{}", style("STOUT_DIR").green().bold());
-    println!("  {}", paths.stout_dir.display());
+    crate::outln!("\n{}", style("STOUT_DIR").green().bold());
+    crate::outln!("  {}", paths.stout_dir.display());
 
-    println!("\n{}", style("STOUT_CACHE").green().bold());
-    println!("  {}", paths.stout_dir.join("downloads").display());
+    crate::outln!("\n{}", style("STOUT_CACHE").green().bold());
+    crate::outln!("  {}", paths.stout_dir.join("downloads").display());
 
-    println!("\n{}", style("INDEX_URL").green().bold());
-    println!("  {}", config.index.base_url);
+    crate::outln!("\n{}", style("INDEX_URL").green().bold());
+    crate::outln!("  {}", config.index.base_url);
 
-    println!("\n{}", style("CONFIG_FILE").green().bold());
-    println!("  {}", paths.config_file().display());
+    crate::outln!("\n{}", style("CONFIG_FILE").green().bold());
+    crate::outln!("  {}", paths.config_file().display());
 
-    println!("\n{}", style("INSTALLED_FILE").green().bold());
-    println!("  {}", paths.installed_file().display());
+    crate::outln!("\n{}", style("INSTALLED_FILE").green().bold());
+    crate::outln!("  {}", paths.installed_file().display());
 
-    println!("\n{}", style("INDEX_DB").green().bold());
-    println!("  {}", paths.index_db().display());
+    crate::outln!("\n{}", style("INDEX_DB").green().bold());
+    crate::outln!("  {}", paths.index_db().display());
 
     // System info
-    println!("\n{}", style("CPU").green().bold());
-    println!("  {}", std::env::consts::ARCH);
+    crate::outln!("\n{}", style("CPU").green().bold());
+    crate::outln!("  {}", std::env::consts::ARCH);
 
-    println!("\n{}", style("OS").green().bold());
-    println!("  {}", std::env::consts::OS);
+    crate::outln!("\n{}", style("OS").green().bold());
+    crate::outln!("  {}", std::env::consts::OS);
 
     #[cfg(target_os = "macos")]
     {
-        println!("\n{}", style("MACOS_VERSION").green().bold());
+        crate::outln!("\n{}", style("MACOS_VERSION").green().bold());
         if let Ok(output) = std::process::Command::new("sw_vers")
             .args(["-productVersion"])
             .output()
         {
             let version = String::from_utf8_lossy(&output.stdout);
-            println!("  {}", version.trim());
+            crate::outln!("  {}", version.trim());
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        println!("\n{}", style("LINUX_DISTRO").green().bold());
+        crate::outln!("\n{}", style("LINUX_DISTRO").green().bold());
         if let Ok(content) = std::fs::read_to_string("/etc/os-release") {
             for line in content.lines() {
                 if line.starts_with("PRETTY_NAME=") {
                     let name = line.trim_start_matches("PRETTY_NAME=").trim_matches('"');
-                    println!("  {}", name);
+                    crate::outln!("  {}", name);
                     break;
                 }
             }
@@ -81,33 +81,33 @@ pub async fn run(_args: Args) -> Result<()> {
     }
 
     // Rust info
-    println!("\n{}", style("MINIMUM_RUST_VERSION").green().bold());
-    println!("  {}", rustc_version());
+    crate::outln!("\n{}", style("MINIMUM_RUST_VERSION").green().bold());
+    crate::outln!("  {}", rustc_version());
 
     // Security info
-    println!("\n{}", style("SECURITY").green().bold());
+    crate::outln!("\n{}", style("SECURITY").green().bold());
     let sig_status = if config.security.require_signature {
         style("Signatures required").green()
     } else {
         style("Signatures optional").yellow()
     };
-    println!("  {}", sig_status);
+    crate::outln!("  {}", sig_status);
 
     if config.security.allow_unsigned {
-        println!(
+        crate::outln!(
             "  {} {}",
             style("⚠").yellow(),
             style("Unsigned indexes allowed").yellow()
         );
     } else {
-        println!("  {} Unsigned indexes blocked", style("✓").green());
+        crate::outln!("  {} Unsigned indexes blocked", style("✓").green());
     }
 
     let max_age_days = config.security.max_signature_age / (24 * 60 * 60);
-    println!("  Max signature age: {} days", max_age_days);
+    crate::outln!("  Max signature age: {} days", max_age_days);
 
     if !config.security.additional_trusted_keys.is_empty() {
-        println!(
+        crate::outln!(
             "  {} additional trusted keys configured",
             config.security.additional_trusted_keys.len()
         );

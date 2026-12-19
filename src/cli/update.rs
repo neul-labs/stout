@@ -33,11 +33,8 @@ pub async fn run(args: Args) -> Result<()> {
                  (intended for local testing only)."
             );
         }
-        eprintln!(
-            "{}",
-            style("WARNING: Running without signature verification (STOUT_ALLOW_INSECURE_INDEX) — the index is UNTRUSTED")
-                .red()
-                .bold()
+        crate::output::report_error(
+            "Running without signature verification (STOUT_ALLOW_INSECURE_INDEX) — the index is UNTRUSTED",
         );
     }
 
@@ -77,7 +74,7 @@ pub async fn run(args: Args) -> Result<()> {
         spinner.finish_and_clear();
 
         // Show result
-        println!(
+        crate::outln!(
             "\n{} to {} ({} formulas)",
             style("Updated").green().bold(),
             style(&manifest.version).cyan(),
@@ -92,7 +89,7 @@ pub async fn run(args: Args) -> Result<()> {
                 .as_secs();
             let age_hours = (now.saturating_sub(signed_at)) / 3600;
             if manifest.signature.is_some() {
-                println!(
+                crate::outln!(
                     "{} {}",
                     style("✓ Signature verified").green(),
                     style(format!("(signed {}h ago)", age_hours)).dim()
@@ -107,7 +104,7 @@ pub async fn run(args: Args) -> Result<()> {
         let db = existing_db?;
         let version = db.version()?.unwrap_or_else(|| "unknown".to_string());
         let count = db.formula_count().unwrap_or(0);
-        println!(
+        crate::outln!(
             "\n{} {} ({} formulas)",
             style("Up to date").green().bold(),
             style(&version).cyan(),
@@ -117,21 +114,21 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Run Homebrew sync if configured
     if config.sync.sync_on_update {
-        println!("\n{}...", style("Syncing with Homebrew").cyan());
+        crate::outln!("\n{}...", style("Syncing with Homebrew").cyan());
         match super::sync::run_auto_sync(&paths).await {
             Ok(0) => {
-                println!("  {}", style("State is in sync with Homebrew.").dim());
+                crate::outln!("  {}", style("State is in sync with Homebrew.").dim());
             }
             Ok(n) => {
-                println!("  {} Synced {} changes", style("✓").green(), n);
+                crate::outln!("  {} Synced {} changes", style("✓").green(), n);
             }
             Err(e) => {
-                eprintln!("  {} Homebrew sync failed: {}", style("⚠").yellow(), e);
+                crate::output::warn(format!("Homebrew sync failed: {}", e));
             }
         }
     }
 
-    println!(
+    crate::outln!(
         "\n{}",
         style("Run 'stout search <query>' to find packages").dim()
     );

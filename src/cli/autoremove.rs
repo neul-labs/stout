@@ -108,7 +108,7 @@ pub async fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
-    println!();
+    crate::outln!();
 
     // Remove orphaned packages
     let mut removed_count = 0;

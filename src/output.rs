@@ -120,6 +120,38 @@ macro_rules! errln {
     }};
 }
 
+/// Ask a yes/no question on an interactive terminal.
+///
+/// Returns `Ok(None)` when stdin is not a TTY (callers decide whether that is
+/// an error or a no-op), `Some(default)` on an empty line, and the user's
+/// answer otherwise. EOF is treated as "no" so a closed stdin can never be
+/// mistaken for consent.
+pub fn confirm(prompt: &str, default_yes: bool) -> std::io::Result<Option<bool>> {
+    if !is_interactive() {
+        return Ok(None);
+    }
+    let suffix = if default_yes { "[Y/n]" } else { "[y/N]" };
+    eprint!("{} {} ", style(prompt).bold(), style(suffix).dim());
+    std::io::Write::flush(&mut std::io::stdout())?;
+
+    let mut input = String::new();
+    loop {
+        input.clear();
+        if std::io::stdin().read_line(&mut input)? == 0 {
+            return Ok(Some(false));
+        }
+        match input.trim().to_lowercase().as_str() {
+            "" => return Ok(Some(default_yes)),
+            "y" | "yes" => return Ok(Some(true)),
+            "n" | "no" => return Ok(Some(false)),
+            _ => {
+                eprint!("Please answer y or n: ");
+                std::io::Write::flush(&mut std::io::stdout())?;
+            }
+        }
+    }
+}
+
 /// Check if stdin is a TTY (interactive terminal).
 pub fn is_interactive() -> bool {
     use std::io::IsTerminal;
@@ -129,6 +161,33 @@ pub fn is_interactive() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_output_uses_quiet_aware_macros() {
+        // `--quiet` only works if commands print through outln!/outprint!.
+        // Raw println! is allowed only for machine-readable JSON.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/cli");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for (idx, line) in source.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if line.contains("println!") && !line.contains("json") {
+                    panic!(
+                        "{}:{} uses raw println! instead of crate::outln!",
+                        path.display(),
+                        idx + 1
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn truncate_chars_handles_multibyte() {

@@ -17,11 +17,7 @@ use std::collections::{HashMap, HashSet};
 /// Architecture-specific values are resolved for the current machine arch.
 /// `on_arm`/`on_intel` blocks override the top-level declarations.
 pub fn parse_ruby_cask(content: &str, tap: &str, token: &str) -> Result<Cask> {
-    let current_arch = if cfg!(target_arch = "aarch64") {
-        "arm"
-    } else {
-        "intel"
-    };
+    let current_arch = stout_util::Arch::current().as_ruby();
 
     // Build url_specs for both architectures so callers that resolve per-arch
     // URLs directly get the right one.
@@ -32,7 +28,11 @@ pub fn parse_ruby_cask(content: &str, tap: &str, token: &str) -> Result<Cask> {
         let arch_value = arch_value_for(content, arch);
         if let Some(url) = extract_cask_url(&eff, &version, &arch_value, token) {
             let sha256 = extract_cask_sha256(&eff, arch)?;
-            let key = if arch == "arm" { "arm64" } else { "intel" };
+            let key = if arch == stout_util::Arch::Arm64.as_ruby() {
+                stout_util::Arch::Arm64.as_index()
+            } else {
+                stout_util::Arch::X86_64.as_index()
+            };
             url_specs.insert(
                 key.to_string(),
                 UrlSpec {
@@ -235,10 +235,10 @@ fn arch_value_for(content: &str, arch: &str) -> String {
             return value;
         }
     }
-    if arch == "arm" {
-        "arm64".to_string()
+    if arch == stout_util::Arch::Arm64.as_ruby() {
+        stout_util::Arch::Arm64.as_cask_url().to_string()
     } else {
-        "x64".to_string()
+        stout_util::Arch::X86_64.as_cask_url().to_string()
     }
 }
 
