@@ -100,10 +100,11 @@ impl DependencyGraph {
 
         // Check for cycles
         if result.len() != self.nodes.len() {
+            let visited: HashSet<&str> = result.iter().map(String::as_str).collect();
             let remaining: Vec<_> = self
                 .nodes
                 .iter()
-                .filter(|n| !result.contains(n))
+                .filter(|n| !visited.contains(n.as_str()))
                 .cloned()
                 .collect();
             return Err(Error::CycleDetected(remaining.join(", ")));

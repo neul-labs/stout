@@ -10,9 +10,9 @@ use std::path::Path;
 use stout_cask::InstalledCasks;
 use stout_fetch::DownloadCache;
 use stout_install::cellar::scan_cellar_package;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::{version_string, InstalledPackages, Paths};
 
-use crate::cli::upgrade::version_string;
+use crate::cli::util::format_bytes;
 
 /// Default cleanup age in days (same as Homebrew's HOMEBREW_CLEANUP_MAX_AGE_DAYS)
 const DEFAULT_CLEANUP_DAYS: u64 = 120;
@@ -113,7 +113,7 @@ pub async fn run(args: Args) -> Result<()> {
         }
 
         // Remove old versions from Cellar (always done by brew cleanup)
-        let freed = scrub_old_versions(&paths, &args.formulas, args.dry_run)?;
+        let freed = scrub_old_versions(&paths, &installed, &args.formulas, args.dry_run)?;
         total_freed += freed.0;
         items_removed += freed.1;
 
@@ -427,8 +427,12 @@ fn clean_json_cache(paths: &Paths, dry_run: bool) -> Result<(u64, usize)> {
 /// determined, nothing is removed. This prevents a missing state entry from
 /// causing every version of a package to be deleted.
 /// If formulas is non-empty, only clean those specific packages.
-fn scrub_old_versions(paths: &Paths, formulas: &[String], dry_run: bool) -> Result<(u64, usize)> {
-    let installed = InstalledPackages::load(paths)?;
+fn scrub_old_versions(
+    paths: &Paths,
+    installed: &InstalledPackages,
+    formulas: &[String],
+    dry_run: bool,
+) -> Result<(u64, usize)> {
     let mut total_size = 0u64;
     let mut count = 0usize;
 
@@ -505,7 +509,7 @@ fn scrub_old_versions(paths: &Paths, formulas: &[String], dry_run: bool) -> Resu
                     format_bytes(size)
                 );
             } else {
-                std::fs::remove_dir_all(version_entry.path())?;
+                stout_install::remove_package(&paths.cellar, &pkg_name, &version)?;
                 println!(
                     "  {} Removed old version: {}/{} ({})",
                     style("✓").green(),
@@ -607,17 +611,23 @@ fn clean_directory(dir: &Path, dry_run: bool) -> Result<(u64, usize)> {
 
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        let metadata = entry.metadata()?;
+        let file_type = entry.file_type()?;
 
-        if metadata.is_file() {
-            let size = metadata.len();
+        // Skip symlinks: following them could escape the cache directory and
+        // delete (or count) files outside of it.
+        if file_type.is_symlink() {
+            continue;
+        }
+
+        if file_type.is_file() {
+            let size = entry.metadata()?.len();
             total_size += size;
             count += 1;
 
             if !dry_run {
                 std::fs::remove_file(entry.path())?;
             }
-        } else if metadata.is_dir() {
+        } else if file_type.is_dir() {
             let result = clean_directory(&entry.path(), dry_run)?;
             total_size += result.0;
             count += result.1;
@@ -635,39 +645,32 @@ fn clean_directory(dir: &Path, dry_run: bool) -> Result<(u64, usize)> {
 fn dir_size(path: &Path) -> Result<u64> {
     let mut total = 0u64;
 
-    if path.is_file() {
-        return Ok(std::fs::metadata(path)?.len());
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(0);
+    }
+    if meta.is_file() {
+        return Ok(meta.len());
     }
 
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
-        let metadata = entry.metadata()?;
+        let file_type = entry.file_type()?;
 
-        if metadata.is_file() {
-            total += metadata.len();
-        } else if metadata.is_dir() {
+        // Skip symlinks so we never count (or later delete) files outside the
+        // directory tree.
+        if file_type.is_symlink() {
+            continue;
+        }
+
+        if file_type.is_file() {
+            total += entry.metadata()?.len();
+        } else if file_type.is_dir() {
             total += dir_size(&entry.path())?;
         }
     }
 
     Ok(total)
-}
-
-/// Format bytes as human-readable string
-fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-
-    if bytes >= GB {
-        format!("{:.2} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.2} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.2} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{} bytes", bytes)
-    }
 }
 
 #[cfg(test)]
@@ -713,7 +716,8 @@ mod tests {
         std::fs::create_dir_all(pkg.join("1.0")).unwrap();
         std::fs::create_dir_all(pkg.join("2.0")).unwrap();
 
-        let (freed, count) = scrub_old_versions(paths, &[], false).unwrap();
+        let installed = InstalledPackages::default();
+        let (freed, count) = scrub_old_versions(paths, &installed, &[], false).unwrap();
 
         assert_eq!(count, 0);
         assert_eq!(freed, 0);
@@ -733,7 +737,7 @@ mod tests {
         installed.add("foo", "2.0", 0, true);
         installed.save(paths).unwrap();
 
-        let (_freed, count) = scrub_old_versions(paths, &[], false).unwrap();
+        let (_freed, count) = scrub_old_versions(paths, &installed, &[], false).unwrap();
 
         assert_eq!(count, 1);
         assert!(!pkg.join("1.0").exists());
@@ -758,7 +762,7 @@ mod tests {
         installed.add("foo", "1.0", 0, true);
         installed.save(paths).unwrap();
 
-        let (_freed, count) = scrub_old_versions(paths, &[], false).unwrap();
+        let (_freed, count) = scrub_old_versions(paths, &installed, &[], false).unwrap();
 
         assert_eq!(count, 0);
         assert!(pkg.join("1.0").exists());
@@ -775,7 +779,9 @@ mod tests {
         std::fs::create_dir_all(pkg.join("1.0")).unwrap();
         std::fs::create_dir_all(pkg.join("2.0")).unwrap();
 
-        let (_freed, count) = scrub_old_versions(paths, &["foo".to_string()], false).unwrap();
+        let installed = InstalledPackages::default();
+        let (_freed, count) =
+            scrub_old_versions(paths, &installed, &["foo".to_string()], false).unwrap();
 
         assert_eq!(count, 1);
         assert!(!pkg.join("1.0").exists());
@@ -795,7 +801,7 @@ mod tests {
         installed.add("foo", "2.0", 0, true);
         installed.save(paths).unwrap();
 
-        let (_freed, count) = scrub_old_versions(paths, &[], true).unwrap();
+        let (_freed, count) = scrub_old_versions(paths, &installed, &[], true).unwrap();
 
         assert_eq!(count, 1);
         assert!(pkg.join("1.0").exists());

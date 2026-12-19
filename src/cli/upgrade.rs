@@ -14,8 +14,12 @@ use stout_install::{
     extract_bottle, link_package, relocate_bottle, remove_package, scan_cellar_package,
     unlink_package, write_receipt, InstallReceipt, RuntimeDependency,
 };
-use stout_state::{Config, InstalledPackages, Paths};
+use stout_state::{
+    split_version_revision, version_string, Config, InstalledPackages, Paths,
+};
 use tracing::{debug, warn};
+
+use crate::cli::util::get_remote_head_sha;
 
 // 5-minute timeout per cask install (covers large app bundles like Handbrake/Raycast)
 const CASK_INSTALL_TIMEOUT_SECS: u64 = 300;
@@ -138,8 +142,8 @@ pub async fn run(args: Args) -> Result<()> {
             if pkg.pinned && args.formulas.is_empty() {
                 // Check if there's actually an update available before reporting
                 if let Some(info) = db.get_formula(&name)? {
-                    let installed_ver = effective_version(&pkg.version, pkg.revision);
-                    let index_ver = effective_version(&info.version, info.revision);
+                    let installed_ver = version_string(&pkg.version, pkg.revision);
+                    let index_ver = version_string(&info.version, info.revision);
                     if compare_versions(&installed_ver, &index_ver) == Ordering::Less {
                         pinned_skipped.push(name.clone());
                     }
@@ -155,8 +159,8 @@ pub async fn run(args: Args) -> Result<()> {
             // Only mark as upgradable if installed version is strictly less than current.
             // Incorporate revision into the comparison so rebuilds (e.g. 25.9.0_1) are
             // detected even when the base version string is unchanged.
-            let installed_ver = effective_version(&pkg.version, pkg.revision);
-            let index_ver = effective_version(&info.version, info.revision);
+            let installed_ver = version_string(&pkg.version, pkg.revision);
+            let index_ver = version_string(&info.version, info.revision);
             if compare_versions(&installed_ver, &index_ver) == Ordering::Less {
                 upgradable.push(UpgradeCandidate {
                     name: name.clone(),
@@ -441,7 +445,7 @@ pub async fn run(args: Args) -> Result<()> {
                 // Verify formula version matches expected version from index.
                 // Compare effective versions (with _N revision suffix) so that
                 // rebuilds of the same base version are handled correctly.
-                let formula_effective = effective_version(&formula.version, formula.revision);
+                let formula_effective = version_string(&formula.version, formula.revision);
                 if formula_effective != candidate.new_version {
                     // Try auto-updating the index once
                     if !index_refreshed {
@@ -473,13 +477,13 @@ pub async fn run(args: Args) -> Result<()> {
                     // Re-fetch with fresh data
                     match sync.fetch_formula(&candidate.name).await {
                         Ok(fresh)
-                            if effective_version(&fresh.version, fresh.revision)
+                            if version_string(&fresh.version, fresh.revision)
                                 == candidate.new_version
                                 || fresh.version != formula.version =>
                         {
                             // Accept the fresh formula — proceed below
                             // (version may have changed, use fresh effective version)
-                            let fresh_version = effective_version(&fresh.version, fresh.revision);
+                            let fresh_version = version_string(&fresh.version, fresh.revision);
                             match fresh.bottle_for_platform(&platform) {
                                 Some(bottle) => {
                                     bottle_specs.push(BottleSpec {
@@ -918,77 +922,6 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Get remote HEAD SHA without cloning (uses git ls-remote)
-fn get_remote_head_sha(url: &str, branch: &Option<String>) -> Result<String> {
-    let branch = branch.as_deref().unwrap_or("HEAD");
-
-    let output = std::process::Command::new("git")
-        .args(["ls-remote", url, branch])
-        .output()
-        .context("git ls-remote failed")?;
-
-    if !output.status.success() {
-        anyhow::bail!("git ls-remote returned non-zero exit code");
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let sha = stdout
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("No SHA in git ls-remote output"))?;
-
-    Ok(sha.to_string())
-}
-
-/// Strip a single trailing Homebrew revision suffix (`_N`) from a version.
-///
-/// `installed.version` is canonically stored as the *bare* version with the
-/// revision held separately in `installed.revision`, so an already-suffixed
-/// value must be normalised before a new suffix is appended.
-pub(crate) fn bare_version(version: &str) -> &str {
-    if let Some((base, suffix)) = version.rsplit_once('_') {
-        if !base.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
-            return base;
-        }
-    }
-    version
-}
-
-/// Split a possibly revision-suffixed version into `(bare_version, revision)`.
-pub(crate) fn split_version_revision(version: &str) -> (String, u32) {
-    let bare = bare_version(version);
-    if bare == version {
-        (version.to_string(), 0)
-    } else {
-        let revision = version[bare.len() + 1..].parse().unwrap_or(0);
-        (bare.to_string(), revision)
-    }
-}
-
-/// Canonical Homebrew version string (bare version plus `_N` revision suffix)
-/// used for Cellar directory names and display.
-///
-/// Idempotent: composing an already-suffixed value yields the same string, so a
-/// value such as `1.2.3_1` normalises back to `1.2.3_1` rather than becoming
-/// `1.2.3_1_1`.
-pub(crate) fn version_string(version: &str, revision: u32) -> String {
-    let bare = bare_version(version);
-    if revision > 0 {
-        format!("{}_{}", bare, revision)
-    } else {
-        bare.to_string()
-    }
-}
-
-/// Build the effective version string used for comparison, incorporating the
-/// Homebrew revision suffix (`_N`) when revision > 0.
-///
-/// This ensures that a rebuild of the same base version (e.g. `25.9.0_1`)
-/// is correctly detected as newer than the previously installed `25.9.0`.
-fn effective_version(version: &str, revision: u32) -> String {
-    version_string(version, revision)
 }
 
 #[cfg(test)]

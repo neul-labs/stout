@@ -6,10 +6,9 @@ use console::style;
 use stout_cask::InstalledCasks;
 use stout_install::cask_scan::scan_caskroom;
 use stout_install::cellar::{scan_cellar, scan_cellar_package};
-use stout_state::{now_rfc3339, InstalledPackages, Paths};
+use stout_state::{now_rfc3339, split_version_revision, version_string, InstalledPackages, Paths};
 
 use crate::cli::import::import_cellar_package;
-use crate::cli::upgrade::{split_version_revision, version_string};
 
 #[derive(ClapArgs)]
 pub struct Args {

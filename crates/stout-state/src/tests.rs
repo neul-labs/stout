@@ -536,6 +536,47 @@ fn test_write_atomic_creates_parents_and_replaces() {
 }
 
 #[test]
+fn test_installed_packages_update_serialises_read_modify_write() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    // Seed the file with a package.
+    let mut seed = InstalledPackages::default();
+    seed.add("jq", "1.7", 0, true);
+    seed.save(&paths).unwrap();
+
+    // update() loads, mutates and saves while holding the lock throughout.
+    let updated = InstalledPackages::update(&paths, |state| {
+        state.add("jq", "1.7.1", 0, true);
+        state.add("wget", "1.24.5", 0, true);
+    })
+    .unwrap();
+    assert_eq!(updated.count(), 2);
+
+    let loaded = InstalledPackages::load(&paths).unwrap();
+    assert_eq!(loaded.get("jq").unwrap().version, "1.7.1");
+    assert!(loaded.is_installed("wget"));
+
+    // The lock must be released once update returns.
+    let reacquired = crate::StateLock::acquire_timeout(
+        paths.installed_file(),
+        std::time::Duration::from_millis(100),
+    );
+    assert!(reacquired.is_ok());
+    drop(reacquired);
+
+    // load_locked + save_locked round-trips without double-locking.
+    let (lock, mut state) = InstalledPackages::load_locked(&paths).unwrap();
+    state.remove("wget");
+    state.save_locked(&paths, &lock).unwrap();
+    drop(lock);
+
+    let loaded = InstalledPackages::load(&paths).unwrap();
+    assert!(!loaded.is_installed("wget"));
+    assert!(loaded.is_installed("jq"));
+}
+
+#[test]
 fn test_state_lock_is_exclusive_and_released_on_drop() {
     let tmp = tempdir().unwrap();
     let target = tmp.path().join("installed.toml");

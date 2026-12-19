@@ -10,9 +10,7 @@ use stout_install::{
     extract_bottle, link_package, relocate_bottle, unlink_package, write_receipt, BuildConfig,
     HeadBuildConfig, HeadBuilder, InstallReceipt, RuntimeDependency, SourceBuilder,
 };
-use stout_state::{Config, InstalledPackages, Paths};
-
-use crate::cli::upgrade::version_string;
+use stout_state::{version_string, Config, InstalledPackages, Paths};
 
 #[derive(ClapArgs)]
 pub struct Args {

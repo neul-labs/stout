@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,7 +15,9 @@ use stout_install::{
     HeadBuilder, InstallReceipt, ParallelInstaller, RuntimeDependency, SourceBuilder,
 };
 use stout_resolve::{DependencyGraph, InstallPlan, InstallStep};
-use stout_state::{Config, InstalledPackages, Paths, TapManager};
+use stout_state::{version_string, Config, InstalledPackages, Paths, TapManager};
+
+use crate::cli::util::format_bytes;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -381,7 +383,7 @@ async fn install_tap_formulas(
                 let install_path = paths
                     .cellar
                     .join(formula_name)
-                    .join(crate::cli::upgrade::version_string(
+                    .join(version_string(
                         &formula.version,
                         formula.revision,
                     ));
@@ -478,6 +480,13 @@ async fn install_formulas(
     let mut cdn_formula_info: HashMap<String, Formula> = HashMap::new();
 
     let mut final_formulas = Vec::new();
+    // Hoisted out of the per-formula loop: creating an IndexSync per missing
+    // formula (and per tap) re-reads/initialises state unnecessarily.
+    let lookup_sync = IndexSync::with_security_policy(
+        Some(&config.index.base_url),
+        &paths.stout_dir,
+        config.security.to_security_policy(),
+    )?;
     for formula_name in regular_formulas {
         if db.get_formula(&formula_name)?.is_none() {
             // Formula not in database, might be in a tap
@@ -496,14 +505,9 @@ async fn install_formulas(
                     };
 
                     let full_name = format!("{}/{}/{}", tap_user, tap_repo, formula_name);
-                    // Use the main sync — fetch_tap_formula fetches from GitHub directly
-                    // so the base URL doesn't matter for 3-part names.
-                    let main_sync = IndexSync::with_security_policy(
-                        Some(&config.index.base_url),
-                        &paths.stout_dir,
-                        config.security.to_security_policy(),
-                    )?;
-                    if main_sync.fetch_formula(&full_name).await.is_ok() {
+                    // Use the shared sync — fetch_tap_formula fetches from GitHub
+                    // directly so the base URL doesn't matter for 3-part names.
+                    if lookup_sync.fetch_formula(&full_name).await.is_ok() {
                         tap_formulas.push(full_name);
                         found_in_tap = true;
                         break;
@@ -513,12 +517,7 @@ async fn install_formulas(
 
             if !found_in_tap {
                 // Last resort: try the CDN index and then the Homebrew API.
-                let index_sync = IndexSync::with_security_policy(
-                    Some(&config.index.base_url),
-                    &paths.stout_dir,
-                    config.security.to_security_policy(),
-                )?;
-                match index_sync.fetch_formula(&formula_name).await {
+                match lookup_sync.fetch_formula(&formula_name).await {
                     Ok(formula) => {
                         let platform = super::detect_platform();
                         if formula.bottle_for_platform(&platform).is_some() {
@@ -599,7 +598,7 @@ async fn install_formulas(
             let install_path = paths
                 .cellar
                 .join(name)
-                .join(crate::cli::upgrade::version_string(&pkg.version, pkg.revision));
+                .join(version_string(&pkg.version, pkg.revision));
             if !install_path.exists() {
                 stale_packages.push(name.clone());
             }
@@ -670,14 +669,14 @@ async fn install_formulas(
     }
 
     // Targeted Cellar pre-check: detect packages already in Cellar at target version
-    let mut cellar_registered: Vec<String> = Vec::new();
+    let mut cellar_registered: HashSet<String> = HashSet::new();
     if !args.force {
         for step in plan.new_packages() {
             if let Some(cellar_pkg) = scan_cellar_package(&paths.cellar, &step.name)? {
                 // Cellar directory names carry the revision suffix (`1.2.3_1`),
                 // so compare against the fully-qualified version string.
                 if cellar_pkg.version
-                    == crate::cli::upgrade::version_string(&step.version, step.revision)
+                    == version_string(&step.version, step.revision)
                 {
                     // Already in Cellar at target version — register without downloading.
                     // Preserve existing installed_by if already tracked (stout didn't do the install).
@@ -704,7 +703,7 @@ async fn install_formulas(
                             Vec::new(),
                         );
                     }
-                    cellar_registered.push(step.name.clone());
+                    cellar_registered.insert(step.name.clone());
                     println!(
                         "  {} {} {} {}",
                         style("✓").green(),
@@ -752,8 +751,8 @@ async fn install_formulas(
         // This catches stale formula JSON that doesn't match the index.
         // Skip version check for HEAD builds since HEAD doesn't have a version.
         if !args.head
-            && crate::cli::upgrade::version_string(&formula.version, formula.revision)
-                != crate::cli::upgrade::version_string(&step.version, step.revision)
+            && version_string(&formula.version, formula.revision)
+                != version_string(&step.version, step.revision)
         {
             // Auto-update the index and retry
             println!(
@@ -784,12 +783,12 @@ async fn install_formulas(
                 .await
                 .context(format!("Failed to re-fetch formula {}", step.name))?;
 
-            if crate::cli::upgrade::version_string(
+            if version_string(
                 &fresh_formula.version,
                 fresh_formula.revision,
             ) != fresh_db
                 .get_formula(&step.name)?
-                .map(|i| crate::cli::upgrade::version_string(&i.version, i.revision))
+                .map(|i| version_string(&i.version, i.revision))
                 .unwrap_or_default()
             {
                 bail!(
@@ -1518,15 +1517,3 @@ pub(crate) async fn resolve_casks(
     results
 }
 
-fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-
-    if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.1} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{} bytes", bytes)
-    }
-}

@@ -262,15 +262,13 @@ impl MirrorClient {
         debug!("Downloading bottle from {}", url);
 
         let client = http_client();
-        let response = client.get(&url).send().await?;
+        let mut response = client.get(&url).send().await?;
         if !response.status().is_success() {
             return Err(Error::Network(response.error_for_status().unwrap_err()));
         }
         if let Some(len) = response.content_length() {
             check_size(len)?;
         }
-        let bytes = response.bytes().await?;
-        check_size(bytes.len() as u64)?;
 
         let filename = relative_path
             .rsplit('/')
@@ -283,7 +281,29 @@ impl MirrorClient {
             std::fs::create_dir_all(parent)?;
         }
 
-        std::fs::write(&dest_file, &bytes)?;
+        // Stream to a temporary file in the destination directory so the whole
+        // (up to 2 GiB) body is never buffered in memory, then persist
+        // atomically.
+        let parent = dest_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(parent).map_err(|e| Error::CreateDir(e))?;
+        let mut total: u64 = 0;
+        {
+            use std::io::Write as _;
+            let file = tmp.as_file_mut();
+            while let Some(chunk) = response.chunk().await? {
+                total += chunk.len() as u64;
+                check_size(total)?;
+                file.write_all(&chunk)?;
+            }
+            file.sync_all()?;
+        }
+        tmp.persist(&dest_file)
+            .map_err(|e| Error::CreateDir(e.error))?;
+
         Ok(dest_file)
     }
 

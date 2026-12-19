@@ -119,16 +119,82 @@ impl InstalledPackages {
         }
     }
 
-    /// Save installed packages to file
+    /// Save installed packages to file.
+    ///
+    /// Acquires the state lock for the duration of the write. Callers that need
+    /// an atomic read-modify-write (load, mutate, save) must *not* hold a lock
+    /// and then call this method — that would double-lock and time out. Use
+    /// [`InstalledPackages::update`] (or [`load_locked`](Self::load_locked) plus
+    /// [`save_locked`](Self::save_locked)) instead.
     pub fn save(&self, paths: &Paths) -> Result<()> {
         let file_path = paths.installed_file();
 
         // Serialise concurrent read-modify-write cycles against this file.
         let _lock = crate::io::StateLock::acquire(&file_path)?;
 
+        self.save_unlocked(paths)
+    }
+
+    /// Serialise the write without taking the lock.
+    ///
+    /// The caller must already hold the lock for this file.
+    fn save_unlocked(&self, paths: &Paths) -> Result<()> {
+        let file_path = paths.installed_file();
         let contents = toml::to_string_pretty(self)?;
         crate::io::write_atomic(&file_path, contents)?;
         Ok(())
+    }
+
+    /// Load the installed-package state while holding the state lock, returning
+    /// the guard alongside the loaded data.
+    ///
+    /// Keep the returned [`StateLock`](crate::io::StateLock) alive for the whole
+    /// read-modify-write and finish with [`save_locked`](Self::save_locked); do
+    /// not call [`save`](Self::save) while the guard is held (that would
+    /// double-lock the same file and time out with
+    /// [`Error::LockBusy`](crate::Error::LockBusy)).
+    pub fn load_locked(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
+        let file_path = paths.installed_file();
+        let lock = crate::io::StateLock::acquire(&file_path)?;
+        let state = Self::load(paths)?;
+        Ok((lock, state))
+    }
+
+    /// Persist the state without re-acquiring the lock.
+    ///
+    /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
+    /// for the same paths; it is accepted (rather than left implicit) to make
+    /// that requirement explicit and prevent accidental double-locking.
+    pub fn save_locked(&self, paths: &Paths, _lock: &crate::io::StateLock) -> Result<()> {
+        self.save_unlocked(paths)
+    }
+
+    /// Atomically load, mutate and save the installed-package state while
+    /// holding the state lock for the entire sequence.
+    ///
+    /// This is the sound primitive for concurrent updates: because the lock is
+    /// taken before the load and released only after the write, two concurrent
+    /// runs cannot interleave their read-modify-write cycles and lose an
+    /// update. The closure receives the freshly loaded state and may mutate it
+    /// freely; the mutated state is persisted and returned.
+    ///
+    /// ```no_run
+    /// # use stout_state::{InstalledPackages, Paths};
+    /// # fn example(paths: &Paths) -> stout_state::Result<()> {
+    /// InstalledPackages::update(paths, |state| {
+    ///     state.add("jq", "1.7.1", 0, true);
+    /// })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn update<F>(paths: &Paths, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        let (lock, mut state) = Self::load_locked(paths)?;
+        f(&mut state);
+        state.save_locked(paths, &lock)?;
+        Ok(state)
     }
 
     /// Add or update a package

@@ -13,7 +13,7 @@ use crate::manifest::{
 };
 use crate::verify;
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use stout_index::{Cask, Database, Formula};
 use tracing::{debug, info, warn};
@@ -440,7 +440,7 @@ async fn download_and_verify(
 async fn download_to(client: &reqwest::Client, url: &str, dest: &Path) -> Result<u64> {
     debug!("Downloading {}", url);
 
-    let response = client.get(url).send().await?;
+    let mut response = client.get(url).send().await?;
     if !response.status().is_success() {
         return Err(Error::Network(response.error_for_status().unwrap_err()));
     }
@@ -448,11 +448,28 @@ async fn download_to(client: &reqwest::Client, url: &str, dest: &Path) -> Result
         check_download_size(len)?;
     }
 
-    let bytes = response.bytes().await?;
-    check_download_size(bytes.len() as u64)?;
-    fsutil::write_atomic(dest, &bytes)?;
+    // Stream to a temporary file in the destination directory, enforcing the
+    // size limit incrementally, so the file is never fully buffered in memory.
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
 
-    Ok(bytes.len() as u64)
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(Error::CreateDir)?;
+    let mut total: u64 = 0;
+    {
+        let file = tmp.as_file_mut();
+        while let Some(chunk) = response.chunk().await? {
+            total += chunk.len() as u64;
+            check_download_size(total)?;
+            file.write_all(&chunk)?;
+        }
+        file.sync_all()?;
+    }
+    tmp.persist(dest).map_err(|e| Error::CreateDir(e.error))?;
+
+    Ok(total)
 }
 
 /// Maximum size of a single file downloaded while building a mirror (2 GiB).

@@ -5,7 +5,6 @@
 
 use crate::error::{Error, Result};
 use sha2::{Digest, Sha256};
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 /// Reject a relative path that could escape its root.
@@ -85,21 +84,11 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 }
 
 /// Write bytes to `path` atomically via a temporary file in the same directory.
+///
+/// Delegates to [`stout_state::write_atomic`] so every crate shares a single
+/// crash-safe writer (temp file + fsync + rename + parent-directory fsync).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
-    tmp.flush()?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .map_err(|e| Error::CreateDir(e.error))?;
-
-    Ok(())
+    stout_state::write_atomic(path, bytes).map_err(Error::from)
 }
 
 /// Compress `bytes` with zstd and write the result to `path` atomically.

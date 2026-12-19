@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::paths::Paths;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Action that was performed on a package
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,13 +200,16 @@ impl PackageHistory {
         self.packages
             .get(name)
             .map(|entries| {
-                let mut versions: Vec<(String, u32)> = entries
+                // Deduplicate while preserving first-seen order. A plain
+                // `dedup()` only removes *consecutive* duplicates, so an
+                // install -> upgrade -> downgrade sequence could yield repeats.
+                let mut seen = HashSet::new();
+                entries
                     .iter()
                     .filter(|e| e.action != HistoryAction::Uninstall)
                     .map(|e| (e.version.clone(), e.revision))
-                    .collect();
-                versions.dedup();
-                versions
+                    .filter(|v| seen.insert(v.clone()))
+                    .collect()
             })
             .unwrap_or_default()
     }
@@ -278,6 +281,25 @@ mod tests {
 
         let prev = history.get_previous("jq").unwrap();
         assert_eq!(prev.version, "1.7");
+    }
+
+    #[test]
+    fn test_get_installed_versions_dedups_non_consecutive_repeats() {
+        let mut history = PackageHistory::default();
+
+        // install -> upgrade -> downgrade produces the 1.7 version twice, with
+        // 1.7.1 between them (non-consecutive duplicates).
+        history.record_install("jq", "1.7", 0);
+        history.record_upgrade("jq", "1.7.1", 0, "1.7", 0);
+        history.record_downgrade("jq", "1.7", 0, "1.7.1", 0);
+
+        let versions = history.get_installed_versions("jq");
+        assert_eq!(versions, vec![("1.7".to_string(), 0), ("1.7.1".to_string(), 0)]);
+
+        // Uninstall entries are excluded from the result.
+        history.record_uninstall("jq", "1.7.1", 0);
+        let versions = history.get_installed_versions("jq");
+        assert_eq!(versions, vec![("1.7".to_string(), 0), ("1.7.1".to_string(), 0)]);
     }
 
     #[test]

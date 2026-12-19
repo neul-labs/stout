@@ -14,6 +14,7 @@ use tracing::{debug, info, warn};
 const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 
 /// Compute the hex-encoded SHA-256 of a byte slice.
+#[cfg(test)]
 fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
@@ -31,53 +32,34 @@ fn verify_sqlite_bytes(data: &[u8]) -> Result<()> {
 
 /// Write `data` to `path` atomically (temp file in the same directory then
 /// rename) so a crash or interruption never leaves a half-written database.
+///
+/// Delegates to [`stout_state::write_atomic`] so every crate shares a single
+/// crash-safe writer (temp file + fsync + rename + parent-directory fsync).
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    tmp.write_all(data)?;
-    tmp.flush()?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| Error::Io(e.error))?;
-    Ok(())
+    stout_state::write_atomic(path, data).map_err(Error::from)
 }
 
 /// Download the published SHA-256 for a database URL, if available.
 ///
-/// The DB publisher is expected to ship `<db>.sha256` (and/or the
-/// uncompressed `<db>.sha256`). Returns `None` when nothing is published.
+/// The caller compares the returned hash against the *compressed* response
+/// bytes, so only the checksum of the exact downloaded artifact is
+/// meaningful: for a `.zst` URL that is `<db>.zst.sha256`. A checksum
+/// published for the decompressed database cannot be validated against the
+/// compressed bytes, so it is deliberately not consulted (doing so made every
+/// download fail with a spurious `ChecksumMismatch`). Returns `None` when
+/// nothing suitable is published.
 async fn fetch_expected_sha256(client: &reqwest::Client, db_url: &str) -> Option<String> {
-    let candidates = [
-        format!("{}.sha256", db_url),
-        db_url
-            .strip_suffix(".zst")
-            .map(|base| format!("{}.sha256", base))
-            .unwrap_or_default(),
-    ];
+    let url = format!("{}.sha256", db_url);
 
-    for url in candidates {
-        if url.is_empty() {
-            continue;
-        }
-        let resp = match client.get(&url).send().await {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let text = match resp.text().await {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        // Accept both "<hash>" and "<hash>  <filename>" formats.
-        if let Some(token) = text.split_whitespace().next() {
-            let token = token.trim().to_ascii_lowercase();
-            if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Some(token);
-            }
-        }
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    // Accept both "<hash>" and "<hash>  <filename>" formats.
+    let token = text.split_whitespace().next()?.trim().to_ascii_lowercase();
+    if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(token);
     }
     None
 }
@@ -203,15 +185,33 @@ impl VulnDatabase {
         // Ensure cache directory exists
         std::fs::create_dir_all(&config.cache_dir)?;
 
-        // Download compressed database
-        let client = reqwest::Client::new();
-        let response = client.get(&db_url).send().await?;
+        // Download the compressed database, streaming to a temporary file in the
+        // cache directory while hashing it. This avoids buffering the whole
+        // (potentially multi-GiB) artifact in memory.
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(120))
+            .user_agent(concat!("stout-audit/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        let mut response = client.get(&db_url).send().await?;
         if !response.status().is_success() {
             return Err(Error::Network(
                 response.error_for_status().unwrap_err(),
             ));
         }
-        let compressed = response.bytes().await?;
+
+        let tmp = tempfile::NamedTempFile::new_in(&config.cache_dir)?;
+        let mut hasher = Sha256::new();
+        {
+            let mut file = tmp.as_file();
+            while let Some(chunk) = response.chunk().await? {
+                hasher.update(&chunk);
+                file.write_all(&chunk)?;
+            }
+            file.sync_all()?;
+        }
+        let actual = hex::encode(hasher.finalize());
 
         // Verify integrity/authenticity against the published SHA-256 before
         // using the data. If no checksum is published we cannot prove
@@ -219,7 +219,6 @@ impl VulnDatabase {
         // download for backwards compatibility.
         match fetch_expected_sha256(&client, &db_url).await {
             Some(expected) => {
-                let actual = sha256_hex(compressed.as_ref());
                 if actual != expected {
                     return Err(Error::ChecksumMismatch { expected, actual });
                 }
@@ -233,9 +232,10 @@ impl VulnDatabase {
             }
         }
 
-        // Decompress
+        // Decompress from the downloaded file.
+        let compressed = std::fs::read(tmp.path())?;
         let decompressed =
-            zstd::decode_all(compressed.as_ref()).map_err(|e| Error::Decompress(e.to_string()))?;
+            zstd::decode_all(compressed.as_slice()).map_err(|e| Error::Decompress(e.to_string()))?;
         verify_sqlite_bytes(&decompressed)?;
 
         // Write the database atomically so a crash never leaves a partial file.
@@ -393,10 +393,15 @@ impl VulnDatabase {
     ) -> Result<AuditReport> {
         let mut report = AuditReport::new();
 
+        // Look up the set of formulas that have vulnerability data once, rather
+        // than issuing a COUNT query for every package (N+1).
+        let covered: std::collections::HashSet<String> =
+            self.covered_formulas()?.into_iter().collect();
+
         for (formula, version) in packages {
             report.scanned_formulas.push(formula.clone());
 
-            if !self.has_formula(formula)? {
+            if !covered.contains(formula) {
                 report.unmapped_formulas.push(formula.clone());
                 continue;
             }

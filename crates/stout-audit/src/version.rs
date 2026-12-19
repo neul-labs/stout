@@ -57,7 +57,7 @@ pub fn compare_versions(v1: &str, v2: &str) -> std::cmp::Ordering {
     let (base1, rev1) = split_revision(v1);
     let (base2, rev2) = split_revision(v2);
 
-    // Parse and compare base versions
+    // Parse and compare base versions.
     let parts1 = parse_version(&base1);
     let parts2 = parse_version(&base2);
 
@@ -68,7 +68,11 @@ pub fn compare_versions(v1: &str, v2: &str) -> std::cmp::Ordering {
         }
     }
 
-    // Handle remaining parts after common prefix
+    // Handle remaining parts after common prefix. Trailing zero components in
+    // the shorter version are equivalent to leading zero components in the
+    // extra tail, so drop those first: this makes `1.0 == 1.0.0` (a security
+    // false-negative fix) while still ordering pre-releases correctly
+    // (`1.0-a1 < 1.0`, `1.0.0-a1 < 1.0`).
     if parts1.len() != parts2.len() {
         let (longer, shorter_len, is_v1_longer) = if parts1.len() > parts2.len() {
             (&parts1, parts2.len(), true)
@@ -76,15 +80,24 @@ pub fn compare_versions(v1: &str, v2: &str) -> std::cmp::Ordering {
             (&parts2, parts1.len(), false)
         };
 
+        let mut extra = &longer[shorter_len..];
+        while matches!(extra.first(), Some(VersionPart::Number(0))) {
+            extra = &extra[1..];
+        }
+
+        if extra.is_empty() {
+            // The versions differ only by trailing zeros; base versions are
+            // equal, so defer to the revision comparison below.
+            return rev1.cmp(&rev2);
+        }
+
         // Check if the extra parts start with a pre-release
-        if let Some(first_extra) = longer.get(shorter_len) {
-            if matches!(first_extra, VersionPart::PreRelease(_)) {
-                return if is_v1_longer {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                };
-            }
+        if matches!(extra.first(), Some(VersionPart::PreRelease(_))) {
+            return if is_v1_longer {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
         }
 
         return if is_v1_longer {
@@ -326,7 +339,10 @@ mod tests {
 
         assert_eq!(compare_versions("1.0.0", "1.0.1"), Less);
         assert_eq!(compare_versions("1.0.10", "1.0.2"), Greater);
-        assert_eq!(compare_versions("1.0", "1.0.0"), Less);
+        // Trailing zero components are insignificant.
+        assert_eq!(compare_versions("1.0", "1.0.0"), Equal);
+        assert_eq!(compare_versions("1.0.0", "1.0"), Equal);
+        assert_eq!(compare_versions("1.0.0.0", "1.0"), Equal);
 
         assert_eq!(compare_versions("1.0-alpha", "1.0"), Less);
         assert_eq!(compare_versions("1.0-beta", "1.0-alpha"), Greater);
@@ -380,6 +396,26 @@ mod tests {
         assert!(version_in_range("1.0", "1.0, 1.1, 1.2"));
         assert!(version_in_range("1.2", "1.0, 1.1, 1.2"));
         assert!(!version_in_range("1.3", "1.0, 1.1, 1.2"));
+    }
+
+    #[test]
+    fn test_version_in_range_trailing_zero_equivalence() {
+        // A version that differs only by trailing zero components must be
+        // treated as equal, so `<=1.0` still matches `1.0.0` (no false
+        // negative).
+        assert!(version_in_range("1.0.0", "<=1.0"));
+        assert!(version_in_range("1.0", "<=1.0.0"));
+        assert!(version_in_range("2.0.0", ">=1.0.0, <3.0"));
+        assert!(!version_in_range("3.0.0", ">=1.0.0, <3.0"));
+        // Explicit equality lists honour the same equivalence.
+        assert!(version_in_range("1.0.0", "1.0, 1.1"));
+        assert!(version_in_range("1.0", "1.0.0, 1.1"));
+    }
+
+    #[test]
+    fn test_version_affected_trailing_zero_false_negative() {
+        // Regression: this used to report "not affected".
+        assert!(version_affected("1.0.0", Some("<=1.0"), None));
     }
 
     #[test]
