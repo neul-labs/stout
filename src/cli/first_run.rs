@@ -9,7 +9,7 @@ use stout_cask::InstalledCasks;
 use stout_install::cask_scan::scan_caskroom;
 use stout_install::cellar::scan_cellar;
 use stout_install::relocate_bottle;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::{now_rfc3339, InstalledPackages, Paths};
 
 use crate::cli::import::import_cellar_package;
 
@@ -35,8 +35,7 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
 
     // Check for untracked casks
     let brew_casks = scan_caskroom(&paths.prefix).unwrap_or_default();
-    let cask_state_path = paths.stout_dir.join("casks.json");
-    let cask_state = InstalledCasks::load(&cask_state_path).unwrap_or_default();
+    let cask_state = InstalledCasks::load(paths)?;
     let untracked_casks: Vec<_> = brew_casks
         .iter()
         .filter(|cask| !cask_state.is_installed(&cask.token))
@@ -80,7 +79,7 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
         )
     };
 
-    println!("\n{}", msg);
+    crate::outln!("\n{}", msg);
 
     // Prompt user
     eprint!("{} ", style("Import them? [Y/n]").bold());
@@ -90,46 +89,46 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
     let input = input.trim().to_lowercase();
 
     if input == "n" || input == "no" {
-        // Create empty state file so prompt doesn't repeat
-        installed.save(paths)?;
-        println!("{}", style("Skipped import.").dim());
+        // Create the state file so the prompt doesn't repeat. Go through the
+        // locked update rather than writing the snapshot back: `installed` was
+        // loaded before the prompt, and a concurrent run may have recorded
+        // packages in the meantime.
+        *installed = InstalledPackages::update(paths, |_state| {})?;
+        crate::outln!("{}", style("Skipped import.").dim());
         return Ok(false);
     }
 
     // Run import
-    println!("\n{}...", style("Importing from Homebrew").cyan());
+    crate::outln!("\n{}...", style("Importing from Homebrew").cyan());
 
-    // Import only untracked packages
+    // Import only untracked packages. Relocation is filesystem-bound and runs
+    // outside the state lock; the state itself is then written in one locked
+    // read-modify-write so nothing recorded concurrently is lost.
     for pkg in &untracked_cellar {
-        import_cellar_package(installed, pkg);
         // Relocate Homebrew placeholders (@@HOMEBREW_PREFIX@@, etc.)
         let _ = relocate_bottle(&pkg.path, &paths.prefix);
     }
     if !untracked_cellar.is_empty() {
-        installed.save(paths)?;
+        *installed = InstalledPackages::update(paths, |state| {
+            for pkg in &untracked_cellar {
+                import_cellar_package(state, pkg);
+            }
+        })?;
     }
 
     // Import untracked casks
     if !untracked_casks.is_empty() {
-        let mut cask_state = InstalledCasks::load(&cask_state_path).unwrap_or_default();
-        for cask in &untracked_casks {
-            let timestamp = crate::cli::import::timestamp_now_iso();
-            let imported_cask = stout_cask::InstalledCask {
-                version: cask
-                    .version
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_string()),
-                installed_at: timestamp,
-                artifact_path: std::path::PathBuf::from(""),
-                auto_updates: false,
-                artifacts: Vec::new(),
-            };
-            cask_state.add(&cask.token, imported_cask);
-        }
-        cask_state.save(&cask_state_path)?;
+        InstalledCasks::update(paths, |cask_state| {
+            for cask in &untracked_casks {
+                cask_state.add(
+                    &cask.token,
+                    stout_cask::InstalledCask::imported(cask.version.clone(), now_rfc3339()),
+                );
+            }
+        })?;
     }
 
-    println!(
+    crate::outln!(
         "  {} Imported {} items\n",
         style("✓").green(),
         total_untracked

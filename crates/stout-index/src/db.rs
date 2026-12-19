@@ -23,8 +23,11 @@ impl Database {
 
         let conn = Connection::open(&path)?;
 
-        // Enable WAL mode for better concurrent access
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        // Enable WAL mode for better concurrent access and enforce FK
+        // constraints (off by default in SQLite).
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
+        )?;
 
         let db = Self { conn, path };
         db.init_schema()?;
@@ -49,9 +52,22 @@ impl Database {
         Ok(Self { conn, path })
     }
 
+    /// Open an existing database read-write without initializing its schema.
+    ///
+    /// Use this to annotate a database produced by an external builder (for
+    /// example to record the signed manifest metadata) without running
+    /// `CREATE INDEX`/`CREATE TABLE` statements against a possibly different
+    /// schema.
+    pub fn open_rw_existing(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let conn = Connection::open(&path)?;
+        Ok(Self { conn, path })
+    }
+
     /// Open an in-memory database (for testing)
     pub fn open_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         let db = Self {
             conn,
             path: PathBuf::from(":memory:"),
@@ -63,6 +79,24 @@ impl Database {
     /// Initialize the database schema
     fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_SCHEMA)?;
+        self.ensure_formula_columns()?;
+        Ok(())
+    }
+
+    /// Add columns introduced after an index database was first published.
+    /// `CREATE TABLE IF NOT EXISTS` leaves existing tables untouched, so an
+    /// older local index would otherwise miss them.
+    fn ensure_formula_columns(&self) -> Result<()> {
+        let has_version_scheme: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('formulas') WHERE name = 'version_scheme')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_version_scheme {
+            self.conn.execute_batch(
+                "ALTER TABLE formulas ADD COLUMN version_scheme INTEGER DEFAULT 0;",
+            )?;
+        }
         Ok(())
     }
 
@@ -91,6 +125,17 @@ impl Database {
         Ok(())
     }
 
+    /// Make the database safe to publish as a single file.
+    ///
+    /// Folds the write-ahead log into the main file and switches to rollback
+    /// journal mode, so the published file is complete and does not depend on
+    /// `-wal`/`-shm` sidecars that would be left behind by a rename.
+    pub fn prepare_for_publish(&self) -> Result<()> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+        Ok(())
+    }
+
     /// Get the index version
     pub fn version(&self) -> Result<Option<String>> {
         self.get_meta(meta_keys::VERSION)
@@ -115,7 +160,7 @@ impl Database {
             .conn
             .query_row(
                 r#"
-                SELECT name, version, revision, desc, homepage, license, tap,
+                SELECT name, version, revision, version_scheme, desc, homepage, license, tap,
                        deprecated, disabled, has_bottle, json_hash
                 FROM formulas
                 WHERE name = ?
@@ -126,14 +171,15 @@ impl Database {
                         name: row.get(0)?,
                         version: row.get(1)?,
                         revision: row.get(2)?,
-                        desc: row.get(3)?,
-                        homepage: row.get(4)?,
-                        license: row.get(5)?,
-                        tap: row.get(6)?,
-                        deprecated: row.get(7)?,
-                        disabled: row.get(8)?,
-                        has_bottle: row.get(9)?,
-                        json_hash: row.get(10)?,
+                        version_scheme: row.get(3)?,
+                        desc: row.get(4)?,
+                        homepage: row.get(5)?,
+                        license: row.get(6)?,
+                        tap: row.get(7)?,
+                        deprecated: row.get(8)?,
+                        disabled: row.get(9)?,
+                        has_bottle: row.get(10)?,
+                        json_hash: row.get(11)?,
                     })
                 },
             )
@@ -143,9 +189,20 @@ impl Database {
 
     /// Search formulas using FTS
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<FormulaInfo>> {
+        // Quote/escape user input so FTS5 operators and metacharacters are
+        // treated literally instead of causing syntax errors or boolean queries.
+        let fts_query = crate::query::prepare_fts_query(query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.search_fts(&fts_query, limit)
+    }
+
+    /// Run an FTS query that has already been prepared/escaped.
+    pub(crate) fn search_fts(&self, fts_query: &str, limit: usize) -> Result<Vec<FormulaInfo>> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT f.name, f.version, f.revision, f.desc, f.homepage, f.license, f.tap,
+            SELECT f.name, f.version, f.revision, f.version_scheme, f.desc, f.homepage, f.license, f.tap,
                    f.deprecated, f.disabled, f.has_bottle, f.json_hash
             FROM formulas f
             JOIN formulas_fts fts ON f.rowid = fts.rowid
@@ -156,19 +213,20 @@ impl Database {
         )?;
 
         let formulas = stmt
-            .query_map(params![query, limit as i64], |row| {
+            .query_map(params![fts_query, limit as i64], |row| {
                 Ok(FormulaInfo {
                     name: row.get(0)?,
                     version: row.get(1)?,
                     revision: row.get(2)?,
-                    desc: row.get(3)?,
-                    homepage: row.get(4)?,
-                    license: row.get(5)?,
-                    tap: row.get(6)?,
-                    deprecated: row.get(7)?,
-                    disabled: row.get(8)?,
-                    has_bottle: row.get(9)?,
-                    json_hash: row.get(10)?,
+                    version_scheme: row.get(3)?,
+                    desc: row.get(4)?,
+                    homepage: row.get(5)?,
+                    license: row.get(6)?,
+                    tap: row.get(7)?,
+                    deprecated: row.get(8)?,
+                    disabled: row.get(9)?,
+                    has_bottle: row.get(10)?,
+                    json_hash: row.get(11)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -180,7 +238,7 @@ impl Database {
     pub fn list_formulas(&self, offset: usize, limit: usize) -> Result<Vec<FormulaInfo>> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT name, version, revision, desc, homepage, license, tap,
+            SELECT name, version, revision, version_scheme, desc, homepage, license, tap,
                    deprecated, disabled, has_bottle, json_hash
             FROM formulas
             ORDER BY name
@@ -194,14 +252,15 @@ impl Database {
                     name: row.get(0)?,
                     version: row.get(1)?,
                     revision: row.get(2)?,
-                    desc: row.get(3)?,
-                    homepage: row.get(4)?,
-                    license: row.get(5)?,
-                    tap: row.get(6)?,
-                    deprecated: row.get(7)?,
-                    disabled: row.get(8)?,
-                    has_bottle: row.get(9)?,
-                    json_hash: row.get(10)?,
+                    version_scheme: row.get(3)?,
+                    desc: row.get(4)?,
+                    homepage: row.get(5)?,
+                    license: row.get(6)?,
+                    tap: row.get(7)?,
+                    deprecated: row.get(8)?,
+                    disabled: row.get(9)?,
+                    has_bottle: row.get(10)?,
+                    json_hash: row.get(11)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -211,9 +270,10 @@ impl Database {
 
     /// Get dependencies for a formula
     pub fn get_dependencies(&self, formula: &str) -> Result<Vec<Dependency>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT dep_name, dep_type FROM dependencies WHERE formula = ?")?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT dep_name, dep_type FROM dependencies WHERE formula = ? \
+                 ORDER BY dep_name",
+        )?;
 
         let deps = stmt
             .query_map([formula], |row| {
@@ -291,10 +351,10 @@ impl Database {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT name FROM formulas
-            WHERE name LIKE ? OR name LIKE ?
+            WHERE name LIKE ? ESCAPE '\' OR name LIKE ? ESCAPE '\'
             ORDER BY
                 CASE
-                    WHEN name LIKE ? THEN 0
+                    WHEN name LIKE ? ESCAPE '\' THEN 0
                     ELSE 1
                 END,
                 length(name)
@@ -302,8 +362,9 @@ impl Database {
             "#,
         )?;
 
-        let pattern_prefix = format!("{}%", name);
-        let pattern_contains = format!("%{}%", name);
+        let escaped = escape_like(name);
+        let pattern_prefix = format!("{}%", escaped);
+        let pattern_contains = format!("%{}%", escaped);
 
         let names = stmt
             .query_map(
@@ -363,6 +424,10 @@ impl Database {
 
     /// Search casks using FTS
     pub fn search_casks(&self, query: &str, limit: usize) -> Result<Vec<CaskInfo>> {
+        let fts_query = crate::query::prepare_fts_query(query);
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare(
             r#"
             SELECT c.token, c.name, c.version, c.desc, c.homepage, c.tap,
@@ -376,7 +441,7 @@ impl Database {
         )?;
 
         let casks = stmt
-            .query_map(params![query, limit as i64], |row| {
+            .query_map(params![fts_query, limit as i64], |row| {
                 Ok(CaskInfo {
                     token: row.get(0)?,
                     name: row.get(1)?,
@@ -432,10 +497,10 @@ impl Database {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT token FROM casks
-            WHERE token LIKE ? OR token LIKE ? OR name LIKE ?
+            WHERE token LIKE ? ESCAPE '\' OR token LIKE ? ESCAPE '\' OR name LIKE ? ESCAPE '\'
             ORDER BY
                 CASE
-                    WHEN token LIKE ? THEN 0
+                    WHEN token LIKE ? ESCAPE '\' THEN 0
                     ELSE 1
                 END,
                 length(token)
@@ -443,8 +508,9 @@ impl Database {
             "#,
         )?;
 
-        let pattern_prefix = format!("{}%", token);
-        let pattern_contains = format!("%{}%", token);
+        let escaped = escape_like(token);
+        let pattern_prefix = format!("{}%", escaped);
+        let pattern_contains = format!("%{}%", escaped);
 
         let tokens = stmt
             .query_map(
@@ -480,14 +546,14 @@ impl Database {
         })
     }
 
-    /// Import casks from another database, replacing all existing casks
+    /// Import casks (and their dependencies) from another database, replacing
+    /// all existing casks in a single transaction.
     ///
-    /// This handles schema differences between the source database and the local schema.
+    /// This handles schema differences between the source database and the
+    /// local schema. The delete of existing casks/dependencies and the inserts
+    /// are wrapped in one transaction so a failure leaves the local index
+    /// untouched.
     pub fn import_casks_from(&mut self, source: &Database) -> Result<u32> {
-        // Clear existing casks and dependencies
-        self.conn.execute("DELETE FROM cask_dependencies", [])?;
-        self.conn.execute("DELETE FROM casks", [])?;
-
         // Query the source database schema to detect available columns
         let source_columns: HashSet<String> = source
             .conn
@@ -495,65 +561,91 @@ impl Database {
             .query_map([], |row| row.get::<_, String>(1))?
             .collect::<std::result::Result<_, _>>()?;
 
-        let mut count = 0u32;
+        // The source may not have a cask_dependencies table (older indexes).
+        let has_cask_deps: bool = source.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cask_dependencies')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? != 0;
+
         const BATCH_SIZE: usize = 1000;
 
-        // Build a query that works with the source schema
-        // The source may have different columns than our local schema
-        let has_artifact_type = source_columns.contains("artifact_type");
-
-        let query = if has_artifact_type {
-            r#"
-            SELECT token, name, version, desc, homepage, tap,
-                   deprecated, disabled, artifact_type, json_hash
-            FROM casks
-            ORDER BY token
-            LIMIT ? OFFSET ?
-            "#
-        } else {
-            r#"
-            SELECT token, name, version, desc, homepage, tap,
-                   deprecated, disabled, NULL as artifact_type, json_hash
-            FROM casks
-            ORDER BY token
-            LIMIT ? OFFSET ?
-            "#
+        // Build the SELECT from the columns the source actually has. Older or
+        // third-party index builders may omit `json_hash` and other columns;
+        // hard-selecting them made the whole cask sync fail silently.
+        for required in ["token", "version"] {
+            if !source_columns.contains(required) {
+                return Err(crate::error::Error::InvalidIndex(format!(
+                    "cask index is missing required column '{required}'"
+                )));
+            }
+        }
+        let col = |name: &str, fallback: &str| {
+            if source_columns.contains(name) {
+                name.to_string()
+            } else {
+                fallback.to_string()
+            }
         };
+        let query = format!(
+            "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {}, {} \
+             FROM casks ORDER BY token LIMIT ? OFFSET ?",
+            col("token", "NULL AS token"),
+            col("name", "NULL AS name"),
+            col("version", "NULL AS version"),
+            col("desc", "NULL AS desc"),
+            col("homepage", "NULL AS homepage"),
+            col("tap", "'' AS tap"),
+            col("deprecated", "0 AS deprecated"),
+            col("disabled", "0 AS disabled"),
+            col("artifact_type", "NULL AS artifact_type"),
+            col("json_hash", "NULL AS json_hash"),
+        );
+
+        // Single transaction: clear + re-import atomically.
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM cask_dependencies", [])?;
+        tx.execute("DELETE FROM casks", [])?;
+
+        // Prepare the SELECT once; re-preparing it on every batch was wasted
+        // work. The INSERT is likewise prepared once below.
+        let mut select_stmt = source.conn.prepare(&query)?;
 
         let mut offset = 0;
+        let mut count = 0u32;
+        {
+            let mut insert_stmt = tx.prepare(
+                r#"
+                INSERT INTO casks
+                (token, name, version, desc, homepage, tap, deprecated, disabled, artifact_type, json_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )?;
 
-        loop {
-            let mut stmt = source.conn.prepare(query)?;
-            let casks: Vec<CaskInfo> = stmt
-                .query_map(params![BATCH_SIZE as i64, offset as i64], |row| {
-                    Ok(CaskInfo {
-                        token: row.get(0)?,
-                        name: row.get(1)?,
-                        version: row.get(2)?,
-                        desc: row.get(3)?,
-                        homepage: row.get(4)?,
-                        tap: row.get(5)?,
-                        deprecated: row.get(6)?,
-                        disabled: row.get(7)?,
-                        artifact_type: row.get(8)?,
-                        json_hash: row.get(9)?,
-                    })
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            loop {
+                let casks: Vec<CaskInfo> = select_stmt
+                    .query_map(params![BATCH_SIZE as i64, offset as i64], |row| {
+                        Ok(CaskInfo {
+                            token: row.get(0)?,
+                            name: row.get(1)?,
+                            version: row.get(2)?,
+                            desc: row.get(3)?,
+                            homepage: row.get(4)?,
+                            tap: row.get(5)?,
+                            deprecated: row.get(6)?,
+                            disabled: row.get(7)?,
+                            artifact_type: row.get(8)?,
+                            json_hash: row.get(9)?,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
 
-            if casks.is_empty() {
-                break;
-            }
+                if casks.is_empty() {
+                    break;
+                }
 
-            let tx = self.conn.transaction()?;
-            for cask in &casks {
-                tx.execute(
-                    r#"
-                    INSERT INTO casks
-                    (token, name, version, desc, homepage, tap, deprecated, disabled, artifact_type, json_hash)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    "#,
-                    params![
+                for cask in &casks {
+                    insert_stmt.execute(params![
                         cask.token,
                         cask.name,
                         cask.version,
@@ -564,20 +656,94 @@ impl Database {
                         cask.disabled,
                         cask.artifact_type,
                         cask.json_hash,
-                    ],
-                )?;
-                count += 1;
-            }
-            tx.commit()?;
+                    ])?;
+                    count += 1;
+                }
 
-            offset += BATCH_SIZE;
-            if casks.len() < BATCH_SIZE {
-                break;
+                offset += BATCH_SIZE;
+                if casks.len() < BATCH_SIZE {
+                    break;
+                }
             }
         }
 
+        // Import cask -> formula dependencies, if the source has them.
+        if has_cask_deps {
+            let dep_columns: HashSet<String> = source
+                .conn
+                .prepare("PRAGMA table_info(cask_dependencies)")?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<_, _>>()?;
+
+            // Some sources may name the cask column `token` instead of `cask`,
+            // and the published cask index stores the dependency in
+            // `dep_value` rather than `dep_name`.
+            let cask_col = if dep_columns.contains("cask") {
+                "cask"
+            } else if dep_columns.contains("token") {
+                "token"
+            } else {
+                return Err(crate::error::Error::InvalidIndex(
+                    "cask index is missing required column 'cask' or 'token' in cask_dependencies"
+                        .to_string(),
+                ));
+            };
+            let dep_name_col = if dep_columns.contains("dep_name") {
+                "dep_name"
+            } else if dep_columns.contains("dep_value") {
+                "dep_value"
+            } else {
+                return Err(crate::error::Error::InvalidIndex(
+                    "cask index is missing required column 'dep_name' or 'dep_value' in cask_dependencies"
+                        .to_string(),
+                ));
+            };
+            if !dep_columns.contains("dep_type") {
+                return Err(crate::error::Error::InvalidIndex(
+                    "cask index is missing required column 'dep_type' in cask_dependencies"
+                        .to_string(),
+                ));
+            }
+
+            let dep_query = format!(
+                "SELECT {cask_col} AS cask, {dep_name_col} AS dep_name, dep_type FROM cask_dependencies"
+            );
+            // Stream the dependency rows instead of collecting them: the
+            // source database is downloaded, so a hostile mirror could ship
+            // millions of rows and OOM the client.
+            let mut stmt = source.conn.prepare(&dep_query)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let cask: String = row.get(0)?;
+                let dep_name: String = row.get(1)?;
+                let dep_type: String = row.get(2)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO cask_dependencies (cask, dep_name, dep_type) VALUES (?, ?, ?)",
+                    params![cask, dep_name, dep_type],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+
         Ok(count)
     }
+}
+
+/// Escape LIKE metacharacters (`\`, `%`, `_`) so user input is matched
+/// literally. Intended for use together with `ESCAPE '\'`.
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn row_to_dependent(row: &rusqlite::Row<'_>) -> rusqlite::Result<Dependent> {
@@ -595,16 +761,34 @@ pub struct Transaction<'a> {
 impl<'a> Transaction<'a> {
     /// Insert or update a formula
     pub fn upsert_formula(&self, formula: &FormulaInfo) -> Result<()> {
+        // Use ON CONFLICT DO UPDATE rather than INSERT OR REPLACE: REPLACE
+        // deletes the conflicting row without firing the FTS AFTER DELETE
+        // trigger (recursive_triggers is off by default), leaving orphaned
+        // rows in the external-content FTS index. An UPDATE fires the
+        // AFTER UPDATE trigger that re-syncs FTS.
         self.tx.execute(
             r#"
-            INSERT OR REPLACE INTO formulas
-            (name, version, revision, desc, homepage, license, tap, deprecated, disabled, has_bottle, json_hash)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO formulas
+            (name, version, revision, version_scheme, desc, homepage, license, tap, deprecated, disabled, has_bottle, json_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                version = excluded.version,
+                revision = excluded.revision,
+                version_scheme = excluded.version_scheme,
+                desc = excluded.desc,
+                homepage = excluded.homepage,
+                license = excluded.license,
+                tap = excluded.tap,
+                deprecated = excluded.deprecated,
+                disabled = excluded.disabled,
+                has_bottle = excluded.has_bottle,
+                json_hash = excluded.json_hash
             "#,
             params![
                 formula.name,
                 formula.version,
                 formula.revision,
+                formula.version_scheme,
                 formula.desc,
                 formula.homepage,
                 formula.license,
@@ -641,15 +825,6 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    /// Insert an alias
-    pub fn insert_alias(&self, alias: &str, formula: &str) -> Result<()> {
-        self.tx.execute(
-            "INSERT OR IGNORE INTO aliases (alias, formula) VALUES (?, ?)",
-            params![alias, formula],
-        )?;
-        Ok(())
-    }
-
     /// Set metadata
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.tx.execute(
@@ -665,7 +840,6 @@ impl<'a> Transaction<'a> {
             r#"
             DELETE FROM dependencies;
             DELETE FROM bottles;
-            DELETE FROM aliases;
             DELETE FROM formulas;
             DELETE FROM cask_dependencies;
             DELETE FROM casks;
@@ -678,11 +852,23 @@ impl<'a> Transaction<'a> {
 
     /// Insert or update a cask
     pub fn upsert_cask(&self, cask: &CaskInfo) -> Result<()> {
+        // See `upsert_formula`: ON CONFLICT DO UPDATE keeps the external-content
+        // FTS index in sync, unlike INSERT OR REPLACE.
         self.tx.execute(
             r#"
-            INSERT OR REPLACE INTO casks
+            INSERT INTO casks
             (token, name, version, desc, homepage, tap, deprecated, disabled, artifact_type, json_hash)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(token) DO UPDATE SET
+                name = excluded.name,
+                version = excluded.version,
+                desc = excluded.desc,
+                homepage = excluded.homepage,
+                tap = excluded.tap,
+                deprecated = excluded.deprecated,
+                disabled = excluded.disabled,
+                artifact_type = excluded.artifact_type,
+                json_hash = excluded.json_hash
             "#,
             params![
                 cask.token,
@@ -713,5 +899,105 @@ impl<'a> Transaction<'a> {
     pub fn commit(self) -> Result<()> {
         self.tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    fn database_with(conn: Connection) -> Database {
+        Database {
+            conn,
+            path: PathBuf::from(":memory:"),
+        }
+    }
+
+    #[test]
+    fn imports_from_a_minimal_cask_schema() {
+        let source_conn = Connection::open_in_memory().unwrap();
+        source_conn
+            .execute_batch(
+                "CREATE TABLE casks (token TEXT PRIMARY KEY, version TEXT NOT NULL);
+                 INSERT INTO casks (token, version) VALUES ('legacy', '1.2.3');",
+            )
+            .unwrap();
+        let source = database_with(source_conn);
+
+        let mut db = Database::open_memory().unwrap();
+        assert_eq!(db.import_casks_from(&source).unwrap(), 1);
+
+        let cask = db.get_cask("legacy").unwrap().unwrap();
+        assert_eq!(cask.version, "1.2.3");
+        assert_eq!(cask.tap, "");
+        assert_eq!(cask.artifact_type, None);
+        assert_eq!(cask.json_hash, None);
+        assert!(!cask.deprecated);
+        assert!(!cask.disabled);
+    }
+
+    #[test]
+    fn imports_cask_dependencies_from_dep_value_schema() {
+        let source_conn = Connection::open_in_memory().unwrap();
+        source_conn
+            .execute_batch(
+                "CREATE TABLE casks (token TEXT PRIMARY KEY, version TEXT NOT NULL);
+                 CREATE TABLE cask_dependencies (
+                     cask TEXT NOT NULL,
+                     dep_type TEXT NOT NULL,
+                     dep_value TEXT NOT NULL
+                 );
+                 INSERT INTO casks (token, version) VALUES ('docker', '1.0');
+                 INSERT INTO cask_dependencies (cask, dep_type, dep_value)
+                     VALUES ('docker', 'formula', 'docker-cli');",
+            )
+            .unwrap();
+        let source = database_with(source_conn);
+
+        let mut db = Database::open_memory().unwrap();
+        assert_eq!(db.import_casks_from(&source).unwrap(), 1);
+        assert_eq!(
+            db.get_cask_dependents("docker-cli").unwrap(),
+            vec!["docker".to_string()]
+        );
+    }
+
+    #[test]
+    fn imports_cask_dependencies_from_dep_name_schema() {
+        let source_conn = Connection::open_in_memory().unwrap();
+        source_conn
+            .execute_batch(
+                "CREATE TABLE casks (token TEXT PRIMARY KEY, version TEXT NOT NULL);
+                 CREATE TABLE cask_dependencies (
+                     cask TEXT NOT NULL,
+                     dep_name TEXT NOT NULL,
+                     dep_type TEXT NOT NULL
+                 );
+                 INSERT INTO casks (token, version) VALUES ('docker', '1.0');
+                 INSERT INTO cask_dependencies (cask, dep_name, dep_type)
+                     VALUES ('docker', 'docker-cli', 'formula');",
+            )
+            .unwrap();
+        let source = database_with(source_conn);
+
+        let mut db = Database::open_memory().unwrap();
+        assert_eq!(db.import_casks_from(&source).unwrap(), 1);
+        assert_eq!(
+            db.get_cask_dependents("docker-cli").unwrap(),
+            vec!["docker".to_string()]
+        );
+    }
+
+    #[test]
+    fn rejects_a_cask_schema_without_required_columns() {
+        let source_conn = Connection::open_in_memory().unwrap();
+        source_conn
+            .execute_batch("CREATE TABLE casks (token TEXT PRIMARY KEY);")
+            .unwrap();
+        let source = database_with(source_conn);
+
+        let mut db = Database::open_memory().unwrap();
+        let err = db.import_casks_from(&source).unwrap_err();
+        assert!(err.to_string().contains("required column 'version'"));
     }
 }

@@ -146,7 +146,7 @@ Casks are macOS applications (like Firefox, VS Code) and Linux desktop apps.
 ### How do I install a cask?
 
 ```bash
-stout cask install firefox
+stout install --cask firefox
 ```
 
 ### Where are applications installed?
@@ -262,17 +262,37 @@ Make permanent by adding to shell rc file.
 parallel_downloads = 8
 ```
 
+### How do I change how many casks install at once?
+
+Casks are installed concurrently. Transfers follow `parallel_downloads`; the
+number of installs in flight follows `parallel_installs` (default 4).
+`parallel_downloads` is auto-tuned to `2 × CPU cores` (clamped to 4–16) and can
+be pinned in `config.toml`.
+`stout install --cask -j N ...` overrides the install count for one run.
+
+```toml
+[install]
+parallel_installs = 8
+```
+
+Casks that need the terminal (PKG installers and DMGs with a license agreement)
+always install one at a time, and two casks that write the same path never run
+at the same time.
+
 ### How do I use a mirror?
 
+Point stout at an index-layout mirror (one that serves `manifest.json`,
+`formulas/index.db.zst`, and `casks/index.db.zst`):
+
 ```bash
-stout --mirror=http://mirror.example.com install jq
+stout --mirror=https://mirror.example.com/stout-index install jq
 ```
 
 Or in config:
 
 ```toml
-[mirror]
-url = "http://mirror.example.com"
+[index]
+base_url = "https://mirror.example.com/stout-index"
 ```
 
 ---
@@ -319,7 +339,7 @@ repository, which is what every client downloads via `stout update`.
 
 ### What Rust version is required?
 
-The workspace `Cargo.toml` pins `rust-version = "1.85"`. Earlier versions
+The workspace `Cargo.toml` pins `rust-version = "1.88"`. Earlier versions
 will fail to compile from source.
 
 ### Which crates make up stout?

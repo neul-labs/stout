@@ -4,9 +4,18 @@
 //! when pre-built bottles are not available for the current platform.
 
 use crate::error::{BuildError, Error, Result};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use tracing::{debug, info};
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tracing::{debug, info, warn};
+
+/// Maximum total decompressed size of a source archive.
+const MAX_SOURCE_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum number of entries accepted from a source archive.
+const MAX_SOURCE_ENTRIES: usize = 100_000;
 
 /// Build configuration
 #[derive(Debug, Clone)]
@@ -17,14 +26,19 @@ pub struct BuildConfig {
     pub sha256: String,
     /// Formula name
     pub name: String,
-    /// Version
+    /// Version (bare, without a `_N` revision suffix)
     pub version: String,
+    /// Formula revision (folded into the Cellar directory name)
+    pub revision: u32,
     /// Homebrew prefix (e.g., /opt/homebrew)
     pub prefix: PathBuf,
     /// Cellar path (e.g., /opt/homebrew/Cellar)
     pub cellar: PathBuf,
     /// Build dependencies to ensure are installed
     pub build_deps: Vec<String>,
+    /// Dependencies whose tool directories are added to the sanitized PATH
+    /// (build + runtime + recommended).
+    pub tool_deps: Vec<String>,
     /// Number of parallel build jobs (default: auto-detect)
     pub jobs: Option<usize>,
     /// C compiler to use
@@ -62,45 +76,109 @@ impl SourceBuilder {
         }
     }
 
-    /// Build the formula from source
+    /// Validate the formula-controlled name/version before they are used as
+    /// path components (or in `remove_dir_all`).
+    fn validate_config(&self) -> Result<()> {
+        if !crate::extract::is_safe_component(&self.config.name) {
+            return Err(Error::InvalidName(self.config.name.clone()));
+        }
+        if !crate::extract::is_safe_component(&self.config.version) {
+            return Err(Error::InvalidName(self.config.version.clone()));
+        }
+        if self.config.source_url.starts_with('-') {
+            return Err(Error::InvalidName(self.config.source_url.clone()));
+        }
+        Ok(())
+    }
+
+    /// Build the formula from source.
     pub async fn build(&self) -> Result<BuildResult> {
+        let archive_path = self.prepare().await?;
+        self.build_from_archive(&archive_path)
+    }
+
+    /// Prepare a clean work directory and download the source archive.
+    ///
+    /// Separate from [`Self::build_from_archive`] so callers can download on
+    /// the async runtime and run the (long, synchronous) extraction/build on a
+    /// blocking thread.
+    pub async fn prepare(&self) -> Result<PathBuf> {
+        self.validate_config()?;
         info!(
             "Building {} {} from source",
             self.config.name, self.config.version
         );
 
-        // Create work directory
+        // Start from a clean work directory. It is reused across builds, and
+        // a previous version's tree would otherwise be picked up by the
+        // "any directory" fallback in `extract_source`.
+        match std::fs::symlink_metadata(&self.work_dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                std::fs::remove_file(&self.work_dir)?;
+            }
+            Ok(_) => std::fs::remove_dir_all(&self.work_dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         std::fs::create_dir_all(&self.work_dir)?;
 
-        // Download source
-        let archive_path = self.download_source().await?;
+        self.download_source().await
+    }
 
-        // Extract source
-        let source_dir = self.extract_source(&archive_path)?;
-
-        // Build
+    /// Extract and build from an archive previously returned by [`Self::prepare`].
+    ///
+    /// This is entirely synchronous (tar extraction plus configure/make/cmake)
+    /// and must not be called directly on a tokio worker.
+    pub fn build_from_archive(&self, archive_path: &Path) -> Result<BuildResult> {
+        let source_dir = self.extract_source(archive_path)?;
         let install_path = self.run_build(&source_dir)?;
-
         Ok(BuildResult { install_path })
     }
 
     /// Download the source archive
     async fn download_source(&self) -> Result<PathBuf> {
         use sha2::{Digest, Sha256};
+        use tokio::io::AsyncWriteExt;
 
-        let archive_name = self
+        // The URL is formula-controlled: never let its last segment escape the
+        // work directory or contain a query string.
+        let raw_name = self
             .config
             .source_url
-            .rsplit('/')
+            .split(['?', '#'])
             .next()
+            .and_then(|u| u.rsplit('/').next())
             .unwrap_or("source.tar.gz");
+        let archive_name = if crate::extract::is_safe_component(raw_name) {
+            raw_name
+        } else {
+            "source.tar.gz"
+        };
         let archive_path = self.work_dir.join(archive_name);
 
-        info!("Downloading source from {}", self.config.source_url);
+        info!(
+            "Downloading source from {}",
+            stout_util::redact_url(&self.config.source_url)
+        );
 
-        // Use reqwest to download
-        let client = reqwest::Client::new();
-        let response = client
+        stout_util::install_crypto_provider();
+        let client = stout_util::client_builder()
+            .map_err(|e| {
+                Error::Build(BuildError::DownloadFailed {
+                    package: self.config.name.clone(),
+                    reason: format!("Failed to build HTTP client: {}", e),
+                })
+            })?
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(600))
+            .build()
+            .map_err(|e| {
+                Error::Build(BuildError::DownloadFailed {
+                    package: self.config.name.clone(),
+                    reason: format!("Failed to build HTTP client: {}", e),
+                })
+            })?;
+        let mut response = client
             .get(&self.config.source_url)
             .send()
             .await
@@ -118,33 +196,67 @@ impl SourceBuilder {
             }));
         }
 
-        let bytes = response.bytes().await.map_err(|e| {
-            Error::Build(BuildError::DownloadFailed {
+        if response.content_length().unwrap_or(0) > MAX_SOURCE_EXTRACTED_BYTES {
+            return Err(Error::Build(BuildError::DownloadFailed {
                 package: self.config.name.clone(),
-                reason: format!("Failed to read: {}", e),
-            })
-        })?;
-
-        // Verify checksum (skip if not provided, e.g., for git-based sources)
-        if !self.config.sha256.is_empty() {
-            let mut hasher = Sha256::new();
-            hasher.update(&bytes);
-            let hash = hex::encode(hasher.finalize());
-
-            if hash != self.config.sha256 {
-                return Err(Error::Build(BuildError::DownloadFailed {
-                    package: self.config.name.clone(),
-                    reason: format!(
-                        "Checksum mismatch: expected {}, got {}",
-                        self.config.sha256, hash
-                    ),
-                }));
-            }
-        } else {
-            debug!("Skipping checksum verification (no sha256 provided)");
+                reason: "source archive is too large".to_string(),
+            }));
         }
 
-        std::fs::write(&archive_path, &bytes)?;
+        let mut file = tokio::fs::File::create(&archive_path).await?;
+        let mut hasher = Sha256::new();
+        let mut downloaded = 0u64;
+
+        loop {
+            let chunk = tokio::time::timeout(std::time::Duration::from_secs(120), response.chunk())
+                .await
+                .map_err(|_| {
+                    Error::Build(BuildError::DownloadFailed {
+                        package: self.config.name.clone(),
+                        reason: "download timed out (no data for 120s)".to_string(),
+                    })
+                })?
+                .map_err(|e| {
+                    Error::Build(BuildError::DownloadFailed {
+                        package: self.config.name.clone(),
+                        reason: format!("Failed to read: {}", e),
+                    })
+                })?;
+            let Some(chunk) = chunk else { break };
+            downloaded += chunk.len() as u64;
+            if downloaded > MAX_SOURCE_EXTRACTED_BYTES {
+                let _ = tokio::fs::remove_file(&archive_path).await;
+                return Err(Error::Build(BuildError::DownloadFailed {
+                    package: self.config.name.clone(),
+                    reason: "source archive is too large".to_string(),
+                }));
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+
+        // The source archive is about to be unpacked and built. Never accept
+        // it unchecked: an empty hash means the metadata was malformed.
+        if self.config.sha256.is_empty() {
+            let _ = tokio::fs::remove_file(&archive_path).await;
+            return Err(Error::Build(BuildError::DownloadFailed {
+                package: self.config.name.clone(),
+                reason: "refusing to build an unverified source archive (no sha256)".to_string(),
+            }));
+        }
+        let hash = hex::encode(hasher.finalize());
+        if hash != self.config.sha256 {
+            let _ = tokio::fs::remove_file(&archive_path).await;
+            return Err(Error::Build(BuildError::DownloadFailed {
+                package: self.config.name.clone(),
+                reason: format!(
+                    "Checksum mismatch: expected {}, got {}",
+                    self.config.sha256, hash
+                ),
+            }));
+        }
+
         debug!("Downloaded and verified source archive");
 
         Ok(archive_path)
@@ -153,16 +265,29 @@ impl SourceBuilder {
     /// Extract the source archive
     fn extract_source(&self, archive_path: &Path) -> Result<PathBuf> {
         use flate2::read::GzDecoder;
-        use tar::Archive;
 
         info!("Extracting source archive");
 
         let file = std::fs::File::open(archive_path)?;
         let decoder = GzDecoder::new(file);
-        let mut archive = Archive::new(decoder);
+        let options = stout_util::extract::ExtractOptions::new(
+            stout_util::extract::ExtractLimits::new(MAX_SOURCE_ENTRIES, MAX_SOURCE_EXTRACTED_BYTES),
+        );
+        stout_util::extract::extract_tar(
+            decoder,
+            &self.work_dir,
+            &options,
+            &mut stout_util::extract::NoopHook,
+        )
+        .map_err(|e| {
+            Error::Build(BuildError::ExtractionFailed {
+                package: self.config.name.clone(),
+                reason: e.to_string(),
+            })
+        })?;
 
-        // Extract to work directory
-        archive.unpack(&self.work_dir)?;
+        // Never trust archive symlinks: refuse any that escape the work dir.
+        crate::extract::verify_extracted_tree(&self.work_dir)?;
 
         // Find the extracted directory (usually name-version)
         let expected_dir = format!("{}-{}", self.config.name, self.config.version);
@@ -190,16 +315,20 @@ impl SourceBuilder {
 
     /// Run the build process
     fn run_build(&self, source_dir: &Path) -> Result<PathBuf> {
+        let install_version =
+            stout_state::version_string(&self.config.version, self.config.revision);
         let install_path = self
             .config
             .cellar
             .join(&self.config.name)
-            .join(&self.config.version);
+            .join(install_version);
 
         info!("Building in {:?}", source_dir);
         info!("Install path: {:?}", install_path);
 
-        // Create install directory
+        // Create install directory, remembering whether *we* created it so that
+        // a failed build only removes a keg this call is responsible for.
+        let created_install_dir = !install_path.exists();
         std::fs::create_dir_all(&install_path)?;
 
         let params = BuildParams {
@@ -208,11 +337,36 @@ impl SourceBuilder {
             jobs: self.config.get_jobs(),
             cc: self.config.cc.as_deref(),
             cxx: self.config.cxx.as_deref(),
+            path: sanitized_build_path(&self.config.prefix, &self.config.tool_deps),
+            pkg_config_path: sanitized_pkg_config_path(&self.config.prefix, &self.config.tool_deps),
         };
 
-        detect_and_build(&params, source_dir, &install_path)?;
+        if let Err(e) = detect_and_build(&params, source_dir, &install_path) {
+            if created_install_dir {
+                remove_incomplete_install_dir(&install_path);
+            }
+            return Err(e);
+        }
 
         Ok(install_path)
+    }
+}
+
+/// Remove an install directory created by this build after a failure.
+///
+/// A half-populated keg must not look like an installed package, but a keg the
+/// caller did not create is left alone. Removal errors are only logged: the
+/// build error is the one that matters to the caller.
+fn remove_incomplete_install_dir(install_path: &Path) {
+    match std::fs::remove_dir_all(install_path) {
+        Ok(()) => warn!(
+            "Removed incomplete install directory {:?} after build failure",
+            install_path
+        ),
+        Err(e) => warn!(
+            "Failed to remove incomplete install directory {:?}: {}",
+            install_path, e
+        ),
     }
 }
 
@@ -281,10 +435,191 @@ struct BuildParams<'a> {
     jobs: usize,
     cc: Option<&'a str>,
     cxx: Option<&'a str>,
+    /// Sanitised PATH (system dirs + declared build-dep tool dirs).
+    path: OsString,
+    /// Sanitised PKG_CONFIG_PATH (declared build deps only).
+    pkg_config_path: Option<OsString>,
+}
+
+/// Build a PATH for build subprocesses that cannot be shadowed by packages
+/// installed into the stout prefix.
+///
+/// System directories come first, then tool directories for declared build
+/// dependencies (`<prefix>/opt/<dep>/{bin,sbin,libexec/bin}`), then inherited
+/// PATH entries that are outside the prefix. `STOUT_BUILD_PATH` prepends extra
+/// tool directories for unusual toolchains; entries inside the prefix are
+/// still rejected.
+fn sanitized_build_path(prefix: &Path, build_deps: &[String]) -> OsString {
+    let inherited = std::env::var_os("PATH");
+    let extra = std::env::var_os("STOUT_BUILD_PATH");
+    if extra.is_some() {
+        warn!(
+            "Prepending STOUT_BUILD_PATH to the build PATH              (entries inside the prefix are still excluded)"
+        );
+    }
+    sanitized_build_path_with(prefix, build_deps, inherited.as_deref(), extra.as_deref())
+}
+
+#[cfg(test)]
+fn sanitized_build_path_from(
+    prefix: &Path,
+    build_deps: &[String],
+    inherited: Option<&OsStr>,
+) -> OsString {
+    sanitized_build_path_with(prefix, build_deps, inherited, None)
+}
+
+fn sanitized_build_path_with(
+    prefix: &Path,
+    build_deps: &[String],
+    inherited: Option<&OsStr>,
+    extra: Option<&OsStr>,
+) -> OsString {
+    let canon_prefix = std::fs::canonicalize(prefix).unwrap_or_else(|_| prefix.to_path_buf());
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push = |path: PathBuf| {
+        if seen.insert(path.clone()) {
+            dirs.push(path);
+        }
+    };
+
+    // Explicit user-supplied tool directories come first, but still may not
+    // shadow tools with binaries installed into the prefix.
+    if let Some(extra) = extra {
+        for entry in std::env::split_paths(extra) {
+            if entry.as_os_str().is_empty() || !entry.is_absolute() {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
+            if canon.starts_with(&canon_prefix) {
+                warn!(
+                    "Ignoring STOUT_BUILD_PATH entry inside the prefix: {}",
+                    entry.display()
+                );
+                continue;
+            }
+            push(entry);
+        }
+    }
+
+    for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        push(PathBuf::from(dir));
+    }
+
+    for dep in build_deps {
+        let name = dep.rsplit('/').next().unwrap_or(dep);
+        if !crate::extract::is_safe_component(name) {
+            continue;
+        }
+        for sub in ["bin", "sbin", "libexec/bin", "libexec/gnubin"] {
+            let path = prefix.join("opt").join(name).join(sub);
+            if path.is_dir() {
+                push(path);
+            }
+        }
+    }
+
+    if let Some(inherited) = inherited {
+        for entry in std::env::split_paths(inherited) {
+            if entry.as_os_str().is_empty() || !entry.is_absolute() {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
+            if canon.starts_with(&canon_prefix) {
+                debug!(
+                    "Excluding prefix entry from build PATH: {}",
+                    entry.display()
+                );
+                continue;
+            }
+            push(entry);
+        }
+    }
+
+    std::env::join_paths(&dirs).unwrap_or_else(|_| OsString::from("/usr/bin:/bin:/usr/sbin:/sbin"))
+}
+
+/// PKG_CONFIG_PATH limited to declared build dependencies plus inherited
+/// entries outside the prefix.
+fn sanitized_pkg_config_path(prefix: &Path, build_deps: &[String]) -> Option<OsString> {
+    let inherited = std::env::var_os("PKG_CONFIG_PATH");
+    sanitized_pkg_config_path_from(prefix, build_deps, inherited.as_deref())
+}
+
+fn sanitized_pkg_config_path_from(
+    prefix: &Path,
+    build_deps: &[String],
+    inherited: Option<&OsStr>,
+) -> Option<OsString> {
+    let canon_prefix = std::fs::canonicalize(prefix).unwrap_or_else(|_| prefix.to_path_buf());
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dep in build_deps {
+        let name = dep.rsplit('/').next().unwrap_or(dep);
+        if !crate::extract::is_safe_component(name) {
+            continue;
+        }
+        for sub in ["lib/pkgconfig", "share/pkgconfig", "lib64/pkgconfig"] {
+            let path = prefix.join("opt").join(name).join(sub);
+            if path.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    if let Some(inherited) = inherited {
+        for entry in std::env::split_paths(inherited) {
+            if entry.as_os_str().is_empty() || !entry.is_absolute() {
+                continue;
+            }
+            let canon = std::fs::canonicalize(&entry).unwrap_or_else(|_| entry.clone());
+            if !canon.starts_with(&canon_prefix) {
+                dirs.push(entry);
+            }
+        }
+    }
+    if dirs.is_empty() {
+        None
+    } else {
+        std::env::join_paths(&dirs).ok()
+    }
+}
+
+/// Apply the sanitised build environment to a command.
+fn apply_build_env(cmd: &mut Command, path: &OsStr, pkg_config_path: Option<&OsStr>) {
+    cmd.env("PATH", path);
+    // Never inherit code-loading or build-flag injection from the caller.
+    for var in [
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "MAKEFLAGS",
+        "MAKELEVEL",
+    ] {
+        cmd.env_remove(var);
+    }
+    match pkg_config_path {
+        Some(value) => {
+            cmd.env("PKG_CONFIG_PATH", value);
+        }
+        None => {
+            cmd.env_remove("PKG_CONFIG_PATH");
+        }
+    }
+}
+
+impl BuildParams<'_> {
+    /// Create a command with the sanitised build environment applied.
+    fn command(&self, program: impl AsRef<OsStr>) -> Command {
+        let mut cmd = Command::new(program);
+        apply_build_env(&mut cmd, &self.path, self.pkg_config_path.as_deref());
+        cmd
+    }
 }
 
 /// Apply validated CC/CXX environment variables to a command.
 fn apply_compiler_env(cmd: &mut Command, params: &BuildParams) -> Result<()> {
+    apply_build_env(cmd, &params.path, params.pkg_config_path.as_deref());
     if let Some(cc) = params.cc {
         validate_compiler_path(cc)?;
         cmd.env("CC", cc);
@@ -317,7 +652,8 @@ fn detect_and_build(params: &BuildParams, source_dir: &Path, install_path: &Path
 fn run_autogen(params: &BuildParams, source_dir: &Path) -> Result<()> {
     info!("Running autogen.sh");
 
-    let status = Command::new("./autogen.sh")
+    let status = params
+        .command("./autogen.sh")
         .current_dir(source_dir)
         .status()?;
 
@@ -334,7 +670,7 @@ fn run_autogen(params: &BuildParams, source_dir: &Path) -> Result<()> {
 fn build_autotools(params: &BuildParams, source_dir: &Path, install_path: &Path) -> Result<()> {
     info!("Using autotools build system");
 
-    let mut configure_cmd = Command::new("./configure");
+    let mut configure_cmd = params.command("./configure");
     configure_cmd
         .arg(format!("--prefix={}", install_path.display()))
         .current_dir(source_dir)
@@ -345,7 +681,7 @@ fn build_autotools(params: &BuildParams, source_dir: &Path, install_path: &Path)
         return Err(Error::Build(BuildError::configure_failed(params.name)));
     }
 
-    let mut make_cmd = Command::new("make");
+    let mut make_cmd = params.command("make");
     make_cmd
         .arg("-j")
         .arg(params.jobs.to_string())
@@ -356,7 +692,8 @@ fn build_autotools(params: &BuildParams, source_dir: &Path, install_path: &Path)
         return Err(Error::Build(BuildError::make_failed(params.name)));
     }
 
-    let install_status = Command::new("make")
+    let install_status = params
+        .command("make")
         .arg("install")
         .arg("--")
         .current_dir(source_dir)
@@ -376,7 +713,7 @@ fn build_cmake(params: &BuildParams, source_dir: &Path, install_path: &Path) -> 
     let build_dir = source_dir.join("build");
     std::fs::create_dir_all(&build_dir)?;
 
-    let mut cmake_cmd = Command::new("cmake");
+    let mut cmake_cmd = params.command("cmake");
     cmake_cmd
         .arg("..")
         .arg(format!("-DCMAKE_INSTALL_PREFIX={}", install_path.display()))
@@ -398,7 +735,8 @@ fn build_cmake(params: &BuildParams, source_dir: &Path, install_path: &Path) -> 
         }));
     }
 
-    let build_status = Command::new("cmake")
+    let build_status = params
+        .command("cmake")
         .arg("--build")
         .arg(".")
         .arg("-j")
@@ -412,7 +750,8 @@ fn build_cmake(params: &BuildParams, source_dir: &Path, install_path: &Path) -> 
         }));
     }
 
-    let install_status = Command::new("cmake")
+    let install_status = params
+        .command("cmake")
         .arg("--install")
         .arg(".")
         .current_dir(&build_dir)
@@ -437,7 +776,7 @@ fn build_make(params: &BuildParams, source_dir: &Path, install_path: &Path) -> R
     // and the runtime prefix resolves through Homebrew/stout symlinks.
     let prefix_arg = format!("PREFIX={}", install_path.display());
 
-    let mut make_cmd = Command::new("make");
+    let mut make_cmd = params.command("make");
     make_cmd
         .arg("-j")
         .arg(params.jobs.to_string())
@@ -449,7 +788,8 @@ fn build_make(params: &BuildParams, source_dir: &Path, install_path: &Path) -> R
         return Err(Error::Build(BuildError::make_failed(params.name)));
     }
 
-    let install_status = Command::new("make")
+    let install_status = params
+        .command("make")
         .arg("install")
         .arg(&prefix_arg)
         .current_dir(source_dir)
@@ -468,7 +808,7 @@ fn build_meson(params: &BuildParams, source_dir: &Path, install_path: &Path) -> 
 
     let build_dir = source_dir.join("build");
 
-    let mut setup_cmd = Command::new("meson");
+    let mut setup_cmd = params.command("meson");
     setup_cmd
         .arg("setup")
         .arg(&build_dir)
@@ -482,7 +822,8 @@ fn build_meson(params: &BuildParams, source_dir: &Path, install_path: &Path) -> 
         }));
     }
 
-    let compile_status = Command::new("meson")
+    let compile_status = params
+        .command("meson")
         .arg("compile")
         .arg("-C")
         .arg(&build_dir)
@@ -496,7 +837,8 @@ fn build_meson(params: &BuildParams, source_dir: &Path, install_path: &Path) -> 
         }));
     }
 
-    let install_status = Command::new("meson")
+    let install_status = params
+        .command("meson")
         .arg("install")
         .arg("-C")
         .arg(&build_dir)
@@ -515,7 +857,8 @@ fn build_meson(params: &BuildParams, source_dir: &Path, install_path: &Path) -> 
 fn build_cargo(params: &BuildParams, source_dir: &Path, install_path: &Path) -> Result<()> {
     info!("Using Cargo build system");
 
-    let build_status = Command::new("cargo")
+    let build_status = params
+        .command("cargo")
         .arg("build")
         .arg("--release")
         .arg("-j")
@@ -538,7 +881,9 @@ fn build_cargo(params: &BuildParams, source_dir: &Path, install_path: &Path) -> 
             let entry = entry?;
             let path = entry.path();
             if path.is_file() && is_executable(&path) {
-                let file_name = path.file_name().unwrap();
+                let Some(file_name) = path.file_name() else {
+                    continue;
+                };
                 let name = file_name.to_string_lossy();
                 if !name.contains('.') && !name.starts_with("lib") {
                     let dest = bin_dir.join(file_name);
@@ -575,6 +920,11 @@ pub struct HeadBuildConfig {
     pub cc: Option<String>,
     /// C++ compiler
     pub cxx: Option<String>,
+    /// Build dependencies whose tool directories are added to PATH
+    pub build_deps: Vec<String>,
+    /// Dependencies whose tool directories are added to the sanitized PATH
+    /// (build + runtime + recommended).
+    pub tool_deps: Vec<String>,
 }
 
 impl HeadBuildConfig {
@@ -602,6 +952,16 @@ pub struct HeadBuilder {
 }
 
 impl HeadBuilder {
+    /// Create a command with the sanitised build environment applied.
+    fn command(&self, program: impl AsRef<OsStr>) -> Command {
+        let path = sanitized_build_path(&self.config.prefix, &self.config.tool_deps);
+        let pkg_config_path =
+            sanitized_pkg_config_path(&self.config.prefix, &self.config.build_deps);
+        let mut cmd = Command::new(program);
+        apply_build_env(&mut cmd, &path, pkg_config_path.as_deref());
+        cmd
+    }
+
     /// Create a new HEAD builder
     pub fn new(config: HeadBuildConfig, work_dir: impl AsRef<Path>) -> Self {
         Self {
@@ -612,6 +972,20 @@ impl HeadBuilder {
 
     /// Build from HEAD git repository
     pub async fn build(&self) -> Result<HeadBuildResult> {
+        self.build_blocking()
+    }
+
+    /// Synchronous clone-and-build. Callers must run this on a blocking thread.
+    pub fn build_blocking(&self) -> Result<HeadBuildResult> {
+        if !crate::extract::is_safe_component(&self.config.name) {
+            return Err(Error::InvalidName(self.config.name.clone()));
+        }
+        if self.config.git_url.starts_with('-') || self.config.branch.starts_with('-') {
+            return Err(Error::InvalidName(format!(
+                "unsafe git URL/branch: {} {}",
+                self.config.git_url, self.config.branch
+            )));
+        }
         info!(
             "Building {} from HEAD ({})",
             self.config.name, self.config.git_url
@@ -639,6 +1013,9 @@ impl HeadBuilder {
 
     /// Clone the git repository
     fn clone_repository(&self) -> Result<PathBuf> {
+        if !crate::extract::is_safe_component(&self.config.name) {
+            return Err(Error::InvalidName(self.config.name.clone()));
+        }
         let repo_dir = self.work_dir.join(&self.config.name);
 
         // Remove existing directory if present
@@ -647,10 +1024,32 @@ impl HeadBuilder {
             std::fs::remove_dir_all(&repo_dir)?;
         }
 
-        info!("Cloning {}...", self.config.git_url);
+        // Reject transports that execute arbitrary commands. `ext::` runs a
+        // shell command, and `file://`/local paths are not meaningful for a
+        // formula HEAD URL.
+        if self.config.git_url.starts_with("ext::") {
+            return Err(Error::InvalidName(format!(
+                "unsafe git transport: {}",
+                self.config.git_url
+            )));
+        }
+        if let Some((scheme, _)) = self.config.git_url.split_once("://") {
+            if !matches!(scheme, "http" | "https" | "ssh" | "git") {
+                return Err(Error::InvalidName(format!(
+                    "unsupported git URL scheme: {}",
+                    scheme
+                )));
+            }
+        }
 
-        // Clone with depth 1 for efficiency (we just need the latest)
-        let mut args = vec!["clone", "--depth", "1"];
+        info!(
+            "Cloning {}...",
+            stout_util::redact_url(&self.config.git_url)
+        );
+
+        // Clone with depth 1 for efficiency (we just need the latest).
+        // Disable the ext transport as defence in depth.
+        let mut args = vec!["-c", "protocol.ext.allow=never", "clone", "--depth", "1"];
 
         // Add branch if not default
         if !self.config.branch.is_empty()
@@ -660,9 +1059,18 @@ impl HeadBuilder {
             args.extend_from_slice(&["--branch", &self.config.branch]);
         }
 
-        args.extend_from_slice(&[&self.config.git_url, repo_dir.to_str().unwrap()]);
+        let repo_dir_str = repo_dir.to_str().ok_or_else(|| {
+            Error::Build(BuildError::GitCloneFailed {
+                package: self.config.name.clone(),
+                reason: format!("repository path is not valid UTF-8: {}", repo_dir.display()),
+            })
+        })?;
+        // `--` terminates option parsing so a formula-supplied URL such as
+        // `--upload-pack=...` cannot be interpreted as a git option.
+        args.push("--");
+        args.extend_from_slice(&[&self.config.git_url, repo_dir_str]);
 
-        let status = Command::new("git").args(&args).status().map_err(|e| {
+        let status = self.command("git").args(&args).status().map_err(|e| {
             Error::Build(BuildError::GitCloneFailed {
                 package: self.config.name.clone(),
                 reason: e.to_string(),
@@ -682,7 +1090,8 @@ impl HeadBuilder {
 
     /// Get the current commit SHA from the cloned repository
     fn get_commit_sha(&self, repo_dir: &Path) -> Result<(String, String)> {
-        let output = Command::new("git")
+        let output = self
+            .command("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(repo_dir)
             .output()
@@ -717,7 +1126,9 @@ impl HeadBuilder {
         info!("Building in {:?}", source_dir);
         info!("Install path: {:?}", install_path);
 
-        // Create install directory
+        // Create install directory, remembering whether *we* created it so that
+        // a failed build only removes a keg this call is responsible for.
+        let created_install_dir = !install_path.exists();
         std::fs::create_dir_all(&install_path)?;
 
         let params = BuildParams {
@@ -726,15 +1137,131 @@ impl HeadBuilder {
             jobs: self.config.get_jobs(),
             cc: self.config.cc.as_deref(),
             cxx: self.config.cxx.as_deref(),
+            path: sanitized_build_path(&self.config.prefix, &self.config.tool_deps),
+            pkg_config_path: sanitized_pkg_config_path(&self.config.prefix, &self.config.tool_deps),
         };
 
         // HEAD builds also check for autogen.sh before configure
         if source_dir.join("autogen.sh").exists() && !source_dir.join("configure").exists() {
-            run_autogen(&params, source_dir)?;
+            if let Err(e) = run_autogen(&params, source_dir) {
+                if created_install_dir {
+                    remove_incomplete_install_dir(&install_path);
+                }
+                return Err(e);
+            }
         }
 
-        detect_and_build(&params, source_dir, &install_path)?;
+        if let Err(e) = detect_and_build(&params, source_dir, &install_path) {
+            if created_install_dir {
+                remove_incomplete_install_dir(&install_path);
+            }
+            return Err(e);
+        }
 
         Ok(install_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn build_path_excludes_prefix_and_keeps_system_dirs_first() {
+        let tmp = tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("opt/cmake/bin")).unwrap();
+
+        let inherited = std::env::join_paths([
+            prefix.join("bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("relative/bin"),
+        ])
+        .unwrap();
+
+        let path =
+            sanitized_build_path_from(&prefix, &["cmake".to_string()], Some(inherited.as_os_str()));
+        let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+
+        assert_eq!(entries.first(), Some(&PathBuf::from("/usr/bin")));
+        assert!(!entries.contains(&prefix.join("bin")));
+        assert!(entries.contains(&prefix.join("opt/cmake/bin")));
+        assert!(entries.contains(&PathBuf::from("/usr/local/bin")));
+        assert!(!entries.iter().any(|p| p == Path::new("relative/bin")));
+    }
+
+    #[test]
+    fn build_path_prepends_extra_but_still_excludes_prefix() {
+        let tmp = tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        let custom = tmp.path().join("custom/bin");
+        std::fs::create_dir_all(&custom).unwrap();
+
+        let extra = std::env::join_paths([custom.clone(), prefix.join("bin")]).unwrap();
+        let path = sanitized_build_path_with(&prefix, &[], None, Some(extra.as_os_str()));
+        let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+
+        assert_eq!(entries.first(), Some(&custom));
+        assert!(!entries.contains(&prefix.join("bin")));
+    }
+
+    #[test]
+    fn pkg_config_path_uses_only_declared_deps() {
+        let tmp = tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        std::fs::create_dir_all(prefix.join("opt/openssl/lib/pkgconfig")).unwrap();
+        std::fs::create_dir_all(prefix.join("opt/unused/lib/pkgconfig")).unwrap();
+
+        let value =
+            sanitized_pkg_config_path_from(&prefix, &["openssl".to_string()], None).unwrap();
+        let entries: Vec<PathBuf> = std::env::split_paths(&value).collect();
+
+        assert!(entries.contains(&prefix.join("opt/openssl/lib/pkgconfig")));
+        assert!(!entries
+            .iter()
+            .any(|p| p.ends_with("opt/unused/lib/pkgconfig")));
+    }
+
+    #[test]
+    fn pkg_config_path_excludes_inherited_prefix_entries() {
+        let tmp = tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        let malicious = prefix.join("opt/evil/lib/pkgconfig");
+        std::fs::create_dir_all(&malicious).unwrap();
+        std::fs::create_dir_all(tmp.path().join("safe/pkgconfig")).unwrap();
+
+        let inherited =
+            std::env::join_paths([malicious.clone(), tmp.path().join("safe/pkgconfig")]).unwrap();
+        let value =
+            sanitized_pkg_config_path_from(&prefix, &[], Some(inherited.as_os_str())).unwrap();
+        let entries: Vec<PathBuf> = std::env::split_paths(&value).collect();
+
+        assert!(!entries.contains(&malicious));
+        assert!(entries.contains(&tmp.path().join("safe/pkgconfig")));
+    }
+
+    #[test]
+    fn pkg_config_path_is_none_without_deps() {
+        let tmp = tempdir().unwrap();
+        assert!(sanitized_pkg_config_path_from(tmp.path(), &[], None).is_none());
+    }
+
+    #[test]
+    fn remove_incomplete_install_dir_deletes_only_the_keg() {
+        let tmp = tempdir().unwrap();
+        let keg = tmp.path().join("Cellar/pkg/1.0");
+        std::fs::create_dir_all(keg.join("bin")).unwrap();
+        std::fs::write(keg.join("bin/tool"), "partial").unwrap();
+
+        remove_incomplete_install_dir(&keg);
+
+        assert!(!keg.exists(), "failed build must not leave a keg behind");
+        assert!(
+            tmp.path().join("Cellar/pkg").exists(),
+            "the package directory itself must be left alone"
+        );
     }
 }

@@ -245,7 +245,7 @@ Application already installed outside of Stout.
 rm -rf /Applications/<app>.app
 
 # Or force install
-stout cask install --force <cask>
+stout install --cask --force <cask>
 ```
 
 ### "Zap leaves files behind"
@@ -306,12 +306,15 @@ EOF
 
 ### "Config file not loading"
 
-Syntax error in TOML file.
+Syntax error in the TOML file.
 
 **Solution:**
 
 ```bash
-# Validate TOML syntax
+# Validate syntax and list unrecognized keys
+stout doctor
+
+# Inspect the file
 cat ~/.stout/config.toml
 
 # Check for common issues:
@@ -322,6 +325,11 @@ cat ~/.stout/config.toml
 # Reset to defaults
 rm ~/.stout/config.toml
 ```
+
+### "A config setting has no effect"
+
+`stout doctor` lists keys stout does not recognize; the loader ignores them
+silently, so a typo looks identical to a working setting.
 
 ### "Environment variable not working"
 

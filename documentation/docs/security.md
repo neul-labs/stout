@@ -39,11 +39,19 @@ HTTP URLs are automatically upgraded to HTTPS.
 
 ### Ed25519 Signatures
 
-The package index is cryptographically signed using Ed25519:
+Stout verifies Ed25519-signed index manifests:
 
-- Every index update includes a signature
-- Signatures are verified before the index is used
-- The public key is embedded in the Stout binary
+- The verifier and embedded public key ship with Stout
+- Signatures are required by default (`require_signature = true`), in every
+  build profile including debug builds
+- Signed manifests are rejected if they are older than `max_signature_age`
+
+!!! warning "Unsigned indexes are an explicit opt-in"
+    If your index does not publish signed manifests yet, unsigned mode must be
+    enabled explicitly with `allow_unsigned = true` or by setting
+    `STOUT_ALLOW_UNSIGNED=1`. Stout warns loudly on every run while this mode is
+    active, because index metadata (including bottle URLs and checksums) is then
+    unauthenticated. Never use it for production installs.
 
 ### Signature Verification
 
@@ -51,11 +59,13 @@ The package index is cryptographically signed using Ed25519:
 Index File → SHA256 Hash → Ed25519 Verify → Public Key
 ```
 
-If verification fails, Stout refuses to use the index.
+When signatures are required, Stout refuses to use an unsigned or invalid
+index.
 
 ### Signature Freshness
 
-Signatures include a timestamp. Stout rejects signatures older than the configured maximum age (default: 7 days):
+Signatures include a timestamp. When signatures are required, Stout rejects
+signatures older than the configured maximum age (default: 7 days):
 
 ```toml
 [security]
@@ -78,6 +88,17 @@ Every package download is verified:
 4. Hashes are compared
 
 If hashes don't match, installation is aborted.
+
+### Missing Checksums Fail Closed
+
+A download whose metadata has no SHA256 (or only Homebrew's `sha256 :no_check`)
+is **refused by default** for bottles and casks, and mirror creation refuses
+casks without a checksum. An unverified artifact can be substituted by a
+compromised origin, so accepting it silently would defeat the checksum layer.
+
+`stout install --no-verify` is the explicit override. It skips verification
+for both casks and bottles and prints a security warning; use it only for
+local development with a package you trust.
 
 ### Verification Flow
 
@@ -118,8 +139,8 @@ allow_unsigned = false
 # Maximum signature age in seconds
 max_signature_age = 604800
 
-# Additional trusted public keys
-trusted_keys = []
+# Additional trusted public keys (hex-encoded Ed25519)
+additional_trusted_keys = []
 ```
 
 ### Recommended Settings
@@ -133,8 +154,12 @@ allow_unsigned = false
 max_signature_age = 604800
 ```
 
-!!! danger "Never Disable Signature Verification"
-    Setting `require_signature = false` or `allow_unsigned = true` removes critical security protections. Only do this in isolated development environments.
+!!! note "Strict by default"
+    The defaults are `require_signature = true` and `allow_unsigned = false`.
+    To use an index that does not publish signed manifests, opt in explicitly
+    with `allow_unsigned = true` or `STOUT_ALLOW_UNSIGNED=1`; Stout will warn
+    on every run. This also permits non-HTTPS index URLs, so keep it off outside
+    development.
 
 ---
 
@@ -145,7 +170,7 @@ max_signature_age = 604800
 Stout trusts:
 
 1. The embedded Neul Labs public key
-2. Any additional keys in `trusted_keys` configuration
+2. Any additional keys in `additional_trusted_keys` configuration
 3. HTTPS certificates from standard CA roots
 
 ### Custom Trust (Enterprise)
@@ -154,7 +179,7 @@ For private indexes, add your organization's public key:
 
 ```toml
 [security]
-trusted_keys = [
+additional_trusted_keys = [
     "your-base64-encoded-ed25519-public-key"
 ]
 ```
@@ -303,7 +328,7 @@ The doctor command performs more than a connectivity ping. Each run walks
 through:
 
 - Presence and permissions of `~/.stout/` and its sub-directories
-- Validity of `config.toml` (TOML parse, known keys, sane values)
+- Validity of `config.toml` (TOML parse) and a warning for keys this build does not recognize
 - Signature freshness of the cached SQLite index
 - Drift between `state.db` and the on-disk Cellar / Caskroom
 - Unrelocated Homebrew placeholders inside installed bottles

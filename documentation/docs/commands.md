@@ -24,7 +24,7 @@ stout install <package>...
 | `--ignore-dependencies` | Skip dependency installation |
 | `--cask` | Treat all packages as casks |
 | `--formula` | Treat all packages as formulas |
-| `--no-verify` | Skip checksum verification (casks) |
+| `--no-verify` | Skip checksum verification (bottles and casks, unsafe) |
 | `--appdir=<dir>` | Custom application directory (casks) |
 | `--dry-run` | Preview what would be installed |
 | `--keep-bottles` | Keep downloaded bottles after installation |
@@ -183,7 +183,7 @@ Detects drift between stout's tracked packages and what's actually installed in 
 |--------|-------------|
 | `-n, --dry-run` | Show what would change without modifying state |
 | `-y, --yes` | Apply all changes without prompting |
-| `-v, --verbose` | Show detailed output |
+| `--verbose` | Show detailed output (global) |
 
 **Examples:**
 
@@ -213,7 +213,7 @@ Scans the Homebrew Cellar and imports packages into stout's state. Also relocate
 |--------|-------------|
 | `-n, --dry-run` | Show what would be imported without modifying state |
 | `--overwrite` | Re-import packages already tracked by stout |
-| `-v, --verbose` | Show detailed output for each package |
+| `--verbose` | Show detailed output for each package (global) |
 
 **Examples:**
 
@@ -564,6 +564,9 @@ Runs diagnostics and reports issues:
 |--------|-------------|
 | `--fix` | Automatically fix issues (sync, relocate, re-sign, reinstall corrupted packages) |
 
+The command exits `1` when it reports one or more issues, so
+`stout doctor && deploy` only proceeds on a clean system.
+
 **Examples:**
 
 ```bash
@@ -578,13 +581,15 @@ stout doctor --fix
 
 ### config
 
-Show or modify configuration.
+Show the configuration in effect.
 
 ```bash
 stout config
 ```
 
-Displays current configuration settings.
+Prints the resolved prefix, Cellar, stout directory, cache and index paths,
+platform details, and the signature policy. It does not modify the
+configuration file.
 
 ---
 
@@ -650,74 +655,25 @@ stout completions <shell>
 
 ---
 
-## Cask Commands
+## Casks
 
-> **Deprecated**: `stout cask <command>` is deprecated. Use `stout <command> --cask` instead.
-> The commands below still work but will print a deprecation warning.
+Casks are macOS applications and Linux apps. They use the top-level commands
+with the `--cask` flag:
 
-Casks are macOS applications and Linux apps.
+| Task | Command |
+|------|---------|
+| Install | `stout install --cask <cask>...` |
+| Uninstall | `stout uninstall --cask <cask>...` |
+| Search | `stout search --cask <query>` |
+| Info | `stout info --cask <cask>` |
+| List | `stout list --cask` |
+| Outdated | `stout outdated --cask` |
+| Upgrade | `stout upgrade --cask [cask]...` |
 
-### cask install
-
-```bash
-stout cask install <cask>...
-```
-
-Use instead: `stout install --cask <cask>...`
-
-### cask uninstall
-
-```bash
-stout cask uninstall <cask>...
-```
-
-Use instead: `stout uninstall --cask <cask>...`
-
-**Options:**
-
-| Option | Description |
-|--------|-------------|
-| `--zap` | Remove all associated files |
-
-### cask search
-
-```bash
-stout cask search <query>
-```
-
-Use instead: `stout search --cask <query>`
-
-### cask info
-
-```bash
-stout cask info <cask>
-```
-
-Use instead: `stout info --cask <cask>`
-
-### cask list
-
-```bash
-stout cask list
-```
-
-Use instead: `stout list --cask`
-
-### cask outdated
-
-```bash
-stout cask outdated
-```
-
-Use instead: `stout outdated --cask`
-
-### cask upgrade
-
-```bash
-stout cask upgrade [cask]...
-```
-
-Use instead: `stout upgrade --cask [cask]...`
+`stout uninstall --cask --zap <cask>` also removes associated preferences and
+caches. A cask's `uninstall` stanza is honored as well: `delete`/`trash` paths
+are removed, `pkgutil` receipts are forgotten, and `launchctl` services are
+unloaded (see [Casks](casks.md#uninstall)).
 
 ---
 
@@ -754,6 +710,11 @@ stout bundle dump > Brewfile
 stout bundle check
 ```
 
+Only tap, formula, cask, `mas`, `whalebrew`, and `vscode` names are honored.
+Other Brewfile DSL options (for example `link:`, `args:`, `restart_service:`,
+or `cask_args` values) are parsed and ignored; `stout` does not silently
+pretend to support them.
+
 ---
 
 ### snapshot
@@ -773,8 +734,8 @@ stout snapshot <command>
 | `show <name>` | Show snapshot details |
 | `restore <name>` | Restore a snapshot |
 | `delete <name>` | Delete a snapshot |
-| `export <name> <file>` | Export snapshot to file |
-| `import <file>` | Import snapshot from file |
+| `export <name> [file]` | Export snapshot to `file` (or stdout) |
+| `import [file]` | Import snapshot from `file` (or stdin) |
 
 ---
 
@@ -859,10 +820,13 @@ stout mirror create ./mirror jq curl wget git
 
 # Serve on local network
 stout mirror serve ./mirror --port 9000
-
-# Use mirror
-stout --mirror=http://localhost:9000 install jq
 ```
+
+!!! note
+    `stout mirror create` produces an offline package bundle. To install from
+    a mirror with `--mirror`, point it at an **index-layout** mirror
+    (`manifest.json`, `formulas/index.db.zst`, `casks/index.db.zst`); mirror
+    bundles are not consumed directly by the installer yet.
 
 ---
 
@@ -941,26 +905,14 @@ Run package tests.
 stout test <package>
 ```
 
-Runs the test block defined in the formula.
+Runs a smoke test on each installed binary: it tries `--version`, then
+`--help`, with a 15-second timeout and stdin closed so interactive programs
+cannot hang. A non-zero exit status is a failure.
 
----
-
-### analytics
-
-Manage usage analytics.
-
-```bash
-stout analytics <command>
-```
-
-**Subcommands:**
-
-| Command | Description |
-|---------|-------------|
-| `status` | Show analytics status |
-| `on` | Enable analytics |
-| `off` | Disable analytics |
-| `what` | Show what data is collected |
+!!! note
+    Formula `test do` blocks are Ruby and are not included in the index JSON,
+    so stout cannot execute them. Use the upstream formula's own test command
+    if you need the exact upstream assertions.
 
 ---
 
@@ -971,7 +923,7 @@ These options work with most commands:
 | Option | Description |
 |--------|-------------|
 | `--prefix=<path>` | Use custom prefix |
-| `--mirror=<url>` | Use custom mirror |
+| `--mirror=<url>` | Use an alternate index base URL (mirror) |
 | `--verbose` | Show detailed output |
 | `--quiet` | Suppress output |
 | `--json` | Output as JSON (where supported) |
@@ -997,7 +949,7 @@ Every subcommand documented above corresponds to a module under
 | `audit` | `src/cli/audit.rs` (delegates to `stout-audit` crate) |
 | `mirror` | `src/cli/mirror.rs` (delegates to `stout-mirror` crate) |
 | `prefix` | `src/cli/prefix.rs` |
-| `bottle`, `create`, `test`, `analytics` | `src/cli/{bottle,create,test,analytics}.rs` |
+| `bottle`, `create`, `test` | `src/cli/{bottle,create,test}.rs` |
 | `sync`, `import`, `first_run` | `src/cli/{sync,import,first_run}.rs` |
 
 ---
@@ -1031,10 +983,12 @@ The binary ships its own help text. For scripted documentation or man pages:
 stout install --help
 stout doctor --help
 
-# Generate man pages (requires release build; uses clap_mangen)
+# Generate shell completions
 stout completions bash > completions.bash
+
+# Generate roff man pages (stout.1 plus one page per subcommand; requires --features man)
+stout man --out man
 ```
 
-The build script (`build.rs`) emits shell completions and man pages into the
-target directory during a release build, so the published tarballs already
-contain them under `completions/` and `share/man/`.
+Man pages are rendered from the live CLI definition, so they can never drift
+from the actual flags.

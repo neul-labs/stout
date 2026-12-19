@@ -1,10 +1,11 @@
 //! Audit command - scan for vulnerabilities in installed packages
 
+use super::CliContext;
 use anyhow::{bail, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_audit::{AuditReport, Severity, VulnDatabase, VulnDatabaseConfig};
-use stout_state::{InstalledPackages, Paths};
+use stout_state::InstalledPackages;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -19,6 +20,10 @@ pub struct Args {
     /// Output format (text, json)
     #[arg(long, short, default_value = "text")]
     pub format: OutputFormat,
+
+    /// Output JSON (shorthand for --format json)
+    #[arg(long)]
+    pub json: bool,
 
     /// Minimum severity to report (low, medium, high, critical)
     #[arg(long, default_value = "low")]
@@ -77,7 +82,7 @@ impl std::str::FromStr for SeverityArg {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
 
     // Load installed packages
     let installed = InstalledPackages::load(&paths)?;
@@ -101,38 +106,65 @@ pub async fn run(args: Args) -> Result<()> {
             .collect()
     };
 
+    // `--json` output must contain nothing but the report on stdout, so
+    // progress messages are either suppressed or written to stderr.
+    let format = if args.json {
+        OutputFormat::Json
+    } else {
+        args.format.clone()
+    };
+    let json = matches!(format, OutputFormat::Json);
+
     if packages_to_audit.is_empty() {
-        println!("{}", style("No packages to audit").yellow());
-        return Ok(());
+        // Nothing installed at all is fine; explicitly naming packages that
+        // are not installed is an error (exit non-zero, like `search`/`info`).
+        if args.packages.is_empty() {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&AuditReport::default())?);
+            } else {
+                crate::outln!("{}", style("No packages to audit").yellow());
+            }
+            return Ok(());
+        }
+        bail!(
+            "None of the specified packages are installed: {}",
+            args.packages.join(", ")
+        );
     }
 
     // Get or download vulnerability database
     let config = VulnDatabaseConfig::default();
 
     let db = if args.update || !VulnDatabase::exists(&config) {
-        println!("{}", style("Updating vulnerability database...").dim());
+        if !json {
+            crate::outln!("{}", style("Updating vulnerability database...").dim());
+        }
         VulnDatabase::download_and_open(config).await?
     } else {
         match VulnDatabase::open(config.clone()) {
             Ok(db) => db,
             Err(_) => {
-                println!("{}", style("Downloading vulnerability database...").dim());
+                if !json {
+                    crate::outln!("{}", style("Downloading vulnerability database...").dim());
+                }
                 VulnDatabase::download_and_open(config).await?
             }
         }
     };
 
     // Run the audit
-    println!(
-        "\n{} {} packages for vulnerabilities...\n",
-        style("Auditing").cyan().bold(),
-        packages_to_audit.len()
-    );
+    if !json {
+        crate::outln!(
+            "\n{} {} packages for vulnerabilities...\n",
+            style("Auditing").cyan().bold(),
+            packages_to_audit.len()
+        );
+    }
 
     let report = db.audit_packages(&packages_to_audit)?;
 
     // Output results
-    match args.format {
+    match format {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
@@ -156,19 +188,19 @@ pub async fn run(args: Args) -> Result<()> {
 
 fn print_text_report(report: &AuditReport, min_severity: Severity, show_unmapped: bool) {
     if !report.has_findings() {
-        println!(
+        crate::outln!(
             "{}",
             style("No known vulnerabilities found!").green().bold()
         );
-        println!("  Scanned {} packages", report.scanned_formulas.len());
+        crate::outln!("  Scanned {} packages", report.scanned_formulas.len());
 
         if !report.unmapped_formulas.is_empty() {
-            println!(
+            crate::outln!(
                 "  {} packages have no vulnerability data",
                 report.unmapped_formulas.len()
             );
         }
-        println!();
+        crate::outln!();
         return;
     }
 
@@ -188,7 +220,7 @@ fn print_text_report(report: &AuditReport, min_severity: Severity, show_unmapped
             Severity::Low => style("LOW").blue(),
         };
 
-        println!(
+        crate::outln!(
             "{} {} in {} {}",
             sev_display,
             style(&finding.id).cyan(),
@@ -197,52 +229,48 @@ fn print_text_report(report: &AuditReport, min_severity: Severity, show_unmapped
         );
 
         if let Some(summary) = &finding.summary {
-            // Truncate long summaries
-            let summary = if summary.len() > 100 {
-                format!("{}...", &summary[..100])
-            } else {
-                summary.clone()
-            };
-            println!("  {}", summary);
+            // Truncate long summaries (by characters, so UTF-8 stays valid)
+            let summary = crate::output::truncate_chars(summary, 100);
+            crate::outln!("  {}", summary);
         }
 
         if let Some(fixed) = &finding.fixed_version {
-            println!("  {} {}", style("Fix:").green(), fixed);
+            crate::outln!("  {} {}", style("Fix:").green(), fixed);
         }
 
         if !finding.references.is_empty() {
-            println!(
+            crate::outln!(
                 "  {} {}",
                 style("More info:").dim(),
                 finding.references.first().unwrap()
             );
         }
 
-        println!();
+        crate::outln!();
     }
 
     // Summary
     let counts = &report.severity_counts;
-    println!("{}", style("Summary").bold().underlined());
+    crate::outln!("{}", style("Summary").bold().underlined());
 
     if counts.critical > 0 {
-        println!("  {} critical", style(counts.critical).magenta().bold());
+        crate::outln!("  {} critical", style(counts.critical).magenta().bold());
     }
     if counts.high > 0 {
-        println!("  {} high", style(counts.high).red().bold());
+        crate::outln!("  {} high", style(counts.high).red().bold());
     }
     if counts.medium > 0 {
-        println!("  {} medium", style(counts.medium).yellow());
+        crate::outln!("  {} medium", style(counts.medium).yellow());
     }
     if counts.low > 0 {
-        println!("  {} low", style(counts.low).blue());
+        crate::outln!("  {} low", style(counts.low).blue());
     }
     if counts.unknown > 0 {
-        println!("  {} unknown severity", style(counts.unknown).dim());
+        crate::outln!("  {} unknown severity", style(counts.unknown).dim());
     }
 
-    println!();
-    println!(
+    crate::outln!();
+    crate::outln!(
         "  {} total vulnerabilities in {} packages",
         style(report.total_findings()).white().bold(),
         report.findings.len()
@@ -250,12 +278,12 @@ fn print_text_report(report: &AuditReport, min_severity: Severity, show_unmapped
 
     // Show unmapped packages if requested
     if show_unmapped && !report.unmapped_formulas.is_empty() {
-        println!();
-        println!("{}", style("Packages without vulnerability data:").dim());
+        crate::outln!();
+        crate::outln!("{}", style("Packages without vulnerability data:").dim());
         for formula in &report.unmapped_formulas {
-            println!("  - {}", formula);
+            crate::outln!("  - {}", formula);
         }
     }
 
-    println!();
+    crate::outln!();
 }

@@ -10,18 +10,19 @@ keywords = ["security", "vulnerability", "cve", "audit", "package-security"]
 categories = ["development-tools", "cryptography"]
 
 [dependencies]
-stout-index.workspace = true
+stout-util.workspace = true
 stout-state.workspace = true
 rusqlite.workspace = true
 reqwest.workspace = true
-tokio.workspace = true
 zstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+hex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 dirs.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 # Proptest 1.12 raises its MSRV above the workspace Rust 1.85.

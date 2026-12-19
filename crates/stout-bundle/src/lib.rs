@@ -12,4 +12,6 @@ mod snapshot;
 
 pub use error::{Error, Result};
 pub use parser::{BrewEntry, Brewfile, CaskEntry, MasEntry, TapEntry};
-pub use snapshot::{Snapshot, SnapshotManager};
+pub use snapshot::{
+    MasSnapshot, Snapshot, SnapshotManager, TapSnapshot, VscodeSnapshot, WhalebrewSnapshot,
+};

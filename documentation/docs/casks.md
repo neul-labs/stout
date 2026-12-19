@@ -20,16 +20,10 @@ Unlike formulas (command-line tools), casks install GUI applications.
 ### Search for Applications
 
 ```bash
-stout cask search firefox
+stout search --cask firefox
 ```
 
 ### Install an Application
-
-```bash
-stout cask install firefox
-```
-
-Or use the `--cask` flag with install:
 
 ```bash
 stout install --cask firefox
@@ -38,13 +32,13 @@ stout install --cask firefox
 ### List Installed Applications
 
 ```bash
-stout cask list
+stout list --cask
 ```
 
 ### Get Application Info
 
 ```bash
-stout cask info visual-studio-code
+stout info --cask visual-studio-code
 ```
 
 ---
@@ -56,24 +50,44 @@ stout cask info visual-studio-code
 Remove an application:
 
 ```bash
-stout cask uninstall firefox
+stout uninstall --cask firefox
 ```
 
 ### Uninstall with Zap
 
-Remove application and all associated files (preferences, caches, etc.):
-
 ```bash
-stout cask uninstall --zap firefox
+stout uninstall --cask --zap firefox
 ```
 
 !!! warning
-    The `--zap` option removes user preferences and data. Use with caution.
+    `--zap` is accepted but not fully implemented yet. It removes the
+    application only; preferences, caches and support files are left in place,
+    and stout prints a warning saying so.
+
+If stout has no install metadata for a cask (for example one installed by
+Homebrew), uninstall derives artifact paths from the cask definition.
+
+Uninstall also honors the cask's `uninstall` stanza, which is how PKG-based
+casks such as `microsoft-teams` are removed:
+
+- `delete` / `trash` / `rmdir` paths are removed (paths inside `/Library` or
+  otherwise root-owned are removed through `sudo rm` when needed),
+- `pkgutil` receipts are forgotten with `sudo pkgutil --forget` (the receipts
+  created by a PKG install are also recorded at install time),
+- `launchctl` services are unloaded and `quit` applications are asked to quit
+  first.
+
+`script` and `signal` directives are never executed; they are reported instead.
+Paths using globs (`*`, `?`, `[`) or Ruby interpolation stout cannot resolve are
+reported and left in place.
+
+Any path that is deliberately left alone is printed as a warning, and stout
+exits non-zero when an uninstall could not remove anything at all.
 
 ### Check for Updates
 
 ```bash
-stout cask outdated
+stout outdated --cask
 ```
 
 ### Upgrade Applications
@@ -81,14 +95,23 @@ stout cask outdated
 Upgrade a specific application:
 
 ```bash
-stout cask upgrade firefox
+stout upgrade --cask firefox
 ```
 
 Upgrade all applications:
 
 ```bash
-stout cask upgrade
+stout upgrade --cask
 ```
+
+---
+
+## macOS Version Requirements
+
+Casks that declare a `depends_on macos:` minimum, exact version set, or
+comparison are refused when the running macOS version does not satisfy it. The
+check runs before the artifact is downloaded, so nothing is cached for an
+incompatible system.
 
 ---
 
@@ -111,34 +134,34 @@ stout cask upgrade
 ### Browsers
 
 ```bash
-stout cask install firefox
-stout cask install google-chrome
-stout cask install brave-browser
+stout install --cask firefox
+stout install --cask google-chrome
+stout install --cask brave-browser
 ```
 
 ### Development Tools
 
 ```bash
-stout cask install visual-studio-code
-stout cask install iterm2
-stout cask install docker
-stout cask install postman
+stout install --cask visual-studio-code
+stout install --cask iterm2
+stout install --cask docker
+stout install --cask postman
 ```
 
 ### Productivity
 
 ```bash
-stout cask install slack
-stout cask install notion
-stout cask install 1password
+stout install --cask slack
+stout install --cask notion
+stout install --cask 1password
 ```
 
 ### Media
 
 ```bash
-stout cask install vlc
-stout cask install spotify
-stout cask install obs
+stout install --cask vlc
+stout install --cask spotify
+stout install --cask obs
 ```
 
 ---
@@ -148,15 +171,7 @@ stout cask install obs
 ### Force Reinstall
 
 ```bash
-stout cask install --force firefox
-```
-
-### Skip Quarantine (macOS)
-
-By default, macOS quarantines downloaded applications. To skip:
-
-```bash
-stout cask install --no-quarantine some-app
+stout install --cask --force firefox
 ```
 
 ---
@@ -206,7 +221,7 @@ xattr -d com.apple.quarantine /Applications/SomeApp.app
 Check if the cask includes a binary:
 
 ```bash
-stout cask info some-app
+stout info --cask some-app
 ```
 
 If it doesn't add to PATH, launch from Applications folder.
@@ -216,31 +231,8 @@ If it doesn't add to PATH, launch from Applications folder.
 Uninstall the existing version first, or use `--force`:
 
 ```bash
-stout cask install --force some-app
+stout install --cask --force some-app
 ```
-
----
-
-## Preferred Syntax: `--cask` Flag
-
-The `stout cask <command>` subcommand exists for muscle-memory compatibility
-with `brew cask` but is deprecated in current releases. Each invocation now
-prints a deprecation notice pointing at the canonical form, which uses the
-`--cask` flag on the top-level command:
-
-| Deprecated | Preferred |
-|------------|-----------|
-| `stout cask install firefox` | `stout install --cask firefox` |
-| `stout cask uninstall firefox` | `stout uninstall --cask firefox` |
-| `stout cask search browser` | `stout search --cask browser` |
-| `stout cask info visual-studio-code` | `stout info --cask visual-studio-code` |
-| `stout cask list` | `stout list --cask` |
-| `stout cask outdated` | `stout outdated --cask` |
-| `stout cask upgrade` | `stout upgrade --cask` |
-
-Cask logic lives in the `stout-cask` crate and is dispatched from
-`src/cli/cask.rs` for the deprecated path and from each top-level command
-module for the canonical path.
 
 ---
 

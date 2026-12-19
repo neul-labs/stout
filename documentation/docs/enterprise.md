@@ -48,7 +48,7 @@ Host your own package index for internal packages or to control available softwa
    base_url = "https://packages.internal.company.com/stout-index"
 
    [security]
-   trusted_keys = ["your-public-key-base64"]
+   additional_trusted_keys = ["your-hex-encoded-public-key"]
    ```
 
 ### Self-Signed Index
@@ -64,11 +64,12 @@ openssl pkey -in private.pem -pubout -out public.pem
 cat public.pem | base64 -w0
 ```
 
-Add to client configuration:
+Convert the public key to the hex form stout expects and add it to the client
+configuration:
 
 ```toml
 [security]
-trusted_keys = ["base64-encoded-public-key-here"]
+additional_trusted_keys = ["hex-encoded-public-key-here"]
 ```
 
 ---
@@ -147,25 +148,19 @@ cp -r ./mirror /mnt/usb/stout-mirror
 
 ### Serve Locally
 
-On the air-gapped machine:
-
-```bash
-stout mirror serve /mnt/usb/stout-mirror --port 9000
-```
-
-### Configure Clients
-
-```toml
-[index]
-base_url = "http://localhost:9000"
-auto_update = false
-```
-
-Or use file:// URLs:
+On the air-gapped machine, install straight from the bundle (no server needed):
 
 ```bash
 stout --mirror=file:///mnt/usb/stout-mirror install jq
 ```
+
+`stout mirror serve` exists to hand a bundle to other machines that then copy
+it locally; installation always reads a bundle from disk.
+
+An index-layout copy has to be served over HTTP (a `file://` index URL is
+rejected with an explanation), for example
+`python3 -m http.server 8000 --directory /mnt/usb/stout-index` followed by
+`--mirror=http://localhost:8000`.
 
 ### Verify Mirror Integrity
 
@@ -240,14 +235,8 @@ Cache the stout directory for faster CI:
 stout --quiet bundle install
 ```
 
-Or in configuration:
-
-```toml
-[output]
-color = false
-progress = false
-verbosity = "quiet"
-```
+Output is controlled per invocation with `--quiet` / `--verbose`; there is no
+configuration file equivalent.
 
 ---
 
@@ -436,17 +425,13 @@ For Ansible-style fleets, ship the binary and a templated `config.toml`:
     STOUT_INSTALL_DIR: "/usr/local/bin"
     STOUT_NO_MODIFY_PATH: "1"
 
-- name: Drop org config
+- name: Drop per-user config
   ansible.builtin.template:
     src: stout-config.toml.j2
-    dest: "/etc/stout/config.toml"
+    dest: "{{ ansible_env.HOME }}/.stout/config.toml"
     mode: "0644"
-
-- name: Point users at it
-  ansible.builtin.lineinfile:
-    path: /etc/environment
-    line: 'STOUT_CONFIG=/etc/stout/config.toml'
 ```
 
-`STOUT_CONFIG` overrides the per-user config path, which makes it easy to
-ship one organisation-wide policy file without touching every home directory.
+There is no system-wide config path: stout always reads `~/.stout/config.toml`,
+so a fleet policy is deployed into each user's home directory (or provisioned
+by a login script) rather than pointed at with an environment variable.

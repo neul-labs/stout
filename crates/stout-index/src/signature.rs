@@ -10,8 +10,8 @@
 use crate::error::{Error, Result};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
 /// Default public key for stout-index (neul-labs/stout-index)
@@ -19,6 +19,28 @@ use tracing::{debug, info, warn};
 /// The corresponding private key is kept secure in GitHub Secrets.
 pub const DEFAULT_PUBLIC_KEY_HEX: &str =
     "e58d628836f72ecc7f6964ba2b70523d7c1c46512441ef8eccf2fa55ad0258f2";
+
+/// Build the canonical signed string for an index manifest.
+///
+/// This is the single source of truth for the signed payload and MUST match
+/// the server-side signing implementation (see `documentation/docs/security.md`):
+///
+/// ```text
+/// stout-index:v{version}:{index_sha256}:{signed_at}:{index_version}:{formula_count}:{cask_count}
+/// ```
+pub fn canonical_signed_string(
+    version: u32,
+    index_sha256: &str,
+    signed_at: u64,
+    index_version: &str,
+    formula_count: usize,
+    cask_count: usize,
+) -> String {
+    format!(
+        "stout-index:v{}:{}:{}:{}:{}:{}",
+        version, index_sha256, signed_at, index_version, formula_count, cask_count
+    )
+}
 
 /// Signed manifest containing index metadata and signature
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +65,9 @@ pub struct SignedManifest {
 pub struct SignatureVerifier {
     /// Trusted public keys (can have multiple for key rotation)
     public_keys: Vec<VerifyingKey>,
+    /// When set, reject manifests whose `signed_at` is older than this many
+    /// seconds (replay protection). `None` means no freshness enforcement.
+    max_age_seconds: Option<u64>,
 }
 
 impl SignatureVerifier {
@@ -56,6 +81,7 @@ impl SignatureVerifier {
         let key = parse_public_key(public_key_hex)?;
         Ok(Self {
             public_keys: vec![key],
+            max_age_seconds: None,
         })
     }
 
@@ -65,7 +91,38 @@ impl SignatureVerifier {
         for key_hex in public_keys_hex {
             keys.push(parse_public_key(key_hex)?);
         }
-        Ok(Self { public_keys: keys })
+        Ok(Self {
+            public_keys: keys,
+            max_age_seconds: None,
+        })
+    }
+
+    /// Enforce that a signed manifest is no older than `max_age_seconds`.
+    pub fn with_max_age(mut self, max_age_seconds: u64) -> Self {
+        self.max_age_seconds = Some(max_age_seconds);
+        self
+    }
+
+    /// Reject a `signed_at` that is older than the configured max age (or, as a
+    /// sanity check, implausibly far in the future).
+    fn check_freshness(&self, signed_at: u64) -> Result<()> {
+        let Some(max_age) = self.max_age_seconds else {
+            return Ok(());
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if signed_at > now.saturating_add(300) {
+            return Err(Error::SignatureInvalid(format!(
+                "manifest signed_at {signed_at} is in the future (now {now})"
+            )));
+        }
+        let age = now.saturating_sub(signed_at);
+        if age > max_age {
+            return Err(Error::SignatureExpired(age, max_age));
+        }
+        Ok(())
     }
 
     /// Add a trusted public key
@@ -84,15 +141,15 @@ impl SignatureVerifier {
     ///
     /// Returns true if the manifest signature is valid for any of the trusted keys
     pub fn verify_manifest(&self, manifest: &SignedManifest) -> Result<bool> {
-        // Reconstruct the signed data (everything except the signature)
-        let signed_data = format!(
-            "stout-index:v{}:{}:{}:{}:{}:{}",
+        // Reconstruct the signed data (everything except the signature) using
+        // the shared canonical formatter.
+        let signed_data = canonical_signed_string(
             manifest.version,
-            manifest.index_sha256,
+            &manifest.index_sha256,
             manifest.signed_at,
-            manifest.index_version,
+            &manifest.index_version,
             manifest.formula_count,
-            manifest.cask_count.unwrap_or(0)
+            manifest.cask_count.unwrap_or(0),
         );
 
         debug!("Verifying signature for manifest");
@@ -107,6 +164,7 @@ impl SignatureVerifier {
         // Try each public key
         for key in &self.public_keys {
             if key.verify(signed_data.as_bytes(), &signature).is_ok() {
+                self.check_freshness(manifest.signed_at)?;
                 info!("Manifest signature verified successfully");
                 return Ok(true);
             }
@@ -200,21 +258,14 @@ fn parse_public_key(hex_key: &str) -> Result<VerifyingKey> {
         .map_err(|e| Error::SignatureInvalid(format!("Invalid public key: {}", e)))
 }
 
-/// Compute SHA-256 hash of a file
+/// Compute SHA-256 hash of a file, streaming it in fixed-size chunks.
 pub fn compute_file_sha256(path: &Path) -> Result<String> {
-    let data = std::fs::read(path)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&data);
-    let hash = hasher.finalize();
-    Ok(hex::encode(hash))
+    stout_util::sha256_file(path).map_err(Error::from)
 }
 
 /// Compute SHA-256 hash of data
 pub fn compute_sha256(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    let hash = hasher.finalize();
-    hex::encode(hash)
+    stout_util::sha256_bytes(data)
 }
 
 /// Trusted key configuration
@@ -230,6 +281,21 @@ pub struct TrustedKeys {
     pub max_age_seconds: Option<u64>,
 }
 
+impl TrustedKeys {
+    /// Build a [`SignatureVerifier`] that trusts every key in this set
+    /// (primary + additional rotation keys).
+    pub fn verifier(&self) -> Result<SignatureVerifier> {
+        let keys: Vec<&str> = std::iter::once(self.primary.as_str())
+            .chain(self.additional.iter().map(|k| k.as_str()))
+            .collect();
+        let mut verifier = SignatureVerifier::with_public_keys(&keys)?;
+        if let Some(max_age) = self.max_age_seconds {
+            verifier = verifier.with_max_age(max_age);
+        }
+        Ok(verifier)
+    }
+}
+
 impl Default for TrustedKeys {
     fn default() -> Self {
         Self {
@@ -243,6 +309,7 @@ impl Default for TrustedKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
 
     #[test]
     fn test_compute_sha256() {
@@ -272,5 +339,153 @@ mod tests {
             signed_at: 0,
         };
         assert!(!invalid.is_valid());
+    }
+
+    /// Build a signed manifest with a generated keypair.
+    fn sign_manifest(signing_key: &SigningKey, manifest: &mut SignedManifest) {
+        let data = canonical_signed_string(
+            manifest.version,
+            &manifest.index_sha256,
+            manifest.signed_at,
+            &manifest.index_version,
+            manifest.formula_count,
+            manifest.cask_count.unwrap_or(0),
+        );
+        use ed25519_dalek::Signer;
+        manifest.signature = hex::encode(signing_key.sign(data.as_bytes()).to_bytes());
+    }
+
+    fn sample_manifest() -> SignedManifest {
+        SignedManifest {
+            version: 1,
+            index_sha256: "ab".repeat(32),
+            signed_at: 1_700_000_000,
+            index_version: "2024.01.01".to_string(),
+            formula_count: 7500,
+            cask_count: Some(5000),
+            signature: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_canonical_string_matches_documented_format() {
+        assert_eq!(
+            canonical_signed_string(1, "abc", 42, "v1", 7, 3),
+            "stout-index:v1:abc:42:v1:7:3"
+        );
+    }
+
+    #[test]
+    fn test_valid_signature_accepted() {
+        // Deterministic keypair from a fixed seed (no RNG dependency needed).
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let public_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let verifier = SignatureVerifier::with_public_key(&public_hex).unwrap();
+
+        let mut manifest = sample_manifest();
+        sign_manifest(&signing_key, &mut manifest);
+
+        assert!(verifier.verify_manifest(&manifest).unwrap());
+    }
+
+    #[test]
+    fn test_tampered_manifest_rejected() {
+        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+        let public_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let verifier = SignatureVerifier::with_public_key(&public_hex).unwrap();
+
+        let mut manifest = sample_manifest();
+        sign_manifest(&signing_key, &mut manifest);
+        assert!(verifier.verify_manifest(&manifest).unwrap());
+
+        // Change the signed payload without re-signing.
+        manifest.index_sha256 = "cd".repeat(32);
+        assert!(!verifier.verify_manifest(&manifest).unwrap());
+
+        // Changing the formula count must also invalidate the signature.
+        let mut manifest2 = sample_manifest();
+        sign_manifest(&signing_key, &mut manifest2);
+        manifest2.formula_count += 1;
+        assert!(!verifier.verify_manifest(&manifest2).unwrap());
+    }
+
+    #[test]
+    fn test_max_age_rejects_stale_signature() {
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let public_hex = hex::encode(signing_key.verifying_key().to_bytes());
+
+        // sample_manifest() uses a long-past signed_at (1_700_000_000).
+        let mut manifest = sample_manifest();
+        sign_manifest(&signing_key, &mut manifest);
+
+        let permissive = SignatureVerifier::with_public_key(&public_hex).unwrap();
+        assert!(permissive.verify_manifest(&manifest).unwrap());
+
+        let strict = SignatureVerifier::with_public_key(&public_hex)
+            .unwrap()
+            .with_max_age(60);
+        assert!(matches!(
+            strict.verify_manifest(&manifest),
+            Err(Error::SignatureExpired(_, 60))
+        ));
+    }
+
+    #[test]
+    fn test_max_age_accepts_fresh_signature() {
+        let signing_key = SigningKey::from_bytes(&[12u8; 32]);
+        let public_hex = hex::encode(signing_key.verifying_key().to_bytes());
+
+        let mut manifest = sample_manifest();
+        manifest.signed_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        sign_manifest(&signing_key, &mut manifest);
+
+        let strict = SignatureVerifier::with_public_key(&public_hex)
+            .unwrap()
+            .with_max_age(3600);
+        assert!(strict.verify_manifest(&manifest).unwrap());
+    }
+
+    #[test]
+    fn test_wrong_key_rejected() {
+        let signing_key = SigningKey::from_bytes(&[3u8; 32]);
+        let other_key = SigningKey::from_bytes(&[4u8; 32]);
+        let verifier =
+            SignatureVerifier::with_public_key(&hex::encode(other_key.verifying_key().to_bytes()))
+                .unwrap();
+
+        let mut manifest = sample_manifest();
+        sign_manifest(&signing_key, &mut manifest);
+        assert!(!verifier.verify_manifest(&manifest).unwrap());
+    }
+
+    #[test]
+    fn test_trusted_keys_verifier() {
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let keys = TrustedKeys {
+            primary: hex::encode(signing_key.verifying_key().to_bytes()),
+            additional: vec![],
+            max_age_seconds: Some(100),
+        };
+        let verifier = keys.verifier().unwrap();
+
+        // A freshly signed manifest verifies under the configured max age.
+        let mut fresh = sample_manifest();
+        fresh.signed_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        sign_manifest(&signing_key, &mut fresh);
+        assert!(verifier.verify_manifest(&fresh).unwrap());
+
+        // The same key set rejects a stale (replayable) manifest.
+        let mut stale = sample_manifest();
+        sign_manifest(&signing_key, &mut stale);
+        assert!(matches!(
+            verifier.verify_manifest(&stale),
+            Err(Error::SignatureExpired(_, 100))
+        ));
     }
 }

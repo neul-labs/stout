@@ -1,13 +1,14 @@
 //! Import command — import existing Homebrew packages into Stout's state
 
-use anyhow::Result;
+use super::CliContext;
+use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_cask::InstalledCasks;
 use stout_install::cask_scan::scan_caskroom;
 use stout_install::cellar::{scan_cellar, scan_cellar_package, timestamp_to_iso, CellarPackage};
 use stout_install::relocate_bottle;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::{now_rfc3339, InstalledPackages, Paths};
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -21,19 +22,15 @@ pub struct Args {
     /// Re-import packages already tracked by Stout
     #[arg(long)]
     pub overwrite: bool,
-
-    /// Show detailed output for each package
-    #[arg(short, long)]
-    pub verbose: bool,
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     paths.ensure_dirs()?;
 
-    let mut installed = InstalledPackages::load(&paths)?;
+    let installed = InstalledPackages::load(&paths)?;
 
-    println!("\n{}...", style("Scanning Homebrew").cyan());
+    crate::output::say(format!("\n{}...", style("Scanning Homebrew").cyan()));
 
     let cellar_packages = if args.packages.is_empty() {
         scan_cellar(&paths.cellar)?
@@ -43,7 +40,11 @@ pub async fn run(args: Args) -> Result<()> {
             match scan_cellar_package(&paths.cellar, name)? {
                 Some(pkg) => pkgs.push(pkg),
                 None => {
-                    eprintln!("  {} {} not found in Cellar", style("✗").red(), name);
+                    crate::output::warn(format!(
+                        "  {} {} not found in Cellar",
+                        style("✗").red(),
+                        name
+                    ));
                 }
             }
         }
@@ -51,86 +52,104 @@ pub async fn run(args: Args) -> Result<()> {
     };
 
     if cellar_packages.is_empty() {
-        println!("\n{}", style("No packages found in Cellar.").dim());
+        // No Cellar packages at all is fine for a full import, but naming
+        // specific packages that do not exist should fail (exit non-zero).
+        if !args.packages.is_empty() {
+            anyhow::bail!(
+                "None of the specified packages were found in the Cellar: {}",
+                args.packages.join(", ")
+            );
+        }
+        crate::output::say(format!("\n{}", style("No packages found in Cellar.").dim()));
         return Ok(());
     }
 
-    println!(
+    crate::output::say(format!(
         "\n{} {} packages:\n",
         style("Importing").cyan(),
         cellar_packages.len()
-    );
+    ));
 
     let mut imported = 0u32;
     let mut skipped = 0u32;
+    // Packages to record once the loop is done: the relocation work below is
+    // filesystem-bound and must not hold the state lock, so state is written in
+    // one short locked update at the end.
+    let mut to_import: Vec<&CellarPackage> = Vec::new();
 
     for pkg in &cellar_packages {
         // Check if already tracked
         if installed.is_installed(&pkg.name) && !args.overwrite {
-            if args.verbose {
-                println!(
+            if crate::output::is_verbose() {
+                crate::output::detail(format!(
                     "  {} {} {} {}",
                     style("⊘").dim(),
                     pkg.name,
                     style(&pkg.version).dim(),
                     style("(already tracked)").dim()
-                );
+                ));
             }
             skipped += 1;
             continue;
         }
 
         if args.dry_run {
-            println!(
+            crate::output::say(format!(
                 "  {} {} {}",
                 style("✓").green(),
                 pkg.name,
                 style(&pkg.version).dim()
-            );
+            ));
             imported += 1;
             continue;
         }
 
-        import_cellar_package(&mut installed, pkg);
+        to_import.push(pkg);
 
         // Relocate Homebrew placeholders (@@HOMEBREW_PREFIX@@, etc.)
         match relocate_bottle(&pkg.path, &paths.prefix) {
-            Ok(count) if count > 0 && args.verbose => {
-                println!(
+            Ok(report) if report.changed_count() > 0 && crate::output::is_verbose() => {
+                crate::output::detail(format!(
                     "  {} {} {} {}",
                     style("✓").green(),
                     pkg.name,
                     style(&pkg.version).dim(),
-                    style(format!("(relocated {} files)", count)).dim()
-                );
+                    style(format!("(relocated {} files)", report.changed_count())).dim()
+                ));
             }
             Ok(_) => {
-                println!(
+                crate::output::say(format!(
                     "  {} {} {}",
                     style("✓").green(),
                     pkg.name,
                     style(&pkg.version).dim()
-                );
+                ));
             }
             Err(e) => {
-                eprintln!(
+                crate::output::warn(format!(
                     "  {} {} {} {}",
                     style("✓").green(),
                     pkg.name,
                     style(&pkg.version).dim(),
                     style(format!("(relocation warning: {})", e)).yellow()
-                );
+                ));
             }
         }
 
         imported += 1;
     }
 
-    if !args.dry_run && imported > 0 {
-        installed.save(&paths)?;
+    if !args.dry_run && !to_import.is_empty() {
+        // Re-load under the lock so concurrent imports/installs are not lost.
+        InstalledPackages::update_async(&paths, |state| {
+            for pkg in &to_import {
+                import_cellar_package(state, pkg);
+            }
+        })
+        .await?;
     }
 
-    println!(
+    crate::output::say(format!(
         "\n{} {} packages ({} already tracked)",
         if args.dry_run {
             style("Would import").yellow()
@@ -139,73 +158,68 @@ pub async fn run(args: Args) -> Result<()> {
         },
         imported,
         skipped,
-    );
+    ));
 
     // Import casks (only when importing all, not specific packages)
     if args.packages.is_empty() {
-        import_brew_casks(&paths, args.dry_run, args.overwrite, args.verbose)?;
+        import_brew_casks(&paths, args.dry_run, args.overwrite)?;
     }
 
     Ok(())
 }
 
 /// Import installed Homebrew casks into Stout's cask state.
-fn import_brew_casks(paths: &Paths, dry_run: bool, overwrite: bool, verbose: bool) -> Result<()> {
-    let brew_casks = scan_caskroom(&paths.prefix).unwrap_or_default();
+fn import_brew_casks(paths: &Paths, dry_run: bool, overwrite: bool) -> Result<()> {
+    let verbose = crate::output::is_verbose();
+    let brew_casks = scan_caskroom(&paths.prefix)
+        .context("failed to scan the Caskroom; refusing to treat it as empty")?;
     if brew_casks.is_empty() {
         return Ok(());
     }
 
-    let cask_state_path = paths.stout_dir.join("casks.json");
-    let mut cask_state = InstalledCasks::load(&cask_state_path).unwrap_or_default();
+    crate::output::say(format!("\n{}...", style("Scanning Homebrew casks").cyan()));
 
-    println!("\n{}...", style("Scanning Homebrew casks").cyan());
+    // The import itself is pure state manipulation, so it can run inside the
+    // locked update. Dry runs apply it to a throwaway snapshot instead.
+    let apply =
+        |cask_state: &mut InstalledCasks| -> std::result::Result<(u32, u32), stout_cask::Error> {
+            let mut cask_imported = 0u32;
+            let mut cask_skipped = 0u32;
 
-    let mut cask_imported = 0u32;
-    let mut cask_skipped = 0u32;
+            for cask in &brew_casks {
+                if cask_state.is_installed(&cask.token) && !overwrite {
+                    if verbose {
+                        crate::output::detail(format!(
+                            "  {} {} {}",
+                            style("⊘").dim(),
+                            cask.token,
+                            style("(already tracked)").dim()
+                        ));
+                    }
+                    cask_skipped += 1;
+                    continue;
+                }
 
-    for cask in &brew_casks {
-        if cask_state.is_installed(&cask.token) && !overwrite {
-            if verbose {
-                println!(
-                    "  {} {} {}",
-                    style("⊘").dim(),
-                    cask.token,
-                    style("(already tracked)").dim()
+                cask_state.add(
+                    &cask.token,
+                    stout_cask::InstalledCask::imported(cask.version.clone(), now_rfc3339()),
                 );
+                cask_imported += 1;
+
+                crate::output::say(format!("  {} {}", style("✓").green(), cask.token));
             }
-            cask_skipped += 1;
-            continue;
-        }
 
-        if dry_run {
-            println!("  {} {}", style("✓").green(), cask.token);
-            cask_imported += 1;
-            continue;
-        }
-
-        let timestamp = timestamp_now_iso();
-        let imported_cask = stout_cask::InstalledCask {
-            version: cask
-                .version
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string()),
-            installed_at: timestamp,
-            artifact_path: std::path::PathBuf::from(""),
-            auto_updates: false,
-            artifacts: Vec::new(),
+            Ok((cask_imported, cask_skipped))
         };
-        cask_state.add(&cask.token, imported_cask);
-        cask_imported += 1;
 
-        println!("  {} {}", style("✓").green(), cask.token);
-    }
+    let (cask_imported, cask_skipped) = if dry_run {
+        let mut snapshot = InstalledCasks::load(paths)?;
+        apply(&mut snapshot)?
+    } else {
+        InstalledCasks::update_with(paths, apply)?.1
+    };
 
-    if !dry_run && cask_imported > 0 {
-        cask_state.save(&cask_state_path)?;
-    }
-
-    println!(
+    crate::output::say(format!(
         "\n{} {} casks ({} already tracked)",
         if dry_run {
             style("Would import").yellow()
@@ -214,7 +228,7 @@ fn import_brew_casks(paths: &Paths, dry_run: bool, overwrite: bool, verbose: boo
         },
         cask_imported,
         cask_skipped,
-    );
+    ));
 
     Ok(())
 }
@@ -232,29 +246,27 @@ pub fn import_cellar_package(installed: &mut InstalledPackages, pkg: &CellarPack
             let at = receipt
                 .install_time
                 .map(timestamp_to_iso)
-                .unwrap_or_else(timestamp_now_iso);
+                .unwrap_or_else(now_rfc3339);
 
             (receipt.installed_on_request, "brew", at, deps)
         }
         None => {
             // No receipt — conservative defaults
-            (true, "unknown", timestamp_now_iso(), Vec::new())
+            (true, "unknown", now_rfc3339(), Vec::new())
         }
     };
 
+    // The Cellar scan yields the directory name, which may carry a Homebrew
+    // revision suffix (`1.2.3_1`); split it so state keeps the bare version and
+    // revision separate, matching the canonical representation.
+    let (bare, revision) = stout_state::split_version_revision(&pkg.version);
     installed.add_imported(
         &pkg.name,
-        &pkg.version,
-        0, // revision not available from Cellar scan
+        &bare,
+        revision,
         requested,
         installed_by,
         &installed_at,
         dependencies,
     );
-}
-
-pub fn timestamp_now_iso() -> String {
-    jiff::Timestamp::now()
-        .strftime("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
 }

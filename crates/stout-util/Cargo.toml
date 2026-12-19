@@ -1,0 +1,22 @@
+[package]
+name = "stout-util"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Shared helpers for stout (hashing, platform detection, HTTP limits)"
+
+[dependencies]
+reqwest.workspace = true
+# Only `time`, for the per-chunk stall guard in `http::read_capped`.
+tokio = { workspace = true, features = ["time"] }
+rustls.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tar.workspace = true
+flate2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

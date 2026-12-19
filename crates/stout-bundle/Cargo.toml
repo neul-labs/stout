@@ -10,15 +10,12 @@ keywords = ["brewfile", "bundle", "declarative", "snapshot", "package-management
 categories = ["development-tools", "parsing"]
 
 [dependencies]
-stout-index.workspace = true
 stout-state.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true
-toml.workspace = true
 
 thiserror.workspace = true
-anyhow.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

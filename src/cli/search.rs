@@ -1,10 +1,10 @@
 //! Search command
 
+use super::CliContext;
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_index::Database;
-use stout_state::Paths;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -25,17 +25,14 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
 
     // Open the database
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;
 
     if !db.is_initialized()? {
-        eprintln!(
-            "{} Index not initialized. Run 'stout update' first.",
-            style("error:").red().bold()
-        );
+        crate::output::report_error("Index not initialized. Run 'stout update' first.");
         std::process::exit(1);
     }
 
@@ -50,27 +47,27 @@ pub async fn run(args: Args) -> Result<()> {
 
         if !results.is_empty() {
             found_any = true;
-            println!("\n{} {} formulas:\n", style("Found").cyan(), results.len());
+            crate::output::say(format!(
+                "\n{} {} formulas:\n",
+                style("Found").cyan(),
+                results.len()
+            ));
 
             let max_name_len = results.iter().map(|f| f.name.len()).max().unwrap_or(0);
             let max_ver_len = results.iter().map(|f| f.version.len()).max().unwrap_or(0);
 
             for formula in &results {
                 let desc = formula.desc.as_deref().unwrap_or("");
-                let desc_truncated = if desc.len() > 50 {
-                    format!("{}...", &desc[..47])
-                } else {
-                    desc.to_string()
-                };
+                let desc_truncated = crate::output::truncate_chars(desc, 50);
 
-                println!(
+                crate::output::say(format!(
                     "  {:<width_name$}  {:<width_ver$}  {}",
                     style(&formula.name).green(),
                     style(&formula.version).dim(),
                     style(desc_truncated).dim(),
                     width_name = max_name_len,
                     width_ver = max_ver_len,
-                );
+                ));
             }
         }
     }
@@ -81,11 +78,11 @@ pub async fn run(args: Args) -> Result<()> {
 
         if !cask_results.is_empty() {
             found_any = true;
-            println!(
+            crate::output::say(format!(
                 "\n{} {} casks:\n",
                 style("Found").cyan(),
                 cask_results.len()
-            );
+            ));
 
             let max_token_len = cask_results
                 .iter()
@@ -100,32 +97,31 @@ pub async fn run(args: Args) -> Result<()> {
 
             for cask in &cask_results {
                 let desc = cask.desc.as_deref().unwrap_or("");
-                let desc_truncated = if desc.len() > 50 {
-                    format!("{}...", &desc[..47])
-                } else {
-                    desc.to_string()
-                };
+                let desc_truncated = crate::output::truncate_chars(desc, 50);
 
-                println!(
+                crate::output::say(format!(
                     "  {:<width_token$}  {:<width_ver$}  {}",
                     style(&cask.token).magenta(),
                     style(&cask.version).dim(),
                     style(desc_truncated).dim(),
                     width_token = max_token_len,
                     width_ver = max_ver_len,
-                );
+                ));
             }
         }
     }
 
     if !found_any {
-        println!(
+        crate::output::say(format!(
             "\n{} No results found for '{}'",
             style("•").dim(),
             args.query
-        );
+        ));
     } else {
-        println!("\n{}\n", style("Use 'stout info <name>' for details").dim());
+        crate::output::say(format!(
+            "\n{}\n",
+            style("Use 'stout info <name>' for details").dim()
+        ));
     }
 
     Ok(())

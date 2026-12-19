@@ -1,13 +1,18 @@
 //! Bundle command - Brewfile management
 
+use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use std::path::{Path, PathBuf};
 use stout_bundle::{BrewEntry, Brewfile, CaskEntry, TapEntry};
-use stout_cask::{install_cask, CaskInstallOptions, InstalledCasks};
-use stout_index::{Database, IndexSync};
-use stout_state::{Config, InstalledPackages, Paths};
+use stout_cask::{CaskInstallOptions, InstalledCasks};
+use stout_index::Database;
+use stout_state::{InstalledPackages, Paths, Tap, TapManager};
+
+/// The built-in default tap is always present in [`TapManager`]; exclude it
+/// from dumps so generated Brewfiles only contain user-added taps.
+const DEFAULT_TAP: &str = "neul-labs/stout-index";
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -15,8 +20,13 @@ pub struct Args {
     pub command: Option<BundleCommand>,
 
     /// Path to Brewfile (default: ./Brewfile)
-    #[arg(long, short, global = true)]
+    #[arg(long, global = true)]
     pub file: Option<PathBuf>,
+
+    /// Evaluate the Brewfile as Ruby (full DSL support). This executes the
+    /// file as code as your user — only use it for Brewfiles you trust.
+    #[arg(long, global = true)]
+    pub trust: bool,
 }
 
 #[derive(Subcommand)]
@@ -76,11 +86,7 @@ pub struct DumpArgs {
 }
 
 #[derive(ClapArgs)]
-pub struct CheckArgs {
-    /// Show verbose output
-    #[arg(long, short)]
-    pub verbose: bool,
-}
+pub struct CheckArgs {}
 
 #[derive(ClapArgs)]
 pub struct ListArgs {
@@ -106,16 +112,19 @@ pub struct CleanupArgs {
 
 pub async fn run(args: Args) -> Result<()> {
     let brewfile_path = args.file.unwrap_or_else(|| PathBuf::from("Brewfile"));
+    let trust = args.trust;
 
     match args.command {
         Some(BundleCommand::Install(install_args)) => {
-            run_install(&brewfile_path, install_args).await
+            run_install(&brewfile_path, install_args, trust).await
         }
         Some(BundleCommand::Dump(dump_args)) => run_dump(&brewfile_path, dump_args).await,
-        Some(BundleCommand::Check(check_args)) => run_check(&brewfile_path, check_args).await,
-        Some(BundleCommand::List(list_args)) => run_list(&brewfile_path, list_args).await,
+        Some(BundleCommand::Check(check_args)) => {
+            run_check(&brewfile_path, check_args, trust).await
+        }
+        Some(BundleCommand::List(list_args)) => run_list(&brewfile_path, list_args, trust).await,
         Some(BundleCommand::Cleanup(cleanup_args)) => {
-            run_cleanup(&brewfile_path, cleanup_args).await
+            run_cleanup(&brewfile_path, cleanup_args, trust).await
         }
         None => {
             // Default: install
@@ -128,24 +137,45 @@ pub async fn run(args: Args) -> Result<()> {
                     no_brew: false,
                     no_cask: false,
                 },
+                trust,
             )
             .await
         }
     }
 }
 
-async fn run_install(brewfile_path: &Path, args: InstallArgs) -> Result<()> {
-    println!("{} {}...", style("Parsing").cyan(), brewfile_path.display());
+/// Parse a Brewfile, evaluating it as Ruby only when the user opted in.
+fn parse_brewfile(path: &Path, trust: bool) -> Result<Brewfile> {
+    if trust {
+        Brewfile::parse_trusted(path).map_err(Into::into)
+    } else {
+        Brewfile::parse(path).map_err(Into::into)
+    }
+}
 
-    let brewfile = Brewfile::parse(brewfile_path)
+/// Derive a Homebrew-style raw base URL for a `user/repo` tap name.
+pub(crate) fn default_tap_url(name: &str) -> String {
+    match name.split_once('/') {
+        Some((user, repo)) => format!(
+            "https://raw.githubusercontent.com/{}/homebrew-{}/main",
+            user, repo
+        ),
+        None => format!("https://raw.githubusercontent.com/{}/main", name),
+    }
+}
+
+async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Result<()> {
+    crate::outln!("{} {}...", style("Parsing").cyan(), brewfile_path.display());
+
+    let brewfile = parse_brewfile(brewfile_path, trust)
         .context(format!("Failed to parse {}", brewfile_path.display()))?;
 
     if brewfile.is_empty() {
-        println!("{}", style("Brewfile is empty").yellow());
+        crate::outln!("{}", style("Brewfile is empty").yellow());
         return Ok(());
     }
 
-    println!(
+    crate::outln!(
         "Found {} entries ({} taps, {} brews, {} casks)",
         brewfile.entry_count(),
         brewfile.taps.len(),
@@ -153,18 +183,14 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs) -> Result<()> {
         brewfile.casks.len()
     );
 
-    let paths = Paths::default();
-    paths.ensure_dirs()?;
-
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load_for_write()?;
 
     // Open database
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;
 
     let installed_formulas = InstalledPackages::load(&paths)?;
-    let state_path = paths.stout_dir.join("casks.json");
-    let installed_casks = InstalledCasks::load(&state_path)?;
+    let installed_casks = InstalledCasks::load(&paths)?;
 
     // Track what needs to be installed
     let mut taps_to_add: Vec<&TapEntry> = Vec::new();
@@ -199,74 +225,111 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs) -> Result<()> {
 
     // Show what would be done
     if !taps_to_add.is_empty() {
-        println!("\n{}:", style("Taps to add").bold());
+        crate::outln!("\n{}:", style("Taps to add").bold());
         for tap in &taps_to_add {
-            println!("  {} {}", style("+").green(), tap.name);
+            crate::outln!("  {} {}", style("+").green(), tap.name);
         }
     }
 
     if !formulas_to_install.is_empty() {
-        println!("\n{}:", style("Formulas to install").bold());
+        crate::outln!("\n{}:", style("Formulas to install").bold());
         for brew in &formulas_to_install {
-            println!("  {} {}", style("+").green(), brew.name);
+            crate::outln!("  {} {}", style("+").green(), brew.name);
         }
     }
 
     if !casks_to_install.is_empty() {
-        println!("\n{}:", style("Casks to install").bold());
+        crate::outln!("\n{}:", style("Casks to install").bold());
         for cask in &casks_to_install {
-            println!("  {} {}", style("+").green(), cask.name);
+            crate::outln!("  {} {}", style("+").green(), cask.name);
         }
     }
 
     if taps_to_add.is_empty() && formulas_to_install.is_empty() && casks_to_install.is_empty() {
-        println!("\n{}", style("All packages are already installed.").green());
+        crate::outln!("\n{}", style("All packages are already installed.").green());
         return Ok(());
     }
 
     if args.dry_run {
-        println!("\n{}", style("Dry run - no changes made.").yellow());
+        crate::outln!("\n{}", style("Dry run - no changes made.").yellow());
         return Ok(());
     }
 
-    // Install formulas
-    if !formulas_to_install.is_empty() {
-        println!("\n{}...", style("Installing formulas").cyan());
+    // Add any missing taps so formula/cask installs can resolve them.
+    if !taps_to_add.is_empty() {
+        crate::outln!("\n{}...", style("Adding taps").cyan());
 
-        for brew in formulas_to_install {
-            println!("  {} {}...", style("Installing").cyan(), brew.name);
+        // Apply all missing taps in one locked read-modify-write: the tap list
+        // is small, so nothing slow happens while the state lock is held and a
+        // concurrent `stout tap add` is preserved.
+        TapManager::update_async(&paths, |tap_manager| {
+            for tap in &taps_to_add {
+                crate::outln!("  {} {}...", style("Adding").cyan(), tap.name);
 
-            // Use the install command logic (simplified here)
-            // In a real implementation, we'd call the install logic directly
-            let formula = match db.get_formula(&brew.name)? {
-                Some(f) => f,
-                None => {
-                    eprintln!("  {} Formula '{}' not found", style("✗").red(), brew.name);
+                if tap_manager.contains(&tap.name) {
+                    crate::outln!("    {} already added", style("•").dim());
                     continue;
                 }
-            };
 
-            // Mark as would-install for now
-            println!(
-                "  {} {} {} (would install)",
-                style("✓").green(),
-                brew.name,
-                style(&formula.version).dim()
+                let url = tap
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| default_tap_url(&tap.name));
+
+                tap_manager.add(Tap {
+                    name: tap.name.clone(),
+                    url,
+                    pinned: false,
+                });
+            }
+        })
+        .await?;
+    }
+
+    // Install formulas through the real install path so artifacts are
+    // actually downloaded, verified, linked and recorded in state.
+    if !formulas_to_install.is_empty() {
+        crate::outln!("\n{}...", style("Installing formulas").cyan());
+
+        let mut formula_names = Vec::new();
+        let mut formula_failures = 0usize;
+        for brew in &formulas_to_install {
+            // Tap-qualified names (`user/tap/formula`) are resolved by the
+            // installer itself, so they are not in the local index.
+            let is_tap = brew.name.matches('/').count() == 2;
+            if is_tap || db.get_formula(&brew.name)?.is_some() {
+                formula_names.push(brew.name.clone());
+            } else {
+                crate::output::warn(format!("Formula '{}' not found", brew.name));
+                formula_failures += 1;
+            }
+        }
+
+        if !formula_names.is_empty() {
+            crate::cli::install::run(crate::cli::install::Args::batch(
+                formula_names,
+                false,
+                args.force,
+            ))
+            .await?;
+        }
+        if formula_failures > 0 {
+            anyhow::bail!(
+                "{} formula(s) from the Brewfile could not be found",
+                formula_failures
             );
         }
     }
 
     // Install casks
     if !casks_to_install.is_empty() {
-        println!("\n{}...", style("Installing casks").cyan());
+        crate::outln!("\n{}...", style("Installing casks").cyan());
 
-        let sync = IndexSync::with_security_policy(
-            Some(&config.index.base_url),
-            &paths.stout_dir,
-            config.security.to_security_policy(),
-        )?;
-        let cache_dir = paths.stout_dir.join("cache").join("casks");
-        std::fs::create_dir_all(&cache_dir)?;
+        let tokens: Vec<String> = casks_to_install
+            .iter()
+            .map(|cask| cask.name.clone())
+            .collect();
+        let downloads = crate::cli::install::resolve_casks(&tokens, &db, &config, &paths).await;
 
         let options = CaskInstallOptions {
             force: args.force,
@@ -274,46 +337,67 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs) -> Result<()> {
             appdir: None,
             dry_run: false,
         };
+        let concurrency = crate::cli::install::cask_concurrency(&config, None);
+        let prepared = crate::cli::install::prepare_casks(
+            downloads,
+            &paths,
+            &options,
+            crate::cli::install::cask_download_concurrency(&config),
+        )
+        .await;
 
-        for cask in casks_to_install {
-            println!("  {} {}...", style("Installing").cyan(), cask.name);
-
-            // Fetch full cask data
-            let full_cask = match sync.fetch_cask_cached(&cask.name, None).await {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!(
-                        "  {} Failed to fetch cask '{}': {}",
-                        style("✗").red(),
-                        cask.name,
-                        e
-                    );
-                    continue;
-                }
-            };
-
-            match install_cask(&full_cask, &cache_dir, &state_path, &options).await {
-                Ok(path) => {
-                    println!(
-                        "  {} {} installed to {}",
-                        style("✓").green(),
-                        cask.name,
-                        path.display()
-                    );
-                }
-                Err(e) => {
-                    eprintln!(
-                        "  {} Failed to install '{}': {}",
-                        style("✗").red(),
-                        cask.name,
-                        e
-                    );
+        let mut cask_failures = 0usize;
+        let mut ready = Vec::new();
+        for item in prepared {
+            match item.prepared {
+                Some(prepared) => ready.push(prepared),
+                None => {
+                    let e = item
+                        .error
+                        .unwrap_or_else(|| anyhow::anyhow!("cask preparation failed"));
+                    crate::output::warn(format!("Failed to install '{}': {}", item.token, e));
+                    cask_failures += 1;
                 }
             }
         }
+
+        crate::cli::install::install_casks_concurrently(ready, &paths, concurrency, |event| {
+            match event {
+                crate::cli::install::CaskBatchEvent::Started { token, .. } => {
+                    crate::outln!("  {} {}...", style("Installing").cyan(), token);
+                }
+                crate::cli::install::CaskBatchEvent::Finished { token, outcome } => match outcome {
+                    crate::cli::install::CaskInstallOutcome::Installed(path) => {
+                        crate::outln!(
+                            "  {} {} installed to {}",
+                            style("✓").green(),
+                            token,
+                            path.display()
+                        );
+                    }
+                    crate::cli::install::CaskInstallOutcome::TimedOut => {
+                        crate::output::warn(format!(
+                            "Failed to install '{}': install timed out after {}s",
+                            token,
+                            crate::cli::install::CASK_INSTALL_TIMEOUT_SECS
+                        ));
+                        cask_failures += 1;
+                    }
+                    crate::cli::install::CaskInstallOutcome::Failed(e) => {
+                        crate::output::warn(format!("Failed to install '{}': {}", token, e));
+                        cask_failures += 1;
+                    }
+                },
+            }
+        })
+        .await;
+
+        if cask_failures > 0 {
+            anyhow::bail!("{} cask(s) failed to install", cask_failures);
+        }
     }
 
-    println!("\n{}", style("Bundle install complete.").green().bold());
+    crate::outln!("\n{}", style("Bundle install complete.").green().bold());
     Ok(())
 }
 
@@ -327,38 +411,46 @@ async fn run_dump(brewfile_path: &Path, args: DumpArgs) -> Result<()> {
 
     let paths = Paths::default();
     let installed = InstalledPackages::load(&paths)?;
-    let state_path = paths.stout_dir.join("casks.json");
-    let installed_casks = InstalledCasks::load(&state_path)?;
+    let installed_casks = InstalledCasks::load(&paths)?;
 
-    // Collect formulas
+    // Collect formulas. With `--all` include dependencies too (not just
+    // explicitly requested packages); otherwise only requested ones.
     let formulas: Vec<(String, bool)> = installed
         .iter()
-        .map(|(name, pkg)| (name.clone(), pkg.requested))
+        .map(|(name, pkg)| (name.clone(), args.all || pkg.requested))
         .collect();
 
     // Collect casks
     let casks: Vec<String> = installed_casks.iter().map(|(t, _)| t.clone()).collect();
 
+    // Collect user-added taps (excluding the always-present default tap).
+    let tap_manager = TapManager::load(&paths)?;
+    let taps: Vec<String> = tap_manager
+        .list()
+        .into_iter()
+        .filter(|t| t.name != DEFAULT_TAP)
+        .map(|t| t.name.clone())
+        .collect();
+
     // Generate Brewfile
-    let content = Brewfile::generate(&[], &formulas, &casks);
+    let content = Brewfile::generate(&taps, &formulas, &casks);
 
     if args.stdout {
-        print!("{}", content);
+        crate::outprint!("{}", content);
     } else {
-        std::fs::write(brewfile_path, &content)?;
-        println!("{} {}", style("Created").green(), brewfile_path.display());
+        stout_state::write_atomic(brewfile_path, &content)?;
+        crate::outln!("{} {}", style("Created").green(), brewfile_path.display());
     }
 
     Ok(())
 }
 
-async fn run_check(brewfile_path: &Path, args: CheckArgs) -> Result<()> {
-    let brewfile = Brewfile::parse(brewfile_path)?;
+async fn run_check(brewfile_path: &Path, _args: CheckArgs, trust: bool) -> Result<()> {
+    let brewfile = parse_brewfile(brewfile_path, trust)?;
 
     let paths = Paths::default();
     let installed = InstalledPackages::load(&paths)?;
-    let state_path = paths.stout_dir.join("casks.json");
-    let installed_casks = InstalledCasks::load(&state_path)?;
+    let installed_casks = InstalledCasks::load(&paths)?;
 
     let mut missing_formulas = Vec::new();
     let mut missing_casks = Vec::new();
@@ -378,26 +470,27 @@ async fn run_check(brewfile_path: &Path, args: CheckArgs) -> Result<()> {
     }
 
     if missing_formulas.is_empty() && missing_casks.is_empty() {
-        println!("{} All dependencies are satisfied.", style("✓").green());
+        crate::outln!("{} All dependencies are satisfied.", style("✓").green());
         return Ok(());
     }
 
-    if (args.verbose || !missing_formulas.is_empty()) && !missing_formulas.is_empty() {
-        println!("{}:", style("Missing formulas").yellow());
+    if (crate::output::is_verbose() || !missing_formulas.is_empty()) && !missing_formulas.is_empty()
+    {
+        crate::outln!("{}:", style("Missing formulas").yellow());
         for name in &missing_formulas {
-            println!("  {} {}", style("•").dim(), name);
+            crate::outln!("  {} {}", style("•").dim(), name);
         }
     }
 
-    if (args.verbose || !missing_casks.is_empty()) && !missing_casks.is_empty() {
-        println!("{}:", style("Missing casks").yellow());
+    if (crate::output::is_verbose() || !missing_casks.is_empty()) && !missing_casks.is_empty() {
+        crate::outln!("{}:", style("Missing casks").yellow());
         for name in &missing_casks {
-            println!("  {} {}", style("•").dim(), name);
+            crate::outln!("  {} {}", style("•").dim(), name);
         }
     }
 
     let total_missing = missing_formulas.len() + missing_casks.len();
-    println!(
+    crate::outln!(
         "\n{} {} dependencies are missing. Run 'stout bundle install' to install.",
         style("✗").red(),
         total_missing
@@ -407,8 +500,8 @@ async fn run_check(brewfile_path: &Path, args: CheckArgs) -> Result<()> {
     std::process::exit(1);
 }
 
-async fn run_list(brewfile_path: &Path, args: ListArgs) -> Result<()> {
-    let brewfile = Brewfile::parse(brewfile_path)?;
+async fn run_list(brewfile_path: &Path, args: ListArgs, trust: bool) -> Result<()> {
+    let brewfile = parse_brewfile(brewfile_path, trust)?;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&brewfile)?);
@@ -419,47 +512,46 @@ async fn run_list(brewfile_path: &Path, args: ListArgs) -> Result<()> {
     let filter_type = args.r#type.as_deref();
 
     if (show_all || filter_type == Some("tap")) && !brewfile.taps.is_empty() {
-        println!("{}:", style("Taps").bold());
+        crate::outln!("{}:", style("Taps").bold());
         for tap in &brewfile.taps {
-            println!("  {}", tap.name);
+            crate::outln!("  {}", tap.name);
         }
-        println!();
+        crate::outln!();
     }
 
     if (show_all || filter_type == Some("brew")) && !brewfile.brews.is_empty() {
-        println!("{}:", style("Formulas").bold());
+        crate::outln!("{}:", style("Formulas").bold());
         for brew in &brewfile.brews {
-            println!("  {}", brew.name);
+            crate::outln!("  {}", brew.name);
         }
-        println!();
+        crate::outln!();
     }
 
     if (show_all || filter_type == Some("cask")) && !brewfile.casks.is_empty() {
-        println!("{}:", style("Casks").bold());
+        crate::outln!("{}:", style("Casks").bold());
         for cask in &brewfile.casks {
-            println!("  {}", cask.name);
+            crate::outln!("  {}", cask.name);
         }
-        println!();
+        crate::outln!();
     }
 
     if (show_all || filter_type == Some("mas")) && !brewfile.mas.is_empty() {
-        println!("{}:", style("Mac App Store").bold());
+        crate::outln!("{}:", style("Mac App Store").bold());
         for mas in &brewfile.mas {
-            println!("  {} ({})", mas.name, mas.id);
+            crate::outln!("  {} ({})", mas.name, mas.id);
         }
-        println!();
+        crate::outln!();
     }
 
     Ok(())
 }
 
-async fn run_cleanup(brewfile_path: &Path, args: CleanupArgs) -> Result<()> {
-    let brewfile = Brewfile::parse(brewfile_path)?;
+async fn run_cleanup(brewfile_path: &Path, args: CleanupArgs, trust: bool) -> Result<()> {
+    let brewfile = parse_brewfile(brewfile_path, trust)?;
 
     let paths = Paths::default();
     let installed = InstalledPackages::load(&paths)?;
-    let state_path = paths.stout_dir.join("casks.json");
-    let installed_casks = InstalledCasks::load(&state_path)?;
+    let installed_casks = InstalledCasks::load(&paths)?;
 
     // Find formulas not in Brewfile
     let brewfile_formulas: std::collections::HashSet<_> =
@@ -482,34 +574,94 @@ async fn run_cleanup(brewfile_path: &Path, args: CleanupArgs) -> Result<()> {
         .collect();
 
     if extra_formulas.is_empty() && extra_casks.is_empty() {
-        println!("{} No extra packages to remove.", style("✓").green());
+        crate::outln!("{} No extra packages to remove.", style("✓").green());
         return Ok(());
     }
 
     if !extra_formulas.is_empty() {
-        println!("{}:", style("Extra formulas to remove").yellow());
+        crate::outln!("{}:", style("Extra formulas to remove").yellow());
         for name in &extra_formulas {
-            println!("  {} {}", style("-").red(), name);
+            crate::outln!("  {} {}", style("-").red(), name);
         }
     }
 
     if !extra_casks.is_empty() {
-        println!("{}:", style("Extra casks to remove").yellow());
+        crate::outln!("{}:", style("Extra casks to remove").yellow());
         for token in &extra_casks {
-            println!("  {} {}", style("-").red(), token);
+            crate::outln!("  {} {}", style("-").red(), token);
         }
     }
 
     if args.dry_run {
-        println!("\n{}", style("Dry run - no changes made.").yellow());
+        crate::outln!("\n{}", style("Dry run - no changes made.").yellow());
         return Ok(());
     }
 
-    println!("\n{}", style("Cleanup would remove these packages.").dim());
-    println!(
-        "{}",
-        style("Run 'stout uninstall <package>' to remove them.").dim()
-    );
+    // Actually remove the extras. `--force` is forwarded to uninstall, where
+    // it permits removing a package that other installed packages depend on.
+    if !extra_formulas.is_empty() {
+        crate::cli::uninstall::run(crate::cli::uninstall::Args {
+            formulas: extra_formulas,
+            force: args.force,
+            dry_run: false,
+            cask: false,
+            formula: true,
+            zap: false,
+        })
+        .await?;
+    }
+
+    if !extra_casks.is_empty() {
+        crate::cli::uninstall::run(crate::cli::uninstall::Args {
+            formulas: extra_casks,
+            force: args.force,
+            dry_run: false,
+            cask: true,
+            formula: false,
+            zap: false,
+        })
+        .await?;
+    }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brewfile_dump_generate_round_trips_taps_formulas_casks() {
+        let taps = vec!["homebrew/cask".to_string()];
+        let formulas = vec![("jq".to_string(), true), ("oniguruma".to_string(), true)];
+        let casks = vec!["firefox".to_string()];
+
+        let content = Brewfile::generate(&taps, &formulas, &casks);
+
+        let dir = std::env::temp_dir().join(format!("stout-bundle-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Brewfile");
+        std::fs::write(&path, &content).unwrap();
+
+        let parsed = Brewfile::parse(&path).unwrap();
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+
+        assert_eq!(parsed.taps.len(), 1);
+        assert_eq!(parsed.taps[0].name, "homebrew/cask");
+        assert_eq!(parsed.brews.len(), 2);
+        assert!(parsed.brews.iter().any(|b| b.name == "jq"));
+        assert!(parsed.brews.iter().any(|b| b.name == "oniguruma"));
+        assert_eq!(parsed.casks.len(), 1);
+        assert_eq!(parsed.casks[0].name, "firefox");
+    }
+
+    #[test]
+    fn default_tap_url_uses_homebrew_prefix() {
+        assert_eq!(
+            default_tap_url("user/repo"),
+            "https://raw.githubusercontent.com/user/homebrew-repo/main"
+        );
+    }
 }

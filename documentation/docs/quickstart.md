@@ -167,25 +167,25 @@ Casks are macOS applications (DMG, PKG) and Linux apps (AppImage, Flatpak).
 ### Search for Applications
 
 ```bash
-stout cask search firefox
+stout search --cask firefox
 ```
 
 ### Install an Application
 
 ```bash
-stout cask install firefox
+stout install --cask firefox
 ```
 
 ### List Installed Applications
 
 ```bash
-stout cask list
+stout list --cask
 ```
 
 ### Upgrade Applications
 
 ```bash
-stout cask upgrade
+stout upgrade --cask
 ```
 
 ---
@@ -267,7 +267,7 @@ stout history python
 stout install git node python@3.11 rust
 
 # Install applications
-stout cask install visual-studio-code iterm2
+stout install --cask visual-studio-code iterm2
 ```
 
 ### Using Brewfiles

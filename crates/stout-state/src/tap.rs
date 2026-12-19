@@ -42,31 +42,95 @@ impl Default for TapManager {
     }
 }
 
-impl TapManager {
-    /// Load taps from file
-    pub fn load(paths: &Paths) -> Result<Self> {
-        let taps_file = paths.stout_dir.join("taps.toml");
+impl crate::state_file::StateData for TapManager {
+    type Context = ();
+}
 
-        if taps_file.exists() {
-            let contents = std::fs::read_to_string(&taps_file)?;
-            let manager: TapManager = toml::from_str(&contents)?;
-            Ok(manager)
-        } else {
-            Ok(Self::default())
-        }
+impl TapManager {
+    /// Path of the taps state file (`taps.toml` inside the stout dir).
+    fn state_file(paths: &Paths) -> std::path::PathBuf {
+        paths.stout_dir.join("taps.toml")
     }
 
-    /// Save taps to file
+    fn file(paths: &Paths) -> crate::state_file::StateFile<Self> {
+        crate::state_file::StateFile::new(
+            Self::state_file(paths),
+            crate::state_file::Format::Toml,
+            crate::state_file::Privacy::Private,
+        )
+    }
+
+    /// Load taps from file
+    pub fn load(paths: &Paths) -> Result<Self> {
+        Self::file(paths).load(&())
+    }
+
+    /// Save taps to file.
+    ///
+    /// Acquires the state lock for the duration of the write only. Use
+    /// [`TapManager::update`] for an atomic read-modify-write.
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        let taps_file = paths.stout_dir.join("taps.toml");
+        Self::file(paths).save(self, &())
+    }
 
-        if let Some(parent) = taps_file.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+    /// Load the taps while holding the state lock, returning the guard
+    /// alongside the loaded data.
+    ///
+    /// Keep the returned [`StateLock`](crate::io::StateLock) alive for the whole
+    /// read-modify-write and finish with [`save_locked`](Self::save_locked).
+    pub fn load_locked(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
+        Self::file(paths).load_locked(&())
+    }
 
-        let contents = toml::to_string_pretty(self)?;
-        std::fs::write(&taps_file, contents)?;
-        Ok(())
+    /// Persist the taps without re-acquiring the lock.
+    ///
+    /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
+    /// for the same paths.
+    pub fn save_locked(&self, paths: &Paths, lock: &crate::io::StateLock) -> Result<()> {
+        Self::file(paths).save_locked(self, lock, &())
+    }
+
+    /// Atomically load, mutate and save the taps while holding the state lock
+    /// for the entire sequence.
+    ///
+    /// A missing `taps.toml` loads as [`TapManager::default()`] (which contains
+    /// the core tap), so this also creates the file.
+    pub fn update<F>(paths: &Paths, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::file(paths).update(&(), f)
+    }
+
+    /// Fallible variant of [`update`](Self::update): the closure may fail (and
+    /// return a value), in which case nothing is written and the error is
+    /// propagated.
+    pub fn update_with<F, T>(paths: &Paths, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        Self::file(paths).update_with(&(), f)
+    }
+
+    /// Async counterpart of [`load_locked`](Self::load_locked).
+    pub async fn load_locked_async(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
+        Self::file(paths).load_locked_async(&()).await
+    }
+
+    /// Async counterpart of [`update`](Self::update).
+    pub async fn update_async<F>(paths: &Paths, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::file(paths).update_async(&(), f).await
+    }
+
+    /// Async counterpart of [`update_with`](Self::update_with).
+    pub async fn update_with_async<F, T>(paths: &Paths, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        Self::file(paths).update_with_async(&(), f).await
     }
 
     /// Add a tap

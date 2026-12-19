@@ -4,7 +4,10 @@
 
 use crate::error::Result;
 use crate::formula::{
-    Bottle, Dependencies, Formula, FormulaFlags, FormulaMeta, FormulaUrls, HeadUrlSpec, UrlSpec,
+    Bottle, Dependencies, Formula, FormulaFlags, FormulaUrls, HeadUrlSpec, UrlSpec,
+};
+use crate::ruby::{
+    extract_quoted, find_matching_end, first_quoted, quoted_after_key, strip_block_bodies,
 };
 use std::collections::HashMap;
 
@@ -39,19 +42,20 @@ pub fn parse_ruby_formula(content: &str, tap: &str, name: &str) -> Result<Formul
         }),
     };
 
-    let bottles = extract_bottles(content, name);
+    let bottles = extract_bottles(content, name, &version);
     let dependencies = extract_dependencies(&top);
-    let conflicts = extract_conflicts(&top);
     let desc = extract_quoted(&top, "desc");
     let homepage = extract_quoted(&top, "homepage");
     let license_val = extract_quoted(&top, "license");
     let revision = extract_revision(&top);
+    let version_scheme = extract_version_scheme(&top);
     let caveats = extract_caveats(content);
 
     Ok(Formula {
         name: name.to_string(),
         version,
         revision,
+        version_scheme,
         desc,
         homepage,
         license: license_val,
@@ -59,122 +63,37 @@ pub fn parse_ruby_formula(content: &str, tap: &str, name: &str) -> Result<Formul
         urls,
         bottles,
         dependencies,
-        aliases: vec![],
-        conflicts_with: conflicts,
         caveats,
         flags: FormulaFlags {
-            keg_only: false,
             deprecated: false,
             disabled: false,
-            has_post_install: false,
-        },
-        service: None,
-        meta: FormulaMeta {
-            ruby_source_path: None,
-            tap_git_head: None,
         },
     })
-}
-
-/// Remove content inside `do ... end` blocks and `def ... end` methods
-/// to avoid matching fields inside install/test/etc. methods.
-fn strip_block_bodies(content: &str) -> String {
-    let mut result = String::new();
-    let mut depth = 0i32;
-    let mut i = 0;
-    let bytes = content.as_bytes();
-
-    while i < bytes.len() {
-        // Check for `def` keyword (method definition)
-        if i + 2 < bytes.len() && &bytes[i..i + 3] == b"def" {
-            let before = if i > 0 { bytes[i - 1] } else { b' ' };
-            let after = if i + 3 < bytes.len() {
-                bytes[i + 3]
-            } else {
-                b' '
-            };
-            if is_word_boundary(before) && is_word_boundary(after) {
-                depth += 1;
-                i += 3;
-                continue;
-            }
-        }
-
-        // Check for `do` keyword (block)
-        if i + 1 < bytes.len() && bytes[i] == b'd' && bytes[i + 1] == b'o' {
-            // Check it's a standalone "do" word, not part of "depends_on" etc.
-            let before = if i > 0 { bytes[i - 1] } else { b' ' };
-            let after = if i + 2 < bytes.len() {
-                bytes[i + 2]
-            } else {
-                b' '
-            };
-            if is_word_boundary(before) && is_word_boundary(after) {
-                depth += 1;
-                i += 2;
-                continue;
-            }
-        }
-
-        if depth > 0 {
-            // Check for matching `end`
-            if i + 2 < bytes.len() && &bytes[i..i + 3] == b"end" {
-                let before = if i > 0 { bytes[i - 1] } else { b' ' };
-                let after = if i + 3 < bytes.len() {
-                    bytes[i + 3]
-                } else {
-                    b' '
-                };
-                if is_word_boundary(before) && is_word_boundary(after) {
-                    depth -= 1;
-                    i += 3;
-                    continue;
-                }
-            }
-            i += 1;
-            continue;
-        }
-
-        result.push(bytes[i] as char);
-        i += 1;
-    }
-
-    result
-}
-
-fn is_word_boundary(c: u8) -> bool {
-    !c.is_ascii_alphanumeric() && c != b'_'
-}
-
-/// Extract a quoted string value for a given key, e.g. `key "value"`.
-fn extract_quoted(content: &str, key: &str) -> Option<String> {
-    let pattern = format!(r#"{} "#, key);
-    let mut search_start = 0;
-    loop {
-        let pos = content[search_start..].find(&pattern)? + search_start;
-        let after_key = pos + pattern.len();
-        let remaining = &content[after_key..];
-
-        // Only match outside comments
-        let line_before = &content[..pos];
-        let last_newline = line_before.rfind('\n').unwrap_or(0);
-        let line_prefix = &line_before[last_newline..].trim();
-        if line_prefix.starts_with('#') {
-            search_start = pos + 1;
-            continue;
-        }
-
-        if let Some(stripped) = remaining.strip_prefix('"') {
-            let end = stripped.find('"')?;
-            return Some(stripped[..end].to_string());
-        }
-        search_start = pos + 1;
-    }
 }
 
 /// Extract revision number (defaults to 0).
 fn extract_revision(content: &str) -> u32 {
     let pattern = "revision ";
+    content
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                return None;
+            }
+            if let Some(pos) = trimmed.find(pattern) {
+                let after = trimmed[pos + pattern.len()..].trim();
+                after.split_whitespace().next().and_then(|n| n.parse().ok())
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+}
+
+/// Extract the `version_scheme` stanza (defaults to 0).
+fn extract_version_scheme(content: &str) -> u32 {
+    let pattern = "version_scheme ";
     content
         .lines()
         .find_map(|line| {
@@ -204,6 +123,17 @@ fn extract_dependencies(content: &str) -> Dependencies {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || !trimmed.starts_with("depends_on") {
             continue;
+        }
+
+        // Keyed forms such as `depends_on xcode: "15.0"`,
+        // `depends_on macos: ">= :sonoma"`, and `depends_on arch: :x86_64`
+        // are platform constraints, not formula dependencies. Their first
+        // token ends with a colon; a quoted formula name never does.
+        let rest = trimmed["depends_on".len()..].trim_start();
+        if let Some(first) = rest.split_whitespace().next() {
+            if first.ends_with(':') && !first.starts_with('"') {
+                continue;
+            }
         }
 
         // Extract the dependency name
@@ -241,35 +171,32 @@ fn extract_dependencies(content: &str) -> Dependencies {
 
 /// Extract depends_on name from a line like `depends_on "name" => :build`.
 fn extract_dep_name(line: &str) -> Option<String> {
-    let start = line.find('"')?;
-    let rest = &line[start + 1..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    first_quoted(line)
 }
 
 /// Extract bottle SHA256 hashes from bottle blocks.
-fn extract_bottles(content: &str, _name: &str) -> HashMap<String, Bottle> {
+///
+/// The block is parsed from the body after `bottle do` so the opener is not
+/// counted twice, and only when a matching `end` exists (otherwise a later
+/// top-level `sha256` could be mistaken for bottle data).
+fn extract_bottles(content: &str, name: &str, version: &str) -> HashMap<String, Bottle> {
     let mut bottles = HashMap::new();
 
-    // Find the bottle block
-    let bottle_start = match content.find("\nbottle") {
-        Some(pos) => pos,
-        None => {
-            // Try with "bottle do"
-            match content.find("bottle do") {
-                Some(pos) => pos,
-                None => return bottles,
-            }
-        }
+    const OPENER: &str = "bottle do";
+    let Some(start) = content.find(OPENER) else {
+        return bottles;
     };
+    let body = &content[start + OPENER.len()..];
+    let Some(end) = find_matching_end(body) else {
+        return bottles;
+    };
+    let section = &body[..end];
 
-    let bottle_section = &content[bottle_start..];
+    // A tap may point at a plain-HTTP bottle mirror with `root_url`; if it
+    // also provides an explicit `url`, prefer that verbatim.
+    let root_url = extract_url_stanza(section, "root_url");
+    let explicit_url = extract_url_stanza(section, "url");
 
-    // Find the matching `end`
-    let end_pos = find_matching_end(bottle_section).unwrap_or(bottle_section.len());
-    let section = &bottle_section[..end_pos];
-
-    // Parse each sha256 line
     for line in section.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with("sha256") {
@@ -297,12 +224,23 @@ fn extract_bottles(content: &str, _name: &str) -> HashMap<String, Bottle> {
                 if let Some(stripped) = rest.strip_prefix('"') {
                     if let Some(end_quote) = stripped.find('"') {
                         let sha256 = stripped[..end_quote].to_string();
+                        let url = explicit_url.clone().or_else(|| {
+                            root_url.as_ref().map(|root| {
+                                format!(
+                                    "{}/{}-{}.{}.bottle.tar.gz",
+                                    root.trim_end_matches('/'),
+                                    name,
+                                    version,
+                                    platform
+                                )
+                            })
+                        });
                         bottles.insert(
                             platform,
                             Bottle {
-                                url: String::new(),
+                                url: url.unwrap_or_default(),
                                 sha256,
-                                cellar: "/opt/homebrew/Cellar".to_string(),
+                                cellar: extract_bottle_cellar(after_sha256),
                             },
                         );
                     }
@@ -314,65 +252,34 @@ fn extract_bottles(content: &str, _name: &str) -> HashMap<String, Bottle> {
     bottles
 }
 
-/// Find the position of the `end` matching a `do` block, starting from pos 0.
-fn find_matching_end(content: &str) -> Option<usize> {
-    let mut depth = 1i32; // start at 1 since we're inside the block
-    let mut i = 0;
-    let bytes = content.as_bytes();
-
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'd' && bytes[i + 1] == b'o' {
-            let before = if i > 0 { bytes[i - 1] } else { b' ' };
-            let after = if i + 2 < bytes.len() {
-                bytes[i + 2]
-            } else {
-                b' '
-            };
-            if is_word_boundary(before) && is_word_boundary(after) {
-                depth += 1;
-                i += 2;
-                continue;
-            }
-        }
-
-        if i + 2 < bytes.len() && &bytes[i..i + 3] == b"end" {
-            let before = if i > 0 { bytes[i - 1] } else { b' ' };
-            let after = if i + 3 < bytes.len() {
-                bytes[i + 3]
-            } else {
-                b' '
-            };
-            if is_word_boundary(before) && is_word_boundary(after) {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i + 3);
-                }
-                i += 3;
-                continue;
-            }
-        }
-
-        i += 1;
-    }
-
-    None
+/// Extract `key "...""` from a line whose first token is exactly `key`.
+///
+/// `extract_quoted` is substring-based, so searching for `url ` would also
+/// match `root_url `.
+fn extract_url_stanza(section: &str, key: &str) -> Option<String> {
+    let prefix = format!("{} ", key);
+    section
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with(&prefix))
+        .find_map(|line| extract_quoted(line, key))
 }
 
-/// Extract conflicts_with names.
-fn extract_conflicts(content: &str) -> Vec<String> {
-    let mut conflicts = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with("conflicts_with") {
-            if let Some(name) = extract_dep_name(trimmed) {
-                conflicts.push(name);
-            }
-        }
-    }
-    conflicts
+/// Extract the `cellar:` value from a bottle `sha256` line.
+///
+/// Homebrew stores this as a symbol (`cellar: :any`) or, rarely, a path. The
+/// host prefix must not be guessed here; callers relocate relative to the
+/// actual cellar they extract into.
+fn extract_bottle_cellar(after_sha256: &str) -> String {
+    let Some(pos) = after_sha256.find("cellar:") else {
+        return ":any".to_string();
+    };
+    after_sha256[pos + "cellar:".len()..]
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
 /// Extract caveats block content.
@@ -415,14 +322,7 @@ fn extract_caveat_line(line: &str) -> Option<String> {
     if trimmed.starts_with("<<~") {
         return None;
     }
-    // Extract between quotes
-    if let Some(start) = trimmed.find('"') {
-        let rest = &trimmed[start + 1..];
-        if let Some(end) = rest.find('"') {
-            return Some(rest[..end].to_string());
-        }
-    }
-    None
+    first_quoted(trimmed)
 }
 
 /// Extract the stable source URL (first url outside bottle block).
@@ -454,64 +354,23 @@ fn extract_stable_sha256(content: &str) -> Option<String> {
 }
 
 /// Remove the bottle block from content to avoid matching its urls/sha256.
+///
+/// Uses [`find_matching_end`] instead of hand-advancing a cursor, so a
+/// multi-byte character after `bottle do` cannot lead to slicing inside a
+/// UTF-8 sequence.
 fn remove_bottle_block(content: &str) -> String {
-    let mut result = String::new();
-    let mut in_bottle = false;
-    let mut depth = 0i32;
-    let mut i = 0;
-    let bytes = content.as_bytes();
+    const OPENER: &str = "bottle do";
+    let Some(start) = content.find(OPENER) else {
+        return content.to_string();
+    };
+    let body = &content[start + OPENER.len()..];
+    let Some(end) = find_matching_end(body) else {
+        return content.to_string();
+    };
 
-    while i < bytes.len() {
-        if !in_bottle {
-            // Check for "bottle do" or "\nbottle"
-            let looking_at = if i + 1 < bytes.len() {
-                &content[i..]
-            } else {
-                ""
-            };
-            if looking_at.starts_with("bottle do") || looking_at.starts_with("\nbottle do") {
-                in_bottle = true;
-                depth = 1;
-                // Skip past "bottle do"
-                if looking_at.starts_with("\nbottle do") {
-                    i += 11;
-                } else {
-                    i += 10;
-                }
-                continue;
-            }
-            result.push(bytes[i] as char);
-            i += 1;
-        } else {
-            // Track depth inside bottle block
-            let looking_at = &content[i..];
-            if looking_at.starts_with("do ") || looking_at.starts_with("do\n") {
-                depth += 1;
-                i += 2;
-            } else if looking_at.starts_with("end") {
-                let before = if i > 0 { bytes[i - 1] } else { b' ' };
-                let after = if i + 3 < bytes.len() {
-                    bytes[i + 3]
-                } else {
-                    b' '
-                };
-                if is_word_boundary(before) && is_word_boundary(after) {
-                    depth -= 1;
-                    i += 3;
-                    if depth == 0 {
-                        in_bottle = false;
-                        // Don't add a newline if we already have one
-                        if !result.ends_with('\n') {
-                            result.push('\n');
-                        }
-                    }
-                    continue;
-                }
-            }
-            i += 1;
-        }
-    }
-
+    let mut result = String::with_capacity(content.len());
+    result.push_str(&content[..start]);
+    result.push_str(&content[start + OPENER.len() + end..]);
     result
 }
 
@@ -521,18 +380,7 @@ fn extract_head_branch(content: &str) -> Option<String> {
     let head_line = content
         .lines()
         .find(|line| line.trim().starts_with("head "))?;
-    let trimmed = head_line.trim();
-
-    if let Some(branch_start) = trimmed.find("branch:") {
-        let after = &trimmed[branch_start + 7..].trim();
-        if let Some(start) = after.find('"') {
-            let rest = &after[start + 1..];
-            if let Some(end) = rest.find('"') {
-                return Some(rest[..end].to_string());
-            }
-        }
-    }
-    None
+    quoted_after_key(head_line.trim(), "branch")
 }
 
 /// Try to infer version from the stable URL (Homebrew convention).
@@ -566,6 +414,7 @@ fn infer_version_from_url(content: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ruby::strip_block_bodies;
 
     #[test]
     fn test_extract_quoted() {
@@ -594,6 +443,60 @@ mod tests {
     }
 
     #[test]
+    fn bottle_block_is_parsed_after_opener_and_keeps_cellar() {
+        let content = r#"
+class Foo < Formula
+  desc "foo"
+  homepage "https://example.com"
+  url "https://example.com/foo-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  version "1.2.3"
+
+  bottle do
+    root_url "https://example.com/bottles"
+    sha256 cellar: :any, arm64_sonoma: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  end
+end
+"#;
+        let f = parse_ruby_formula(content, "user/tap", "foo").unwrap();
+        let bottle = f.bottles.get("arm64_sonoma").expect("platform bottle");
+        assert_eq!(
+            bottle.url,
+            "https://example.com/bottles/foo-1.2.3.arm64_sonoma.bottle.tar.gz"
+        );
+        assert_eq!(bottle.cellar, ":any");
+        assert!(bottle.sha256.starts_with("bbbb"));
+    }
+
+    #[test]
+    fn bottle_block_without_end_is_not_parsed() {
+        let content = r#"
+class Foo < Formula
+  url "https://example.com/foo-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  version "1.2.3"
+  bottle do
+    sha256 arm64_sonoma: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+"#;
+        let f = parse_ruby_formula(content, "user/tap", "foo").unwrap();
+        assert!(f.bottles.is_empty(), "{:?}", f.bottles);
+    }
+
+    #[test]
+    fn remove_bottle_block_is_char_boundary_safe() {
+        // `bottle do` followed directly by a multi-byte char must not panic,
+        // even though it is not valid Ruby (hostile tap input).
+        let hostile = "bottle doé\ndepends_on \"jq\"\n";
+        assert_eq!(remove_bottle_block(hostile), hostile);
+
+        let content = "class Foo < Formula\n  bottle do\n    sha256 arm64_sonoma: \"aa\"\n  end\n  # bottle doé\n  depends_on \"jq\"\nend\n";
+        let out = remove_bottle_block(content);
+        assert!(!out.contains("sha256 arm64_sonoma"));
+        assert!(out.contains("# bottle doé"));
+        assert!(out.contains("depends_on \"jq\""));
+    }
+
+    #[test]
     fn test_strip_block_bodies() {
         let content = r#"
 desc "A package"
@@ -611,6 +514,115 @@ depends_on "cmake"
         assert!(stripped.contains(r#"depends_on "cmake""#));
         assert!(!stripped.contains("def install"));
         assert!(!stripped.contains(r#"system "make""#));
+    }
+
+    #[test]
+    fn test_strip_block_bodies_ignores_keywords_in_strings_and_comments() {
+        // `do`/`case`/`def` inside a string or comment must not open a block,
+        // otherwise all later top-level metadata is discarded.
+        let content = r#"
+desc "tool to do things, case by case"
+homepage "https://example.com/do/thing"
+url "https://example.com/pkg-1.0.tar.gz"
+# def not_a_method
+sha256 "abc123"
+version "1.0"
+def install
+  system "make"
+end
+depends_on "cmake"
+"#;
+        let stripped = strip_block_bodies(content);
+        assert!(stripped.contains(r#"desc "tool to do things, case by case""#));
+        assert!(stripped.contains(r#"url "https://example.com/pkg-1.0.tar.gz""#));
+        assert!(stripped.contains(r#"sha256 "abc123""#));
+        assert!(stripped.contains(r#"version "1.0""#));
+        assert!(stripped.contains(r#"depends_on "cmake""#));
+        assert!(!stripped.contains("def install"));
+    }
+
+    #[test]
+    fn test_parse_formula_with_do_in_desc() {
+        let content = r#"
+class Foo < Formula
+  desc "tool to do things"
+  homepage "https://example.com"
+  url "https://example.com/foo-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  version "1.2.3"
+end
+"#;
+        let formula = parse_ruby_formula(content, "user/tap", "foo").unwrap();
+        assert_eq!(formula.version, "1.2.3");
+        assert_eq!(
+            formula.urls.stable.as_ref().map(|u| u.url.as_str()),
+            Some("https://example.com/foo-1.2.3.tar.gz")
+        );
+        assert_eq!(
+            formula
+                .urls
+                .stable
+                .as_ref()
+                .and_then(|u| u.sha256.as_deref()),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+    }
+
+    #[test]
+    fn test_strip_block_bodies_nested_conditionals() {
+        // Nested if/unless/case/while/until/begin must not prematurely close
+        // the enclosing `def`, otherwise the DSL after the method leaks to the
+        // top level and corrupts version/url/dependency extraction.
+        let content = r#"
+version "1.0"
+def install
+  if build.with? "x"
+    depends_on "leaked-a"
+  end
+  unless false
+    depends_on "leaked-b"
+  end
+  case RUBY_PLATFORM
+  when /darwin/
+    depends_on "leaked-c"
+  end
+  while false
+    depends_on "leaked-d"
+  end
+  begun = begin
+    depends_on "leaked-e"
+  end
+  until true
+    depends_on "leaked-f"
+  end
+end
+depends_on "cmake"
+"#;
+        let stripped = strip_block_bodies(content);
+        assert!(stripped.contains(r#"version "1.0""#));
+        assert!(stripped.contains(r#"depends_on "cmake""#));
+        for leaked in [
+            "leaked-a", "leaked-b", "leaked-c", "leaked-d", "leaked-e", "leaked-f",
+        ] {
+            assert!(!stripped.contains(leaked), "leaked {leaked}: {stripped}");
+        }
+    }
+
+    #[test]
+    fn test_strip_block_bodies_ignores_modifier_keywords() {
+        // Postfix `if`/`unless`/`while`/`until` must not open a block, or the
+        // following top-level DSL would be swallowed.
+        let content = r#"
+version "1.0"
+foo "bar" if condition
+baz "qux" unless other
+quux "x" while false
+corge "y" until true
+depends_on "cmake"
+"#;
+        let stripped = strip_block_bodies(content);
+        assert!(stripped.contains(r#"depends_on "cmake""#));
+        assert!(stripped.contains(r#"foo "bar" if condition"#));
     }
 
     #[test]
@@ -648,11 +660,22 @@ bottle do
   sha256 arm64_linux: "ghi789ghi789ghi789ghi789ghi789ghi789ghi789ghi789ghi789ghi789ghi7"
 end
 "#;
-        let bottles = extract_bottles(content, "pkg");
+        let bottles = extract_bottles(content, "pkg", "1.0.0");
         assert_eq!(bottles.len(), 3);
         assert!(bottles.contains_key("arm64_sequoia"));
         assert!(bottles.contains_key("arm64_sonoma"));
         assert!(bottles.contains_key("arm64_linux"));
+    }
+
+    #[test]
+    fn test_extract_version_scheme() {
+        assert_eq!(extract_version_scheme("version_scheme 1"), 1);
+        assert_eq!(extract_version_scheme("  version_scheme 2 "), 2);
+        assert_eq!(extract_version_scheme("# version_scheme 3"), 0);
+        assert_eq!(
+            extract_version_scheme(r#"url "https://example.com/pkg-1.0.tar.gz""#),
+            0
+        );
     }
 
     #[test]
@@ -693,6 +716,29 @@ end
             formula.urls.stable.as_ref().map(|u| u.url.as_str()),
             Some("https://github.com/matt-riley/newbrew/archive/refs/tags/v1.0.0.tar.gz")
         );
+        assert_eq!(formula.dependencies.runtime, vec!["openssl@3"]);
+        assert_eq!(formula.dependencies.build, vec!["cmake"]);
+    }
+
+    #[test]
+    fn test_depends_on_platform_keys_are_not_dependencies() {
+        let content = r#"
+class Foo < Formula
+  desc "foo"
+  homepage "https://example.com"
+  url "https://example.com/foo-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  version "1.2.3"
+  depends_on "openssl@3"
+  depends_on "cmake" => :build
+  depends_on xcode: "15.0"
+  depends_on macos: ">= :sonoma"
+  depends_on arch: :x86_64
+  depends_on maximum_macos: :ventura
+  depends_on linux: :x86_64
+end
+"#;
+        let formula = parse_ruby_formula(content, "user/tap", "foo").unwrap();
         assert_eq!(formula.dependencies.runtime, vec!["openssl@3"]);
         assert_eq!(formula.dependencies.build, vec!["cmake"]);
     }

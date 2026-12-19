@@ -9,6 +9,10 @@ pub struct FormulaInfo {
     pub name: String,
     pub version: String,
     pub revision: u32,
+    /// Homebrew version scheme. A higher scheme is always newer than a lower
+    /// one, even if its version string sorts earlier.
+    #[serde(default)]
+    pub version_scheme: u32,
     pub desc: Option<String>,
     pub homepage: Option<String>,
     pub license: Option<String>,
@@ -25,6 +29,9 @@ pub struct Formula {
     pub name: String,
     pub version: String,
     pub revision: u32,
+    /// Homebrew version scheme (see [`FormulaInfo::version_scheme`]).
+    #[serde(default)]
+    pub version_scheme: u32,
     pub desc: Option<String>,
     pub homepage: Option<String>,
     pub license: Option<String>,
@@ -39,21 +46,10 @@ pub struct Formula {
     #[serde(default)]
     pub dependencies: Dependencies,
 
-    #[serde(default)]
-    pub aliases: Vec<String>,
-
-    #[serde(default)]
-    pub conflicts_with: Vec<String>,
-
     pub caveats: Option<String>,
 
     #[serde(default)]
     pub flags: FormulaFlags,
-
-    pub service: Option<serde_json::Value>,
-
-    #[serde(default)]
-    pub meta: FormulaMeta,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -188,19 +184,9 @@ pub struct Dependent {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FormulaFlags {
     #[serde(default)]
-    pub keg_only: bool,
-    #[serde(default)]
     pub deprecated: bool,
     #[serde(default)]
     pub disabled: bool,
-    #[serde(default)]
-    pub has_post_install: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct FormulaMeta {
-    pub ruby_source_path: Option<String>,
-    pub tap_git_head: Option<String>,
 }
 
 impl Formula {
@@ -221,6 +207,28 @@ impl Formula {
     /// Get all build dependencies
     pub fn build_deps(&self) -> &[String] {
         &self.dependencies.build
+    }
+
+    /// Dependencies whose executables may be needed during a source build.
+    ///
+    /// Homebrew installs runtime and recommended dependencies before building,
+    /// and formulas often invoke tools from them (e.g. `pkg-config`, `python`).
+    /// Build/test/optional deps are excluded because they are not guaranteed to
+    /// be installed for a normal source build.
+    pub fn tool_deps(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for dep in self
+            .dependencies
+            .build
+            .iter()
+            .chain(self.dependencies.runtime.iter())
+            .chain(self.dependencies.recommended.iter())
+        {
+            if !out.contains(dep) {
+                out.push(dep.clone());
+            }
+        }
+        out
     }
 
     /// Get all test dependencies
@@ -255,6 +263,8 @@ pub struct HomebrewFormula {
     pub homepage: Option<String>,
     pub license: Option<String>,
     pub revision: u32,
+    #[serde(default)]
+    pub version_scheme: u32,
     pub versions: HomebrewVersions,
     #[serde(default)]
     pub urls: HomebrewUrls,
@@ -269,20 +279,11 @@ pub struct HomebrewFormula {
     pub recommended_dependencies: Vec<String>,
     #[serde(default)]
     pub optional_dependencies: Vec<String>,
-    #[serde(default)]
-    pub aliases: Vec<String>,
-    #[serde(default)]
-    pub conflicts_with: Vec<String>,
     pub caveats: Option<String>,
     #[serde(default)]
     pub deprecated: bool,
     #[serde(default)]
     pub disabled: bool,
-    #[serde(default)]
-    pub keg_only: bool,
-    #[serde(default)]
-    pub post_install_defined: bool,
-    pub service: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -371,6 +372,7 @@ impl From<HomebrewFormula> for Formula {
             name: hb.name,
             version,
             revision: hb.revision,
+            version_scheme: hb.version_scheme,
             desc: hb.desc,
             homepage: hb.homepage,
             license: hb.license,
@@ -384,17 +386,11 @@ impl From<HomebrewFormula> for Formula {
                 optional: hb.optional_dependencies,
                 recommended: hb.recommended_dependencies,
             },
-            aliases: hb.aliases,
-            conflicts_with: hb.conflicts_with,
             caveats: hb.caveats,
             flags: FormulaFlags {
-                keg_only: hb.keg_only,
                 deprecated: hb.deprecated,
                 disabled: hb.disabled,
-                has_post_install: hb.post_install_defined,
             },
-            service: hb.service,
-            meta: FormulaMeta::default(),
         }
     }
 }

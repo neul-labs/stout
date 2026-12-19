@@ -176,6 +176,7 @@ fn make_formula_info(name: &str, version: &str) -> FormulaInfo {
         name: name.to_string(),
         version: version.to_string(),
         revision: 0,
+        version_scheme: 0,
         desc: None,
         homepage: None,
         license: None,
@@ -215,6 +216,27 @@ fn test_install_plan_single_package() {
     assert!(plan.dependencies.is_empty());
     assert_eq!(plan.steps[0].name, "wget");
     assert!(!plan.steps[0].is_dependency);
+}
+
+#[test]
+fn test_install_plan_carries_revision() {
+    let mut graph = DependencyGraph::new();
+    graph.add_node("wget");
+
+    let plan = InstallPlan::from_graph(
+        &graph,
+        &["wget"],
+        |name| {
+            let mut info = make_formula_info(name, "1.0.0");
+            info.revision = 2;
+            Some(info)
+        },
+        |_| false,
+    )
+    .unwrap();
+
+    assert_eq!(plan.steps[0].version, "1.0.0");
+    assert_eq!(plan.steps[0].revision, 2);
 }
 
 #[test]
@@ -327,12 +349,12 @@ fn test_install_plan_preserves_version() {
 }
 
 #[test]
-fn test_install_plan_missing_info_skipped() {
+fn test_install_plan_missing_info_errors() {
     let mut graph = DependencyGraph::new();
     graph.add_node("wget");
     graph.add_node("unknown");
 
-    let plan = InstallPlan::from_graph(
+    let result = InstallPlan::from_graph(
         &graph,
         &["wget", "unknown"],
         |name| {
@@ -343,12 +365,10 @@ fn test_install_plan_missing_info_skipped() {
             }
         },
         |_| false,
-    )
-    .unwrap();
+    );
 
-    // Only wget should be in steps
-    assert_eq!(plan.total_packages(), 1);
-    assert_eq!(plan.steps[0].name, "wget");
+    // Unresolvable packages must surface an error rather than being dropped.
+    assert!(matches!(result, Err(Error::UnresolvedDependency(ref n, _)) if n == "unknown"));
 }
 
 #[test]

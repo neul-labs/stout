@@ -10,24 +10,30 @@ keywords = ["offline-mirror", "air-gapped", "package-mirror", "http-server", "en
 categories = ["network-programming", "development-tools"]
 
 [dependencies]
+stout-util.workspace = true
 stout-index.workspace = true
-stout-resolve.workspace = true
+stout-fetch.workspace = true
 stout-state.workspace = true
 rusqlite.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
-futures-util.workspace = true
 zstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-hex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 dirs.workspace = true
 tar.workspace = true
 humansize.workspace = true
+tempfile.workspace = true
 
-# HTTP server for mirror serve
-axum = "0.8"
-tower-http = { version = "0.7", features = ["fs", "compression-gzip"] }
+# HTTP server for `mirror serve` (optional; enable with the `serve` feature)
+axum = { version = "0.8", optional = true }
+tower-http = { version = "0.7", optional = true, features = ["fs", "compression-gzip", "timeout", "limit"] }
+# Manual connection loop (instead of `axum::serve`) so HTTP/1 header reads get
+# an explicit deadline; axum's serve API does not expose one.
+hyper-util = { version = "0.1", optional = true, features = ["server", "http1", "service", "tokio"] }
+
+[features]
+default = []
+serve = ["dep:axum", "dep:tower-http", "dep:hyper-util"]

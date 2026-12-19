@@ -10,18 +10,18 @@ keywords = ["homebrew", "package-manager", "sqlite", "fts5", "index"]
 categories = ["database"]
 
 [dependencies]
+stout-util.workspace = true
 rusqlite.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 zstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-dirs.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

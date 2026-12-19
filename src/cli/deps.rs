@@ -1,12 +1,13 @@
 //! Deps command - show dependencies of a package
 
+use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, ValueEnum};
 use console::style;
 use serde::Serialize;
 use std::collections::HashSet;
 use stout_index::{Database, IndexSync};
-use stout_state::{Config, InstalledPackages, Paths};
+use stout_state::InstalledPackages;
 
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 pub enum OutputFormat {
@@ -88,8 +89,7 @@ pub struct DepsGraph {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load()?;
 
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;
@@ -99,13 +99,8 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     // Fetch full formula data
-    let sync = IndexSync::with_security_policy(
-        Some(&config.index.base_url),
-        &paths.stout_dir,
-        config.security.to_security_policy(),
-    )?;
-    let formula = sync
-        .fetch_formula_cached(&args.formula, None)
+    let sync = super::index_sync(&config, &paths)?;
+    let formula = super::mirror_bundle::fetch_formula(&sync, &args.formula, None)
         .await
         .context(format!("Formula '{}' not found", args.formula))?;
 
@@ -142,7 +137,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     if args.count {
-        println!("{}", deps.len());
+        crate::outln!("{}", deps.len());
         return Ok(());
     }
 
@@ -158,7 +153,7 @@ pub async fn run(args: Args) -> Result<()> {
     };
 
     if deps.is_empty() && !matches!(format, OutputFormat::Json) {
-        println!(
+        crate::outln!(
             "{} has no dependencies{}",
             style(&args.formula).cyan(),
             if args.installed { " installed" } else { "" }
@@ -168,7 +163,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     match format {
         OutputFormat::Tree => {
-            println!("{}", style(&args.formula).cyan().bold());
+            crate::outln!("{}", style(&args.formula).cyan().bold());
             print_dep_tree(&sync, &installed, &deps, 1, &mut HashSet::new()).await?;
         }
         OutputFormat::Graph => {
@@ -184,7 +179,7 @@ pub async fn run(args: Args) -> Result<()> {
                 } else {
                     style("○").dim()
                 };
-                println!("{} {}", status, dep);
+                crate::outln!("{} {}", status, dep);
             }
         }
     }
@@ -209,10 +204,10 @@ async fn print_dot_graph(
     build_graph(root, deps, sync, &mut nodes, &mut edges, &mut visited).await?;
 
     // Output DOT format
-    println!("digraph dependencies {{");
-    println!("  rankdir=LR;");
-    println!("  node [shape=box];");
-    println!();
+    crate::outln!("digraph dependencies {{");
+    crate::outln!("  rankdir=LR;");
+    crate::outln!("  node [shape=box];");
+    crate::outln!();
 
     // Style nodes based on installed status
     for node in &nodes {
@@ -222,16 +217,16 @@ async fn print_dot_graph(
             "gray"
         };
         let style = if node == root { "bold" } else { "solid" };
-        println!("  \"{}\" [color={}, style={}];", node, color, style);
+        crate::outln!("  \"{}\" [color={}, style={}];", node, color, style);
     }
-    println!();
+    crate::outln!();
 
     // Output edges
     for (from, to) in &edges {
-        println!("  \"{}\" -> \"{}\";", from, to);
+        crate::outln!("  \"{}\" -> \"{}\";", from, to);
     }
 
-    println!("}}");
+    crate::outln!("}}");
     Ok(())
 }
 
@@ -253,7 +248,7 @@ async fn build_graph(
         edges.push((node.to_string(), dep.clone()));
 
         // Recursively add subdependencies
-        if let Ok(formula) = sync.fetch_formula_cached(dep, None).await {
+        if let Ok(formula) = super::mirror_bundle::fetch_formula(sync, dep, None).await {
             let subdeps: Vec<String> = formula.runtime_deps().to_vec();
             if !subdeps.is_empty() {
                 Box::pin(build_graph(dep, &subdeps, sync, nodes, edges, visited)).await?;
@@ -282,11 +277,12 @@ async fn print_json(
         let is_installed = installed.is_installed(dep);
         let version = installed.get(dep).map(|p| p.version.clone());
 
-        let subdeps = if let Ok(formula) = sync.fetch_formula_cached(dep, None).await {
-            formula.runtime_deps().to_vec()
-        } else {
-            Vec::new()
-        };
+        let subdeps =
+            if let Ok(formula) = super::mirror_bundle::fetch_formula(sync, dep, None).await {
+                formula.runtime_deps().to_vec()
+            } else {
+                Vec::new()
+            };
 
         dep_infos.push(DepInfo {
             name: dep.clone(),
@@ -330,13 +326,13 @@ async fn print_dep_tree(
             style("○").dim()
         };
 
-        println!("{}{}{} {}", indent, prefix, status, dep);
+        crate::outln!("{}{}{} {}", indent, prefix, status, dep);
 
         // Recursively show dependencies (avoid cycles)
         if !visited.contains(dep) {
             visited.insert(dep.clone());
 
-            if let Ok(formula) = sync.fetch_formula_cached(dep, None).await {
+            if let Ok(formula) = super::mirror_bundle::fetch_formula(sync, dep, None).await {
                 let subdeps: Vec<String> = formula.runtime_deps().to_vec();
                 if !subdeps.is_empty() {
                     let child_indent = if is_last { "    " } else { "│   " };
@@ -367,12 +363,12 @@ async fn print_dep_tree_with_indent(
             style("○").dim()
         };
 
-        println!("{}{}{} {}", base_indent, prefix, status, dep);
+        crate::outln!("{}{}{} {}", base_indent, prefix, status, dep);
 
         if !visited.contains(dep) {
             visited.insert(dep.clone());
 
-            if let Ok(formula) = sync.fetch_formula_cached(dep, None).await {
+            if let Ok(formula) = super::mirror_bundle::fetch_formula(sync, dep, None).await {
                 let subdeps: Vec<String> = formula.runtime_deps().to_vec();
                 if !subdeps.is_empty() {
                     let child_indent = if is_last { "    " } else { "│   " };

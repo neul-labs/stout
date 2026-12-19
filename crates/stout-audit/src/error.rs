@@ -13,6 +13,12 @@ pub enum Error {
     #[error("Failed to decompress database: {0}")]
     Decompress(String),
 
+    #[error("Vulnerability database checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
+
+    #[error("Vulnerability database is corrupt or not a SQLite database")]
+    CorruptDatabase,
+
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
 
@@ -27,6 +33,12 @@ pub enum Error {
 
     #[error("No vulnerability data available for formula: {0}")]
     NoVulnData(String),
+
+    #[error("HTTP configuration error: {0}")]
+    Config(String),
+
+    #[error("State error: {0}")]
+    State(#[from] stout_state::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

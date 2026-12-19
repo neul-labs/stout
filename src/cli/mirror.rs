@@ -4,20 +4,16 @@ use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use humansize::{format_size, BINARY};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use stout_index::Database;
-use stout_mirror::{
-    create_mirror, detect_platform, serve_mirror, MirrorConfig, MirrorManifest, ServeConfig,
-};
+use stout_mirror::{create_mirror, detect_platform, MirrorConfig, MirrorManifest};
+#[cfg(feature = "serve")]
+use stout_mirror::{serve_mirror, ServeConfig};
 use stout_state::Paths;
 
 /// Verify SHA256 checksum of a file
 fn verify_file_checksum(path: &Path, expected: &str) -> Result<()> {
-    let data = std::fs::read(path)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&data);
-    let actual = hex::encode(hasher.finalize());
+    let actual = stout_util::sha256_file(path)?;
 
     if actual == expected {
         Ok(())
@@ -40,7 +36,12 @@ pub enum MirrorCommand {
         output: PathBuf,
 
         /// Packages to include
-        #[arg(required_unless_present = "all_installed")]
+        #[arg(required_unless_present_any = [
+            "all_installed",
+            "brewfile",
+            "casks",
+            "linux_apps"
+        ])]
         packages: Vec<String>,
 
         /// Include all installed packages
@@ -85,8 +86,8 @@ pub enum MirrorCommand {
         #[arg(long, short, default_value = "8080")]
         port: u16,
 
-        /// Address to bind to
-        #[arg(long, default_value = "0.0.0.0")]
+        /// Address to bind to (defaults to loopback; opt in to wider exposure)
+        #[arg(long, default_value = "127.0.0.1")]
         bind: String,
 
         /// Enable access logging
@@ -152,10 +153,6 @@ pub enum MirrorCommand {
 
         /// Specific packages to verify (default: all)
         packages: Vec<String>,
-
-        /// Show verbose output
-        #[arg(long, short)]
-        verbose: bool,
     },
 }
 
@@ -212,11 +209,7 @@ pub async fn run(args: Args) -> Result<()> {
             dry_run,
         } => run_prune(path, keep, dry_run).await,
 
-        MirrorCommand::Verify {
-            path,
-            packages,
-            verbose,
-        } => run_verify(path, packages, verbose).await,
+        MirrorCommand::Verify { path, packages } => run_verify(path, packages).await,
     }
 }
 
@@ -252,15 +245,15 @@ async fn run_create(
 
     // Determine platforms
     let target_platforms = if all_platforms {
+        // Homebrew no longer ships macOS bottles for Intel (x86_64), so only
+        // Apple Silicon macOS tags plus Intel/ARM Linux tags are listed.
         vec![
+            "arm64_golden_gate".to_string(),
+            "arm64_tahoe".to_string(),
+            "arm64_sequoia".to_string(),
             "arm64_sonoma".to_string(),
-            "arm64_ventura".to_string(),
-            "arm64_monterey".to_string(),
-            "x86_64_sonoma".to_string(),
-            "x86_64_ventura".to_string(),
-            "x86_64_monterey".to_string(),
             "x86_64_linux".to_string(),
-            "aarch64_linux".to_string(),
+            "arm64_linux".to_string(),
         ]
     } else if platforms.is_empty() {
         vec![detect_platform()]
@@ -268,28 +261,28 @@ async fn run_create(
         platforms
     };
 
-    println!(
+    crate::outln!(
         "\n{} mirror at {}\n",
         style("Creating").cyan().bold(),
         output.display()
     );
 
     if dry_run {
-        println!("{}", style("DRY RUN - no files will be written").yellow());
+        crate::outln!("{}", style("DRY RUN - no files will be written").yellow());
     }
 
-    println!("  Formulas: {}", pkgs.len());
-    println!("  Casks: {}", casks.len());
-    println!("  Linux apps: {}", linux_apps.len());
-    println!("  Platforms: {:?}", target_platforms);
-    println!("  Include deps: {}", !no_deps);
-    println!();
+    crate::outln!("  Formulas: {}", pkgs.len());
+    crate::outln!("  Casks: {}", casks.len());
+    crate::outln!("  Linux apps: {}", linux_apps.len());
+    crate::outln!("  Platforms: {:?}", target_platforms);
+    crate::outln!("  Include deps: {}", !no_deps);
+    crate::outln!();
 
     if dry_run {
         // Show what would be included
-        println!("{}", style("Would include:").bold());
+        crate::outln!("{}", style("Would include:").bold());
         for pkg in &pkgs {
-            println!("  - {}", pkg);
+            crate::outln!("  - {}", pkg);
         }
         return Ok(());
     }
@@ -306,10 +299,10 @@ async fn run_create(
 
     let manifest = create_mirror(config, &db).await?;
 
-    println!();
-    println!("{}", style("Mirror created successfully!").green().bold());
-    println!("  {} formulas", manifest.formulas.count);
-    println!("  {} total size", format_size(manifest.total_size, BINARY));
+    crate::outln!();
+    crate::outln!("{}", style("Mirror created successfully!").green().bold());
+    crate::outln!("  {} formulas", manifest.formulas.count);
+    crate::outln!("  {} total size", format_size(manifest.total_size, BINARY));
 
     Ok(())
 }
@@ -327,22 +320,29 @@ async fn run_serve(path: PathBuf, port: u16, bind: String, log_access: bool) -> 
         );
     }
 
-    println!(
+    crate::outln!(
         "\n{} mirror from {}\n",
         style("Serving").cyan().bold(),
         path.display()
     );
 
-    let config = ServeConfig {
-        mirror_path: path,
-        port,
-        bind,
-        log_access,
-    };
+    #[cfg(feature = "serve")]
+    {
+        let config = ServeConfig {
+            mirror_path: path,
+            port,
+            bind,
+            log_access,
+        };
+        serve_mirror(config).await?;
+        Ok(())
+    }
 
-    serve_mirror(config).await?;
-
-    Ok(())
+    #[cfg(not(feature = "serve"))]
+    {
+        let _ = (path, port, bind, log_access);
+        bail!("this stout build was compiled without the `serve` feature")
+    }
 }
 
 async fn run_info(path: PathBuf, json: bool) -> Result<()> {
@@ -356,18 +356,18 @@ async fn run_info(path: PathBuf, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&manifest)?);
     } else {
-        println!("\n{} Information\n", style("Mirror").cyan().bold());
-        println!("  Version: {}", manifest.version);
-        println!("  Created: {}", manifest.created_at);
-        println!("  stout version: {}", manifest.stout_version);
-        println!();
-        println!("  Formulas: {}", manifest.formulas.count);
-        println!("  Casks: {}", manifest.casks.count);
-        println!("  Linux apps: {}", manifest.linux_apps.count);
-        println!();
-        println!("  Platforms: {:?}", manifest.platforms);
-        println!("  Total size: {}", format_size(manifest.total_size, BINARY));
-        println!();
+        crate::outln!("\n{} Information\n", style("Mirror").cyan().bold());
+        crate::outln!("  Version: {}", manifest.version);
+        crate::outln!("  Created: {}", manifest.created_at);
+        crate::outln!("  stout version: {}", manifest.stout_version);
+        crate::outln!();
+        crate::outln!("  Formulas: {}", manifest.formulas.count);
+        crate::outln!("  Casks: {}", manifest.casks.count);
+        crate::outln!("  Linux apps: {}", manifest.linux_apps.count);
+        crate::outln!();
+        crate::outln!("  Platforms: {:?}", manifest.platforms);
+        crate::outln!("  Total size: {}", format_size(manifest.total_size, BINARY));
+        crate::outln!();
     }
 
     Ok(())
@@ -383,7 +383,7 @@ async fn run_outdated(path: PathBuf, json: bool) -> Result<()> {
     let paths = Paths::default();
     let db = Database::open(paths.index_db())?;
 
-    println!(
+    crate::outln!(
         "\n{} for outdated packages in mirror...\n",
         style("Checking").cyan().bold()
     );
@@ -411,19 +411,19 @@ async fn run_outdated(path: PathBuf, json: bool) -> Result<()> {
             .collect();
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else if outdated.is_empty() {
-        println!("{}", style("All packages are up to date!").green());
+        crate::outln!("{}", style("All packages are up to date!").green());
     } else {
-        println!("{} packages outdated:\n", outdated.len());
+        crate::outln!("{} packages outdated:\n", outdated.len());
         for (name, mirror_ver, latest_ver) in &outdated {
-            println!(
+            crate::outln!(
                 "  {} {} -> {}",
                 style(name).white().bold(),
                 style(mirror_ver).red(),
                 style(latest_ver).green()
             );
         }
-        println!();
-        println!(
+        crate::outln!();
+        crate::outln!(
             "Run '{}' to update",
             style(format!("stout mirror update {}", path.display())).cyan()
         );
@@ -445,14 +445,14 @@ async fn run_update(
 
     let manifest = MirrorManifest::load(&manifest_path)?;
 
-    println!(
+    crate::outln!(
         "\n{} mirror at {}\n",
         style("Updating").cyan().bold(),
         path.display()
     );
 
     if dry_run {
-        println!("{}", style("DRY RUN - no files will be modified").yellow());
+        crate::outln!("{}", style("DRY RUN - no files will be modified").yellow());
     }
 
     // Load the index to check for updates
@@ -465,48 +465,36 @@ async fn run_update(
     }
 
     // Determine which packages to update
-    let packages_to_update: Vec<&String> = if packages.is_empty() {
-        manifest.formulas.packages.keys().collect()
+    let packages_to_update: Vec<String> = if packages.is_empty() {
+        manifest.formulas.packages.keys().cloned().collect()
     } else {
-        packages.iter().collect()
+        packages.clone()
     };
 
-    let mut updated = 0;
+    let mut changed: Vec<String> = Vec::new();
     let mut skipped = 0;
 
     for name in &packages_to_update {
-        if let Some(current_info) = manifest.formulas.packages.get(*name) {
-            // Get latest from index
-            let latest = db.get_formula(name)?;
-
-            match latest {
-                Some(latest_formula) => {
-                    if latest_formula.version != current_info.version
-                        || latest_formula.revision != current_info.revision
+        if let Some(current_info) = manifest.formulas.packages.get(name) {
+            match db.get_formula(name)? {
+                Some(latest) => {
+                    if latest.version != current_info.version
+                        || latest.revision != current_info.revision
                     {
-                        println!(
+                        crate::outln!(
                             "  {} {} -> {}",
                             style(name).white().bold(),
                             style(&current_info.version).red(),
-                            style(&latest_formula.version).green()
+                            style(&latest.version).green()
                         );
-
-                        if !dry_run {
-                            // TODO: Implement bottle download and manifest update
-                            // This requires integrating with stout-fetch for downloading
-                            // and updating the manifest.json with new checksums
-                            println!("    (update not yet implemented - run 'stout mirror create' to rebuild)");
-                        }
-                        updated += 1;
+                        changed.push(name.clone());
                     } else {
-                        if verbose_output() {
-                            println!("  {} is up to date", name);
-                        }
+                        crate::output::detail(format!("  {} is up to date", name));
                         skipped += 1;
                     }
                 }
                 None => {
-                    println!(
+                    crate::outln!(
                         "  {} {} (removed from upstream)",
                         style(name).white().bold(),
                         current_info.version
@@ -515,40 +503,135 @@ async fn run_update(
                 }
             }
         } else if packages.is_empty() {
-            // Package not in manifest, skip
             continue;
         } else {
             bail!("Package {} not found in mirror", name);
         }
     }
 
-    println!();
     if dry_run {
-        println!(
+        crate::outln!();
+        crate::outln!(
             "{} Would update {} packages, skip {}",
             style("DRY RUN:").yellow(),
-            updated,
+            changed.len(),
             skipped
         );
-    } else {
-        println!(
-            "{} {} packages updated, {} skipped",
-            style("✓").green(),
-            updated,
-            skipped
-        );
-        println!(
-            "{}",
-            style("Note: Package download not yet implemented").yellow()
-        );
+        return Ok(());
     }
+
+    if changed.is_empty() {
+        crate::outln!();
+        crate::outln!(
+            "{} {} packages updated, {} skipped (nothing to do)",
+            style("✓").green(),
+            0,
+            skipped
+        );
+        return Ok(());
+    }
+
+    // Re-download the changed packages via stout-mirror into a staging
+    // directory, then merge the new files and manifest entries into the
+    // existing mirror and persist the manifest atomically.
+    let platforms = if manifest.platforms.is_empty() {
+        vec![detect_platform()]
+    } else {
+        manifest.platforms.clone()
+    };
+
+    let staging = path.join(".stout-update-staging");
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+
+    let config = MirrorConfig {
+        output: staging.clone(),
+        packages: changed.clone(),
+        casks: Vec::new(),
+        linux_apps: Vec::new(),
+        platforms,
+        include_deps: false,
+        brewfile: None,
+    };
+
+    let staged = create_mirror(config, &db).await?;
+
+    // Collect the staged entries and merge them into a freshly loaded
+    // manifest under the lock: another `stout mirror update` may have added
+    // packages while this one was downloading.
+    let mut new_entries: Vec<(String, stout_mirror::PackageInfo)> = Vec::new();
+    for name in &changed {
+        let Some(info) = staged.formulas.packages.get(name).cloned() else {
+            crate::output::warn(format!("Could not stage an update for '{}'", name));
+            continue;
+        };
+
+        // Copy the formula JSON and any bottles into the real mirror. The
+        // relative paths are deterministic and match the staged layout.
+        copy_mirror_file(&staging, &path, &info.json_path)?;
+        for bottle in info.bottles.values() {
+            copy_mirror_file(&staging, &path, &bottle.path)?;
+        }
+
+        new_entries.push((name.clone(), info));
+    }
+
+    // Clean up staging regardless of merge outcome.
+    let _ = std::fs::remove_dir_all(&staging);
+
+    let _lock = stout_state::StateLock::acquire(&manifest_path)?;
+    let mut manifest = MirrorManifest::load(&manifest_path)?;
+    let updated = new_entries.len();
+    for (name, info) in new_entries {
+        manifest.add_formula(&name, info);
+    }
+    manifest.created_at = stout_state::now_rfc3339();
+    manifest.total_size = recompute_total_size(&manifest);
+
+    let contents = serde_json::to_string_pretty(&manifest)?;
+    stout_state::write_atomic(&manifest_path, contents)?;
+
+    crate::outln!();
+    crate::outln!(
+        "{} {} packages updated, {} skipped",
+        style("✓").green(),
+        updated,
+        skipped
+    );
 
     Ok(())
 }
 
-/// Helper to check if verbose output is enabled
-fn verbose_output() -> bool {
-    std::env::var("STOUT_VERBOSE").is_ok()
+/// Copy a file referenced by a manifest-relative path from staging into the
+/// live mirror directory, writing atomically.
+fn copy_mirror_file(staging: &Path, dest_root: &Path, rel_path: &str) -> Result<()> {
+    let src = staging.join(rel_path);
+    let bytes =
+        std::fs::read(&src).with_context(|| format!("staged file missing: {}", src.display()))?;
+    stout_state::write_atomic(dest_root.join(rel_path), bytes)?;
+    Ok(())
+}
+
+/// Sum the sizes of all bottle and artifact files recorded in a manifest.
+fn recompute_total_size(manifest: &MirrorManifest) -> u64 {
+    let mut total = 0u64;
+    for info in manifest.formulas.packages.values() {
+        for bottle in info.bottles.values() {
+            total += bottle.size;
+        }
+    }
+    for info in manifest.casks.packages.values() {
+        if let Some(artifact) = &info.artifact {
+            total += artifact.size;
+        }
+    }
+    for info in manifest.linux_apps.packages.values() {
+        if let Some(appimage) = &info.appimage {
+            total += appimage.size;
+        }
+    }
+    total
 }
 
 async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
@@ -557,9 +640,24 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
         bail!("Invalid mirror: missing manifest.json");
     }
 
+    // The mirror manifest records a single version per package, so there is no
+    // way to retain multiple older versions. Reject other values loudly rather
+    // than silently ignoring the flag.
+    if keep == 0 {
+        bail!("--keep must be at least 1");
+    }
+    if keep > 1 {
+        bail!(
+            "--keep {} is not supported: the mirror manifest tracks only one version per package, \
+             so older versions cannot be retained. Use --keep 1 (the default) to remove all \
+             unreferenced files, or 'stout mirror create' to rebuild with a specific version.",
+            keep
+        );
+    }
+
     let manifest = MirrorManifest::load(&manifest_path)?;
 
-    println!(
+    crate::outln!(
         "\n{} mirror at {} (keeping {} versions)\n",
         style("Pruning").cyan().bold(),
         path.display(),
@@ -567,7 +665,7 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
     );
 
     if dry_run {
-        println!("{}", style("DRY RUN - no files will be removed").yellow());
+        crate::outln!("{}", style("DRY RUN - no files will be removed").yellow());
     }
 
     // Collect all files referenced in the manifest
@@ -589,76 +687,57 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
         }
     }
 
-    // Find orphaned files (in mirror but not in manifest)
+    // Add Linux app files
+    for info in manifest.linux_apps.packages.values() {
+        referenced_files.insert(info.json_path.clone());
+        if let Some(artifact) = &info.appimage {
+            referenced_files.insert(artifact.path.clone());
+        }
+    }
+
+    // Checksums may reference additional files that are still in use.
+    referenced_files.extend(manifest.checksums.keys().cloned());
+
+    // Find orphaned files (in mirror but not in manifest). Walk recursively:
+    // the real layout is `formulas/data/...`, `formulas/bottles/...`, etc.
+    // Only regular files inside these data directories are candidates, so the
+    // index DB, manifest, signatures and checksum sidecars are never touched.
     let mut orphaned: Vec<PathBuf> = Vec::new();
+    const DATA_DIRS: &[&str] = &[
+        "formulas/data",
+        "formulas/bottles",
+        "casks/data",
+        "casks/artifacts",
+        "linux-apps/data",
+        "linux-apps/artifacts",
+    ];
 
-    // Check formulas directory
-    let formulas_dir = path.join("formulas");
-    if formulas_dir.exists() {
-        for entry in std::fs::read_dir(&formulas_dir)? {
-            let entry = entry?;
-            let rel_path = entry
-                .path()
-                .strip_prefix(&path)?
-                .to_string_lossy()
-                .to_string();
-            if !referenced_files.contains(&rel_path) {
-                orphaned.push(entry.path());
-            }
+    for dir in DATA_DIRS {
+        let root = path.join(dir);
+        if !root.exists() {
+            continue;
         }
-    }
-
-    // Check bottles directory
-    let bottles_dir = path.join("bottles");
-    if bottles_dir.exists() {
-        for entry in std::fs::read_dir(&bottles_dir)? {
-            let entry = entry?;
-            let rel_path = entry
-                .path()
-                .strip_prefix(&path)?
-                .to_string_lossy()
-                .to_string();
-            if !referenced_files.contains(&rel_path) {
-                orphaned.push(entry.path());
+        for entry in walkdir::WalkDir::new(&root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
             }
-        }
-    }
-
-    // Check casks directory
-    let casks_dir = path.join("casks");
-    if casks_dir.exists() {
-        for entry in std::fs::read_dir(&casks_dir)? {
-            let entry = entry?;
             let rel_path = entry
                 .path()
                 .strip_prefix(&path)?
                 .to_string_lossy()
                 .to_string();
             if !referenced_files.contains(&rel_path) {
-                orphaned.push(entry.path());
-            }
-        }
-    }
-
-    // Check artifacts directory
-    let artifacts_dir = path.join("artifacts");
-    if artifacts_dir.exists() {
-        for entry in std::fs::read_dir(&artifacts_dir)? {
-            let entry = entry?;
-            let rel_path = entry
-                .path()
-                .strip_prefix(&path)?
-                .to_string_lossy()
-                .to_string();
-            if !referenced_files.contains(&rel_path) {
-                orphaned.push(entry.path());
+                orphaned.push(entry.path().to_path_buf());
             }
         }
     }
 
     if orphaned.is_empty() {
-        println!("  {} No orphaned files found", style("✓").green());
-        println!();
+        crate::outln!("  {} No orphaned files found", style("✓").green());
+        crate::outln!();
         return Ok(());
     }
 
@@ -670,22 +749,22 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
         }
     }
 
-    println!(
+    crate::outln!(
         "  Found {} orphaned file{} ({})",
         orphaned.len(),
         if orphaned.len() == 1 { "" } else { "s" },
         humansize::format_size(total_size, BINARY)
     );
-    println!();
+    crate::outln!();
 
     if dry_run {
-        println!(
+        crate::outln!(
             "{} Would remove {} orphaned files:",
             style("DRY RUN:").yellow(),
             orphaned.len()
         );
         for p in &orphaned {
-            println!("    {}", p.display());
+            crate::outln!("    {}", p.display());
         }
     } else {
         let mut removed = 0;
@@ -694,13 +773,11 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
         for p in orphaned {
             match std::fs::remove_file(&p) {
                 Ok(_) => {
-                    if verbose_output() {
-                        println!("  Removed {}", p.display());
-                    }
+                    crate::output::detail(format!("  Removed {}", p.display()));
                     removed += 1;
                 }
                 Err(e) => {
-                    println!(
+                    crate::outln!(
                         "  {} Failed to remove {}: {}",
                         style("✗").red(),
                         p.display(),
@@ -711,11 +788,11 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
             }
         }
 
-        println!();
+        crate::outln!();
         if failed == 0 {
-            println!("{} Removed {} orphaned files", style("✓").green(), removed);
+            crate::outln!("{} Removed {} orphaned files", style("✓").green(), removed);
         } else {
-            println!(
+            crate::outln!(
                 "{} Removed {}, {} failed",
                 style("!").yellow(),
                 removed,
@@ -727,7 +804,8 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-async fn run_verify(path: PathBuf, packages: Vec<String>, verbose: bool) -> Result<()> {
+async fn run_verify(path: PathBuf, packages: Vec<String>) -> Result<()> {
+    let verbose = crate::output::is_verbose();
     let manifest_path = path.join("manifest.json");
     if !manifest_path.exists() {
         bail!("Invalid mirror: missing manifest.json");
@@ -735,7 +813,7 @@ async fn run_verify(path: PathBuf, packages: Vec<String>, verbose: bool) -> Resu
 
     let manifest = MirrorManifest::load(&manifest_path)?;
 
-    println!(
+    crate::outln!(
         "\n{} mirror at {}\n",
         style("Verifying").cyan().bold(),
         path.display()
@@ -749,37 +827,95 @@ async fn run_verify(path: PathBuf, packages: Vec<String>, verbose: bool) -> Resu
 
     let mut errors = 0;
     let mut verified = 0;
+    let filter = !packages.is_empty();
 
-    // Check manifest
-    print!("  Checking manifest.json... ");
-    println!("{}", style("✓").green());
-    verified += 1;
+    // Hash the manifest itself: "verified" should reflect actually reading the
+    // file, not just incrementing a counter.
+    crate::outprint!("  Checking manifest.json... ");
+    match stout_util::sha256_file(&manifest_path) {
+        Ok(hash) => {
+            crate::outln!("{} {}", style("✓").green(), style(&hash[..16]).dim());
+            verified += 1;
+        }
+        Err(e) => {
+            crate::outln!("{} {}", style("✗").red(), e);
+            errors += 1;
+        }
+    }
 
-    // Check formula bottles
-    for name in packages_to_check {
-        if let Some(info) = manifest.formulas.packages.get(name) {
+    // Verify every file the manifest records a checksum for. This covers the
+    // formula and cask index databases, which were previously never checked.
+    if !filter {
+        for (rel, expected) in &manifest.checksums {
+            if verbose {
+                crate::outprint!("  Checking {rel}... ");
+            }
+            match verify_file_checksum(&path.join(rel), expected) {
+                Ok(()) => {
+                    if verbose {
+                        crate::outln!("{}", style("✓").green());
+                    }
+                    verified += 1;
+                }
+                Err(e) => {
+                    crate::outln!("{} {rel}: {e}", style("✗").red());
+                    errors += 1;
+                }
+            }
+        }
+    }
+
+    // Reject explicitly requested packages that this mirror does not contain.
+    if filter {
+        for name in &packages {
+            if !manifest.formulas.packages.contains_key(name)
+                && !manifest.casks.packages.contains_key(name)
+                && !manifest.linux_apps.packages.contains_key(name)
+            {
+                crate::outln!("{} {name}: not in mirror", style("✗").red());
+                errors += 1;
+            }
+        }
+    }
+
+    // Check formula metadata JSONs and bottles.
+    for name in &packages_to_check {
+        if let Some(info) = manifest.formulas.packages.get(*name) {
+            if verbose {
+                crate::outprint!("  Checking {name} metadata... ");
+            }
+            if path.join(&info.json_path).exists() {
+                if verbose {
+                    crate::outln!("{}", style("✓").green());
+                }
+                verified += 1;
+            } else {
+                crate::outln!("{} {name}: missing {}", style("✗").red(), info.json_path);
+                errors += 1;
+            }
+
             for (platform, bottle) in &info.bottles {
                 let bottle_path = path.join(&bottle.path);
                 if verbose {
-                    print!("  Checking {}/{} bottle... ", name, platform);
+                    crate::outprint!("  Checking {}/{} bottle... ", name, platform);
                 }
 
                 if bottle_path.exists() {
                     // Verify checksum
                     if let Err(e) = verify_file_checksum(&bottle_path, &bottle.sha256) {
                         if verbose {
-                            println!("{} {}", style("✗").red(), e);
+                            crate::outln!("{} {}", style("✗").red(), e);
                         }
                         errors += 1;
                     } else {
                         if verbose {
-                            println!("{}", style("✓").green());
+                            crate::outln!("{}", style("✓").green());
                         }
                         verified += 1;
                     }
                 } else {
                     if verbose {
-                        println!("{}", style("✗ missing").red());
+                        crate::outln!("{}", style("✗ missing").red());
                     }
                     errors += 1;
                 }
@@ -787,18 +923,101 @@ async fn run_verify(path: PathBuf, packages: Vec<String>, verbose: bool) -> Resu
         }
     }
 
-    println!();
-    if errors == 0 {
-        println!("{} {} files verified", style("✓").green(), verified);
+    // Check cask metadata JSONs and artifacts (DMG/PKG/ZIP). These were
+    // previously skipped entirely, so corrupt cask downloads went unnoticed.
+    let casks_to_check: Vec<&String> = if filter {
+        packages.iter().collect()
     } else {
-        println!(
+        manifest.casks.packages.keys().collect()
+    };
+    for token in casks_to_check {
+        if let Some(info) = manifest.casks.packages.get(token) {
+            if verbose {
+                crate::outprint!("  Checking {token} metadata... ");
+            }
+            if path.join(&info.json_path).exists() {
+                if verbose {
+                    crate::outln!("{}", style("✓").green());
+                }
+                verified += 1;
+            } else {
+                crate::outln!("{} {token}: missing {}", style("✗").red(), info.json_path);
+                errors += 1;
+            }
+
+            if let Some(artifact) = &info.artifact {
+                if verbose {
+                    crate::outprint!("  Checking {token} artifact... ");
+                }
+                match verify_file_checksum(&path.join(&artifact.path), &artifact.sha256) {
+                    Ok(()) => {
+                        if verbose {
+                            crate::outln!("{}", style("✓").green());
+                        }
+                        verified += 1;
+                    }
+                    Err(e) => {
+                        crate::outln!("{} {token}: {e}", style("✗").red());
+                        errors += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Check Linux app metadata JSONs and AppImages.
+    let linux_to_check: Vec<&String> = if filter {
+        packages.iter().collect()
+    } else {
+        manifest.linux_apps.packages.keys().collect()
+    };
+    for name in linux_to_check {
+        if let Some(info) = manifest.linux_apps.packages.get(name) {
+            if verbose {
+                crate::outprint!("  Checking {name} metadata... ");
+            }
+            if path.join(&info.json_path).exists() {
+                if verbose {
+                    crate::outln!("{}", style("✓").green());
+                }
+                verified += 1;
+            } else {
+                crate::outln!("{} {name}: missing {}", style("✗").red(), info.json_path);
+                errors += 1;
+            }
+
+            if let Some(appimage) = &info.appimage {
+                if verbose {
+                    crate::outprint!("  Checking {name} appimage... ");
+                }
+                match verify_file_checksum(&path.join(&appimage.path), &appimage.sha256) {
+                    Ok(()) => {
+                        if verbose {
+                            crate::outln!("{}", style("✓").green());
+                        }
+                        verified += 1;
+                    }
+                    Err(e) => {
+                        crate::outln!("{} {name}: {e}", style("✗").red());
+                        errors += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    crate::outln!();
+    if errors == 0 {
+        crate::outln!("{} {} files verified", style("✓").green(), verified);
+    } else {
+        crate::outln!(
             "{} {} files verified, {} errors",
             style("!").yellow(),
             verified,
             errors
         );
     }
-    println!();
+    crate::outln!();
 
     if errors > 0 {
         bail!("Mirror verification failed with {} errors", errors);

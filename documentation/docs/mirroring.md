@@ -119,29 +119,82 @@ server {
 
 ## Using a Mirror
 
-### Command Line
+`--mirror` (or `STOUT_MIRROR`) selects where the index comes from. Stout accepts
+two shapes:
+
+| `--mirror` points at | Shape | Used for |
+|----------------------|-------|----------|
+| `https://…` | **Index layout**: `manifest.json`, `formulas/index.db.zst`, `casks/index.db.zst` | Syncing an index, then installing from upstream bottle URLs |
+| `file://…` | **Bundle** written by `stout mirror create` | Installing packages whose bottles are inside the bundle |
+
+### Index Mirrors
+
+An index mirror is a copy of the `neul-labs/stout-index` repository (ideally
+signed) on an internal server or on disk. Bottles are still fetched from the
+URLs recorded in the index.
 
 ```bash
-stout --mirror=http://localhost:9000 install jq
+# Sync the index from the mirror
+stout --mirror=https://packages.internal.example.com/stout-index update
+
+stout --mirror=https://packages.internal.example.com/stout-index install jq
 ```
 
-### Configuration
+Or set it once in `config.toml`:
 
 ```toml
 [index]
-base_url = "http://localhost:9000/index"
-
-[mirror]
-url = "http://localhost:9000"
+base_url = "https://packages.internal.example.com/stout-index"
 ```
 
-### File-based Mirror
+`--mirror` and `STOUT_MIRROR` take precedence over `[index] base_url`.
 
-For truly offline environments:
+### Offline Bundles
+
+`stout mirror create` writes a self-contained bundle: a `manifest.json`, a
+filtered index per package type, and the bottles/artifacts those packages need.
+Point `--mirror` at the bundle directory and install normally — no network
+access is required:
 
 ```bash
-stout --mirror=file:///mnt/usb/stout-mirror install jq
+# Copy the bundle to the offline machine, then:
+stout --mirror=file:///mnt/usb/my-mirror install jq curl
 ```
+
+What happens:
+
+- The bundle's filtered index is installed as the local index (so dependency
+  resolution and `stout search` see exactly the mirrored packages).
+- Bottles and cask artifacts are read from the bundle and verified against the
+  checksums in its manifest.
+- A package that is *not* in the bundle falls back to its upstream URL, so a
+  partially-populated bundle still works for the packages it does contain.
+
+Bundles are fixed snapshots. There is nothing newer to fetch, so
+`stout update --mirror=file:///…` only reports what the bundle holds; re-run
+`stout mirror create` to produce a refreshed bundle.
+
+!!! warning "How much a bundle signature proves"
+    A bundle created from a signed index carries that upstream signature, and
+    stout verifies it when present. That proves the *source index* was
+    authentic — it does not authenticate the filtering and re-packaging done by
+    whoever built the bundle. With `require_signature = true`, an unsigned
+    bundle is refused. Treat a bundle's integrity as equal to the trustworthiness
+    of the medium and the person who produced it.
+
+### Offline Index Copies
+
+An index layout is fetched over HTTP, so a copy on disk has to be served. Any
+static file server works:
+
+```bash
+python3 -m http.server 8000 --directory /mnt/usb/stout-index &
+
+stout --mirror=http://localhost:8000 install jq
+```
+
+For true air-gapped installs, prefer a bundle: bundles are read from disk, need
+no server, and carry their bottles with them.
 
 ---
 
@@ -211,25 +264,14 @@ tar -czf stout-mirror.tar.gz ./transfer-mirror
 ```bash
 # Extract if archived
 tar -xzf stout-mirror.tar.gz
-
-# Serve locally
-stout mirror serve ./transfer-mirror --port 9000 &
-
-# Configure stout
-cat > ~/.stout/config.toml << EOF
-[index]
-base_url = "http://localhost:9000/index"
-auto_update = false
-
-[mirror]
-url = "http://localhost:9000"
-EOF
 ```
+
+The bundle is installed directly from disk; no server is needed.
 
 ### 4. Install Packages
 
 ```bash
-stout install python@3.11 node@20
+stout --mirror=file://$PWD/transfer-mirror install python@3.11 node@20
 ```
 
 ---
@@ -250,10 +292,7 @@ stout install python@3.11 node@20
 
    ```toml
    [index]
-   base_url = "http://build-mirror.internal:9000/index"
-
-   [mirror]
-   url = "http://build-mirror.internal:9000"
+   base_url = "https://build-mirror.internal/stout-index"
    ```
 
 3. **Faster, reproducible builds:**
@@ -400,12 +439,9 @@ Then point clients at the CDN edge:
 
 ```toml
 [index]
-base_url = "https://stout-mirror.cdn.example.com/index"
-
-[mirror]
-url = "https://stout-mirror.cdn.example.com"
+base_url = "https://stout-mirror.cdn.example.com/stout-index"
 ```
 
-Because every file in the mirror is signed or checksummed, hosting it on
+Because every file in an index mirror is signed or checksummed, hosting it on
 untrusted infrastructure is safe — tampering will surface as a verification
 failure on the client.

@@ -6,8 +6,24 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use stout_state::Paths;
+
+/// Expand a leading `~` to the user's home directory and canonicalize other
+/// paths when possible. Unlike `Path::strip_prefix("~")` alone, a bare `~`
+/// expands to the home directory rather than to `home.join("")`.
+fn expand_path(path: PathBuf) -> Result<PathBuf> {
+    let home = dirs::home_dir();
+    if path == Path::new("~") {
+        return home.context("Could not determine home directory");
+    }
+    if let Ok(rest) = path.strip_prefix("~") {
+        return Ok(home
+            .context("Could not determine home directory")?
+            .join(rest));
+    }
+    Ok(path.canonicalize().unwrap_or(path))
+}
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -73,22 +89,14 @@ pub async fn run(args: Args) -> Result<()> {
 }
 
 async fn run_create(path: PathBuf, force: bool) -> Result<()> {
-    println!(
+    crate::outln!(
         "\n{} prefix at {}...\n",
         style("Creating").cyan().bold(),
         path.display()
     );
 
     // Expand path
-    let path = if path.starts_with("~") {
-        let home = dirs::home_dir().context("Could not determine home directory")?;
-        let stripped = path
-            .strip_prefix("~")
-            .expect("path starts with ~ so strip_prefix should succeed");
-        home.join(stripped)
-    } else {
-        path.canonicalize().unwrap_or(path)
-    };
+    let path = expand_path(path)?;
 
     // Check if path exists
     if path.exists() && !force {
@@ -128,7 +136,7 @@ async fn run_create(path: PathBuf, force: bool) -> Result<()> {
         &marker_path,
         format!(
             "# stout prefix created at {}\n# Use: stout --prefix={} install <pkg>\n",
-            chrono_lite::now(),
+            stout_state::now_rfc3339(),
             path.display()
         ),
     )?;
@@ -136,21 +144,21 @@ async fn run_create(path: PathBuf, force: bool) -> Result<()> {
     // Register prefix
     register_prefix(&path)?;
 
-    println!("{}", style("Prefix created successfully!").green().bold());
-    println!();
-    println!("{}:", style("Structure").bold());
-    println!("  Cellar:  {}", cellar.display());
-    println!("  bin:     {}", bin.display());
-    println!("  lib:     {}", lib.display());
-    println!("  include: {}", include.display());
-    println!("  share:   {}", share.display());
-    println!();
-    println!("{}:", style("Usage").bold());
-    println!("  stout --prefix={} install <package>", path.display());
-    println!("  stout --prefix={} list", path.display());
-    println!();
-    println!("{}:", style("Add to PATH").bold());
-    println!("  export PATH=\"{}:$PATH\"", bin.display());
+    crate::outln!("{}", style("Prefix created successfully!").green().bold());
+    crate::outln!();
+    crate::outln!("{}:", style("Structure").bold());
+    crate::outln!("  Cellar:  {}", cellar.display());
+    crate::outln!("  bin:     {}", bin.display());
+    crate::outln!("  lib:     {}", lib.display());
+    crate::outln!("  include: {}", include.display());
+    crate::outln!("  share:   {}", share.display());
+    crate::outln!();
+    crate::outln!("{}:", style("Usage").bold());
+    crate::outln!("  stout --prefix={} install <package>", path.display());
+    crate::outln!("  stout --prefix={} list", path.display());
+    crate::outln!();
+    crate::outln!("{}:", style("Add to PATH").bold());
+    crate::outln!("  export PATH=\"{}:$PATH\"", bin.display());
 
     Ok(())
 }
@@ -159,51 +167,43 @@ async fn run_list() -> Result<()> {
     let prefixes = list_prefixes()?;
     let default_prefix = default_prefix()?;
 
-    println!("\n{}\n", style("Known Prefixes").cyan().bold());
+    crate::outln!("\n{}\n", style("Known Prefixes").cyan().bold());
 
     if prefixes.is_empty() {
-        println!("  {}", style("No custom prefixes registered.").dim());
+        crate::outln!("  {}", style("No custom prefixes registered.").dim());
     } else {
         for prefix in &prefixes {
             let is_default = prefix == &default_prefix;
             let exists = prefix.exists();
 
             if is_default {
-                print!("  {} ", style("*").green().bold());
+                crate::outprint!("  {} ", style("*").green().bold());
             } else {
-                print!("    ");
+                crate::outprint!("    ");
             }
 
             if exists {
-                println!("{}", prefix.display());
+                crate::outln!("{}", prefix.display());
             } else {
-                println!("{} {}", prefix.display(), style("(not found)").red());
+                crate::outln!("{} {}", prefix.display(), style("(not found)").red());
             }
         }
     }
 
-    println!();
-    println!("Default prefix: {}", default_prefix.display());
-    println!();
+    crate::outln!();
+    crate::outln!("Default prefix: {}", default_prefix.display());
+    crate::outln!();
 
     Ok(())
 }
 
 async fn run_remove(path: PathBuf, remove_packages: bool, force: bool) -> Result<()> {
-    let path = if path.starts_with("~") {
-        let home = dirs::home_dir().context("Could not determine home directory")?;
-        let stripped = path
-            .strip_prefix("~")
-            .expect("path starts with ~ so strip_prefix should succeed");
-        home.join(stripped)
-    } else {
-        path.canonicalize().unwrap_or(path)
-    };
+    let path = expand_path(path)?;
 
     if !path.exists() {
         // Just unregister
         unregister_prefix(&path)?;
-        println!("Prefix unregistered: {}", path.display());
+        crate::outln!("Prefix unregistered: {}", path.display());
         return Ok(());
     }
 
@@ -221,41 +221,52 @@ async fn run_remove(path: PathBuf, remove_packages: bool, force: bool) -> Result
     }
 
     if remove_packages {
-        println!(
+        // Destructive: only ever delete a directory that stout itself created.
+        // The marker is written by `prefix create`; without it a typo (or `~`)
+        // must never turn into a recursive delete of a user directory.
+        if !path.join(".stout-prefix").exists() {
+            bail!(
+                "Refusing to delete {}: not a stout prefix (missing .stout-prefix marker). \
+                 Use --force (without --packages) to only unregister it.",
+                path.display()
+            );
+        }
+        if let Some(home) = dirs::home_dir() {
+            if path == home || path == Path::new("/") {
+                bail!("Refusing to delete {}", path.display());
+            }
+        }
+        crate::outln!(
             "\n{} prefix and packages at {}...\n",
             style("Removing").red().bold(),
             path.display()
         );
         std::fs::remove_dir_all(&path)?;
+        unregister_prefix(&path)?;
+        crate::outln!("{}", style("Prefix removed.").green());
+    } else {
+        // Only the registration was removed; the directory is left intact.
+        unregister_prefix(&path)?;
+        crate::outln!(
+            "{}",
+            style("Prefix unregistered (directory left in place; pass --packages to delete it).")
+                .yellow()
+        );
     }
-
-    unregister_prefix(&path)?;
-
-    println!("{}", style("Prefix removed.").green());
 
     Ok(())
 }
 
 async fn run_info(path: Option<PathBuf>) -> Result<()> {
     let path = match path {
-        Some(p) => {
-            if p.starts_with("~") {
-                let home = dirs::home_dir().context("Could not determine home directory")?;
-                let stripped = p
-                    .strip_prefix("~")
-                    .expect("path starts with ~ so strip_prefix should succeed");
-                home.join(stripped)
-            } else {
-                p.canonicalize().unwrap_or(p)
-            }
-        }
+        Some(p) => expand_path(p)?,
         None => default_prefix()?,
     };
 
-    println!("\n{} {}\n", style("Prefix:").cyan().bold(), path.display());
+    crate::outln!("\n{} {}\n", style("Prefix:").cyan().bold(), path.display());
 
     if !path.exists() {
-        println!("  Status: {}", style("Not found").red());
+        crate::outln!("  Status: {}", style("Not found").red());
         return Ok(());
     }
 
@@ -266,8 +277,8 @@ async fn run_info(path: Option<PathBuf>) -> Result<()> {
         0
     };
 
-    println!("  Status: {}", style("Active").green());
-    println!("  Installed packages: {}", pkg_count);
+    crate::outln!("  Status: {}", style("Active").green());
+    crate::outln!("  Installed packages: {}", pkg_count);
 
     // Calculate disk usage
     let mut total_size: u64 = 0;
@@ -285,31 +296,23 @@ async fn run_info(path: Option<PathBuf>) -> Result<()> {
     }
 
     if total_size > 0 {
-        println!(
+        crate::outln!(
             "  Disk usage: {}",
             humansize::format_size(total_size, humansize::BINARY)
         );
     }
 
-    println!();
-    println!("{}:", style("Directories").bold());
-    println!("  Cellar:  {}", cellar.display());
-    println!("  bin:     {}", path.join("bin").display());
-    println!("  lib:     {}", path.join("lib").display());
+    crate::outln!();
+    crate::outln!("{}:", style("Directories").bold());
+    crate::outln!("  Cellar:  {}", cellar.display());
+    crate::outln!("  bin:     {}", path.join("bin").display());
+    crate::outln!("  lib:     {}", path.join("lib").display());
 
     Ok(())
 }
 
 async fn run_default(path: PathBuf) -> Result<()> {
-    let path = if path.starts_with("~") {
-        let home = dirs::home_dir().context("Could not determine home directory")?;
-        let stripped = path
-            .strip_prefix("~")
-            .expect("path starts with ~ so strip_prefix should succeed");
-        home.join(stripped)
-    } else {
-        path.canonicalize().unwrap_or(path)
-    };
+    let path = expand_path(path)?;
 
     if !path.exists() {
         bail!("Prefix does not exist: {}", path.display());
@@ -317,7 +320,7 @@ async fn run_default(path: PathBuf) -> Result<()> {
 
     set_default_prefix(&path)?;
 
-    println!(
+    crate::outln!(
         "{} Default prefix set to: {}",
         style("✓").green().bold(),
         path.display()
@@ -333,13 +336,18 @@ fn prefixes_file() -> Result<PathBuf> {
     Ok(paths.stout_dir.join("prefixes.txt"))
 }
 
-fn register_prefix(path: &std::path::Path) -> Result<()> {
+/// Read-modify-write the prefix registry under its lock and atomically.
+///
+/// Concurrent `stout prefix create/delete` runs must not lose registrations,
+/// and a crash mid-write must not truncate prefixes.txt.
+fn update_prefix_registry(mutate: impl FnOnce(&mut Vec<PathBuf>)) -> Result<()> {
     let file_path = prefixes_file()?;
-    let mut prefixes = list_prefixes()?;
-
-    if !prefixes.contains(&path.to_path_buf()) {
-        prefixes.push(path.to_path_buf());
+    if let Some(parent) = file_path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
+    let _lock = stout_state::StateLock::acquire(&file_path)?;
+    let mut prefixes = list_prefixes()?;
+    mutate(&mut prefixes);
 
     let content: String = prefixes
         .iter()
@@ -347,24 +355,20 @@ fn register_prefix(path: &std::path::Path) -> Result<()> {
         .collect::<Vec<_>>()
         .join("\n");
 
-    std::fs::write(file_path, content)?;
+    stout_state::write_atomic(&file_path, content.as_bytes())?;
     Ok(())
 }
 
+fn register_prefix(path: &std::path::Path) -> Result<()> {
+    update_prefix_registry(|prefixes| {
+        if !prefixes.contains(&path.to_path_buf()) {
+            prefixes.push(path.to_path_buf());
+        }
+    })
+}
+
 fn unregister_prefix(path: &std::path::Path) -> Result<()> {
-    let file_path = prefixes_file()?;
-    let prefixes = list_prefixes()?;
-
-    let filtered: Vec<_> = prefixes.into_iter().filter(|p| p != path).collect();
-
-    let content: String = filtered
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    std::fs::write(file_path, content)?;
-    Ok(())
+    update_prefix_registry(|prefixes| prefixes.retain(|p| p != path))
 }
 
 fn list_prefixes() -> Result<Vec<PathBuf>> {
@@ -390,34 +394,43 @@ fn default_prefix() -> Result<PathBuf> {
         return Ok(PathBuf::from(prefix));
     }
 
-    // Then check config file
+    // Then check the persisted marker, falling back to the detected prefix.
     let paths = Paths::default();
-    let default_file = paths.stout_dir.join("default_prefix");
+    read_default_prefix(&paths.stout_dir, paths.prefix.clone())
+}
 
-    if default_file.exists() {
-        let content = std::fs::read_to_string(&default_file)?;
-        return Ok(PathBuf::from(content.trim()));
+/// Read the `<stout_dir>/default_prefix` marker.
+///
+/// An empty marker (a truncated write) must not become a prefix of `""`.
+fn read_default_prefix(stout_dir: &std::path::Path, fallback: PathBuf) -> Result<PathBuf> {
+    let default_file = stout_dir.join("default_prefix");
+    if !default_file.exists() {
+        return Ok(fallback);
     }
 
-    // Fall back to system default
-    Ok(paths.prefix.clone())
+    let content = std::fs::read_to_string(&default_file)?;
+    let content = content.trim();
+    if content.is_empty() {
+        anyhow::bail!(
+            "{} is empty; run 'stout prefix default <path>' to reset it",
+            default_file.display()
+        );
+    }
+    Ok(PathBuf::from(content))
 }
 
 fn set_default_prefix(path: &std::path::Path) -> Result<()> {
-    let paths = Paths::default();
-    let default_file = paths.stout_dir.join("default_prefix");
-
-    std::fs::write(default_file, path.display().to_string())?;
-    Ok(())
+    write_default_prefix(&Paths::default().stout_dir, path)
 }
 
-// Simple timestamp for marker file
-mod chrono_lite {
-    pub fn now() -> String {
-        jiff::Timestamp::now()
-            .strftime("%Y-%m-%d %H:%M:%S UTC")
-            .to_string()
-    }
+/// Persist the default-prefix marker atomically under the state lock,
+/// creating the state directory on first use.
+fn write_default_prefix(stout_dir: &std::path::Path, path: &std::path::Path) -> Result<()> {
+    let default_file = stout_dir.join("default_prefix");
+    std::fs::create_dir_all(stout_dir)?;
+    let _lock = stout_state::StateLock::acquire(&default_file)?;
+    stout_state::write_atomic(&default_file, path.display().to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -425,11 +438,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_chrono_lite_now() {
-        let timestamp = chrono_lite::now();
-        // Should be in format "YYYY-MM-DD HH:MM:SS UTC"
-        let iso = timestamp.replacen(' ', "T", 1).replace(" UTC", "Z");
-        assert!(stout_state::timestamp::is_iso8601_utc(&iso), "{timestamp}");
+    fn test_write_default_prefix_creates_missing_state_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stout_dir = tmp.path().join(".stout");
+
+        write_default_prefix(&stout_dir, std::path::Path::new("/opt/example")).unwrap();
+
+        let written = std::fs::read_to_string(stout_dir.join("default_prefix")).unwrap();
+        assert_eq!(written, "/opt/example");
+        assert_eq!(
+            read_default_prefix(&stout_dir, PathBuf::from("/fallback")).unwrap(),
+            PathBuf::from("/opt/example")
+        );
+    }
+
+    #[test]
+    fn test_read_default_prefix_rejects_empty_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stout_dir = tmp.path();
+        std::fs::write(stout_dir.join("default_prefix"), "").unwrap();
+
+        let err = read_default_prefix(stout_dir, PathBuf::from("/fallback")).unwrap_err();
+        assert!(err.to_string().contains("is empty"), "{err}");
+    }
+
+    #[test]
+    fn test_read_default_prefix_falls_back_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_default_prefix(tmp.path(), PathBuf::from("/fallback")).unwrap(),
+            PathBuf::from("/fallback")
+        );
+    }
+
+    #[test]
+    fn test_prefix_timestamp_is_sortable_rfc3339() {
+        let timestamp = stout_state::now_rfc3339();
+        // RFC 3339 UTC form: YYYY-MM-DDTHH:MM:SSZ
+        assert!(timestamp.ends_with('Z'), "got {timestamp}");
+        assert!(timestamp.contains('T'), "got {timestamp}");
+        assert_eq!(timestamp.len(), 20, "got {timestamp}");
+        // Lexicographic order matches chronological order.
+        let earlier = "2020-01-01T00:00:00Z";
+        let later = "2030-01-01T00:00:00Z";
+        assert!(earlier < timestamp.as_str() && timestamp.as_str() < later);
     }
 
     #[test]

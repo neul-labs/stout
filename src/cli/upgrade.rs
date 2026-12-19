@@ -3,22 +3,17 @@
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
-use std::cmp::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
-use stout_audit::compare_versions;
 use stout_cask::InstalledCasks;
 use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
-use stout_index::{Database, Formula, IndexSync};
-use stout_install::{
-    extract_bottle, link_package, relocate_bottle, remove_package, scan_cellar_package,
-    unlink_package, write_receipt, InstallReceipt, RuntimeDependency,
-};
-use stout_state::{Config, InstalledPackages, Paths};
-use tracing::{debug, warn};
+use stout_index::{Database, Formula};
+use stout_install::{remove_package, scan_cellar_package};
+use stout_state::{split_version_revision, version_string, InstalledPackages};
+use tracing::warn;
 
-// 5-minute timeout per cask install (covers large app bundles like Handbrake/Raycast)
-const CASK_INSTALL_TIMEOUT_SECS: u64 = 300;
+use super::candidates;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -26,7 +21,7 @@ pub struct Args {
     pub formulas: Vec<String>,
 
     /// Show what would be done without doing it
-    #[arg(long)]
+    #[arg(long, short = 'n')]
     pub dry_run: bool,
 
     /// Check HEAD packages for updates (does not upgrade, use reinstall)
@@ -47,189 +42,90 @@ struct UpgradeCandidate {
     old_version: String,
     new_version: String,
     explicitly_requested: bool,
+    version_scheme: u32,
 }
 
-pub async fn run(args: Args) -> Result<()> {
-    let start = Instant::now();
-    let paths = Paths::default();
-    paths.ensure_dirs()?;
-
-    let config = Config::load(&paths)?;
-
-    // Sync state with Cellar/Caskroom before upgrading
-    // This removes orphaned entries that would otherwise accumulate
-    println!("\n{}...", style("Reconciling state").cyan());
-    let sync_changes = crate::cli::sync::detect_drift(&InstalledPackages::load(&paths)?, &paths)?;
-    if !sync_changes.is_empty() {
-        let mut installed = InstalledPackages::load(&paths)?;
-        match crate::cli::sync::apply_changes(&mut installed, &sync_changes, &paths, false) {
-            Ok(count) if count > 0 => {
-                installed.save(&paths)?;
-                println!(
-                    "  {} Cleaned up {} orphaned state entries",
-                    style("✓").cyan(),
-                    count
-                );
-            }
-            _ => {}
-        }
-    } else {
-        println!("  {} State is in sync", style("✓").green());
+/// Reconcile tracked state with the Cellar/Caskroom before upgrading so
+/// orphaned entries do not accumulate. Dry runs must not write state.
+fn reconcile_state(paths: &stout_state::Paths, dry_run: bool) -> Result<()> {
+    if dry_run {
+        crate::outln!(
+            "\n{}...",
+            style("Skipping state reconcile (dry run)").cyan()
+        );
+        return Ok(());
     }
 
-    // Auto-update index if needed (unless --no-update flag is set)
-    let sync = IndexSync::with_security_policy(
-        Some(&config.index.base_url),
-        &paths.stout_dir,
-        config.security.to_security_policy(),
-    )?;
+    crate::outln!("\n{}...", style("Reconciling state").cyan());
+    // Load once: both drift detection and apply operate on the same snapshot,
+    // and a second load would rescan the Cellar for nothing.
+    let mut installed = InstalledPackages::load(paths)?;
+    let sync_changes = crate::cli::sync::detect_drift(&installed, paths)?;
+    if sync_changes.is_empty() {
+        crate::outln!("  {} State is in sync", style("✓").green());
+        return Ok(());
+    }
 
-    let db = Database::open(paths.index_db())
-        .context("Failed to open index. Run 'stout update' first.")?;
+    // `apply_changes` writes the reconciled state itself, under the state lock.
+    if let Ok(count) = crate::cli::sync::apply_changes(&mut installed, &sync_changes, paths, false)
+    {
+        if count > 0 {
+            crate::outln!(
+                "  {} Cleaned up {} orphaned state entries",
+                style("✓").cyan(),
+                count
+            );
+        }
+    }
+    Ok(())
+}
 
-    // Check if index is outdated and auto-update
-    if let Ok(Some(manifest)) = sync.check_update(&db).await {
+/// Auto-update the index when the manifest advertises a newer snapshot.
+/// Dry runs skip this entirely: they must not perform network writes.
+async fn update_index_if_outdated(
+    sync: &stout_index::IndexSync,
+    db: &Database,
+    paths: &stout_state::Paths,
+    dry_run: bool,
+) -> Result<()> {
+    if dry_run {
+        return Ok(());
+    }
+
+    // A mirror bundle is a fixed snapshot: its index was installed when the
+    // context loaded, and there is no server to ask for a newer one.
+    if crate::cli::mirror_bundle::active().is_some() {
+        return Ok(());
+    }
+
+    if let Ok(Some(manifest)) = sync.check_update(db).await {
         let current_version = db
             .version()
             .ok()
             .flatten()
             .unwrap_or_else(|| "unknown".to_string());
-        println!(
+        crate::outln!(
             "{} Index is outdated ({} → {}). Updating...",
             style("!").yellow(),
             current_version,
             manifest.version
         );
         sync.sync_index(paths.index_db()).await?;
-        println!("  {} Index updated", style("✓").green());
+        crate::outln!("  {} Index updated", style("✓").green());
     }
+    Ok(())
+}
 
-    // Reopen database after potential update
-    let db = Database::open(paths.index_db()).context("Failed to open index after update")?;
-
-    let mut installed = InstalledPackages::load(&paths)?;
-
-    println!("\n{}...", style("Checking for updates").cyan());
-
-    let mut upgradable: Vec<UpgradeCandidate> = Vec::new();
-    let mut pinned_skipped: Vec<String> = Vec::new();
-    let mut head_updates: Vec<(String, String, String)> = Vec::new();
-
-    // Find upgradable formulas (skip if --cask)
-    if !args.cask {
-        let packages_to_check: Vec<_> = if args.formulas.is_empty() {
-            installed.names().cloned().collect()
-        } else {
-            args.formulas.clone()
-        };
-
-        for name in packages_to_check {
-            let pkg = match installed.get(&name) {
-                Some(pkg) => pkg,
-                None => continue,
-            };
-
-            // Skip HEAD formulas - they are not upgraded to stable versions
-            if pkg.is_head_install() {
-                continue;
-            }
-
-            // Skip pinned formulas unless explicitly requested by name
-            if pkg.pinned && args.formulas.is_empty() {
-                // Check if there's actually an update available before reporting
-                if let Some(info) = db.get_formula(&name)? {
-                    let installed_ver = effective_version(&pkg.version, pkg.revision);
-                    let index_ver = effective_version(&info.version, info.revision);
-                    if compare_versions(&installed_ver, &index_ver) == Ordering::Less {
-                        pinned_skipped.push(name.clone());
-                    }
-                }
-                continue;
-            }
-
-            let info = match db.get_formula(&name)? {
-                Some(info) => info,
-                None => continue,
-            };
-
-            // Only mark as upgradable if installed version is strictly less than current.
-            // Incorporate revision into the comparison so rebuilds (e.g. 25.9.0_1) are
-            // detected even when the base version string is unchanged.
-            let installed_ver = effective_version(&pkg.version, pkg.revision);
-            let index_ver = effective_version(&info.version, info.revision);
-            if compare_versions(&installed_ver, &index_ver) == Ordering::Less {
-                upgradable.push(UpgradeCandidate {
-                    name: name.clone(),
-                    old_version: installed_ver,
-                    new_version: index_ver,
-                    explicitly_requested: pkg.requested,
-                });
-            }
-        }
-
-        // Check HEAD packages for updates if --fetch-HEAD is specified
-        if args.fetch_head {
-            let sync = IndexSync::with_security_policy(
-                Some(&config.index.base_url),
-                &paths.stout_dir,
-                config.security.to_security_policy(),
-            )?;
-
-            for (name, pkg) in installed.iter() {
-                if !pkg.is_head_install() {
-                    continue;
-                }
-
-                let formula = match sync.fetch_formula_cached(name, None).await {
-                    Ok(f) => f,
-                    Err(_) => continue,
-                };
-
-                let head_url = match &formula.urls.head {
-                    Some(url) => url,
-                    None => continue,
-                };
-
-                // Get remote HEAD SHA (without cloning)
-                let remote_sha = get_remote_head_sha(&head_url.url, &head_url.branch).ok();
-
-                if let (Some(current), Some(remote)) = (&pkg.head_sha, remote_sha) {
-                    if current != &remote {
-                        let short_remote: String = remote.chars().take(7).collect();
-                        head_updates.push((
-                            name.clone(),
-                            pkg.short_sha().unwrap_or("?").to_string(),
-                            short_remote,
-                        ));
-                    }
-                }
-            }
-        }
-    } // end if !args.cask
-
-    // Check for cask upgrades (skip if --formula)
-    let mut cask_upgrades: Vec<(String, String, String)> = Vec::new(); // (token, old, new)
-    let cask_state_path = paths.stout_dir.join("casks.json");
-    if !args.formula {
-        if let Ok(installed_casks) = InstalledCasks::load(&cask_state_path) {
-            for (token, cask) in installed_casks.iter() {
-                // Skip if version is unknown
-                if cask.version == "unknown" {
-                    continue;
-                }
-
-                // Check if there's a newer version in the index
-                if let Some(info) = db.get_cask(token)? {
-                    if compare_versions(&cask.version, &info.version) == Ordering::Less {
-                        cask_upgrades.push((token.clone(), cask.version.clone(), info.version));
-                    }
-                }
-            }
-        }
-    } // end if !args.formula
-
+/// Print the packages that will be upgraded. The caller decides whether an
+/// empty plan means "everything is current".
+fn print_upgrade_plan(
+    upgradable: &[UpgradeCandidate],
+    cask_upgrades: &[(String, String, String)],
+    head_updates: &[candidates::HeadUpdate],
+    pinned_skipped: &[String],
+) {
     if !pinned_skipped.is_empty() {
-        println!(
+        crate::outln!(
             "\n{} {} pinned {} skipped (use 'stout unpin' to allow upgrades)",
             style("!").yellow(),
             pinned_skipped.len(),
@@ -241,14 +137,9 @@ pub async fn run(args: Args) -> Result<()> {
         );
     }
 
-    if upgradable.is_empty() && head_updates.is_empty() && cask_upgrades.is_empty() {
-        println!("\n{}", style("All packages are up to date.").green());
-        return Ok(());
-    }
-
     // Show upgradable formulas
     if !upgradable.is_empty() {
-        println!(
+        crate::outln!(
             "\n{} {} can be upgraded:\n",
             upgradable.len(),
             if upgradable.len() == 1 {
@@ -265,7 +156,7 @@ pub async fn run(args: Args) -> Result<()> {
             .max()
             .unwrap_or(0);
 
-        println!(
+        crate::outln!(
             "  {:<name_w$}  {:<old_w$}     {}",
             style("Package").dim(),
             style("Current").dim(),
@@ -273,14 +164,14 @@ pub async fn run(args: Args) -> Result<()> {
             name_w = max_name,
             old_w = max_old,
         );
-        println!(
+        crate::outln!(
             "  {:<name_w$}",
             style("─".repeat(max_name + max_old + 15)).dim(),
             name_w = 0,
         );
 
-        for candidate in &upgradable {
-            println!(
+        for candidate in upgradable {
+            crate::outln!(
                 "  {:<name_w$}  {:<old_w$}  →  {}",
                 style(&candidate.name).green(),
                 candidate.old_version,
@@ -293,7 +184,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Show cask upgrades if any
     if !cask_upgrades.is_empty() {
-        println!(
+        crate::outln!(
             "\n{} {} can be upgraded:\n",
             cask_upgrades.len(),
             if cask_upgrades.len() == 1 {
@@ -314,7 +205,7 @@ pub async fn run(args: Args) -> Result<()> {
             .max()
             .unwrap_or(0);
 
-        println!(
+        crate::outln!(
             "  {:<token_w$}  {:<old_w$}     {}",
             style("Cask").dim(),
             style("Current").dim(),
@@ -322,14 +213,14 @@ pub async fn run(args: Args) -> Result<()> {
             token_w = max_token,
             old_w = max_old,
         );
-        println!(
+        crate::outln!(
             "  {:<token_w$}",
             style("─".repeat(max_token + max_old + 15)).dim(),
             token_w = 0,
         );
 
-        for (token, old, new) in &cask_upgrades {
-            println!(
+        for (token, old, new) in cask_upgrades {
+            crate::outln!(
                 "  {:<token_w$}  {:<old_w$}  →  {}",
                 style(token).magenta(),
                 old,
@@ -342,78 +233,167 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Show HEAD updates if any
     if !head_updates.is_empty() {
-        println!("\n{} HEAD packages have updates:", head_updates.len());
+        crate::outln!("\n{} HEAD packages have updates:", head_updates.len());
 
-        for (name, old_sha, new_sha) in &head_updates {
-            println!(
+        for update in head_updates {
+            crate::outln!(
                 "  {} {} {} → {}",
                 style("~").yellow(),
-                style(name).green(),
-                style(old_sha).dim(),
-                style(new_sha).cyan()
+                style(&update.name).green(),
+                style(&update.installed_sha).dim(),
+                style(&update.latest_sha).cyan()
             );
         }
 
-        println!(
+        crate::outln!(
             "\n  {}",
             style("Use 'stout reinstall <package>' to update HEAD packages").dim()
         );
     }
+}
+
+/// Drop candidates whose target version is already present in the Cellar (for
+/// example because `brew` upgraded them first) and record that state update.
+fn take_already_upgraded(
+    installed: &mut InstalledPackages,
+    upgradable: Vec<UpgradeCandidate>,
+    paths: &stout_state::Paths,
+) -> Result<(Vec<UpgradeCandidate>, Vec<String>)> {
+    let mut remaining = Vec::new();
+    let mut already_upgraded: Vec<UpgradeCandidate> = Vec::new();
+
+    for candidate in upgradable {
+        if let Ok(Some(cellar_pkg)) = scan_cellar_package(&paths.cellar, &candidate.name) {
+            if cellar_pkg.version == candidate.new_version {
+                // Already at target version in Cellar - just update state.
+                crate::outln!(
+                    "  {} {} {} → {} {}",
+                    style("✓").green(),
+                    candidate.name,
+                    style(&candidate.old_version).dim(),
+                    style(&candidate.new_version).cyan(),
+                    style("(already upgraded externally)").dim()
+                );
+                already_upgraded.push(candidate);
+                continue;
+            }
+        }
+        remaining.push(candidate);
+    }
+
+    let already_upgraded_names: Vec<String> = already_upgraded
+        .iter()
+        .map(|candidate| candidate.name.clone())
+        .collect();
+
+    if !already_upgraded.is_empty() {
+        // One locked read-modify-write for every externally upgraded package.
+        // Provenance (installed_by / installed_at / dependencies) is taken from
+        // the entry loaded under the lock, so stout did not perform this
+        // upgrade and does not claim to have done so.
+        *installed = InstalledPackages::update(paths, |state| {
+            for candidate in &already_upgraded {
+                // Store the *bare* version with the revision kept separately.
+                let (bare, revision) = split_version_revision(&candidate.new_version);
+                state.set_installed_version(
+                    &candidate.name,
+                    &bare,
+                    revision,
+                    candidate.explicitly_requested,
+                );
+                state.set_version_scheme(&candidate.name, candidate.version_scheme);
+            }
+        })?;
+    }
+
+    Ok((remaining, already_upgraded_names))
+}
+
+pub async fn run(args: Args) -> Result<()> {
+    let start = Instant::now();
+    let CliContext { paths, config } = CliContext::load_for_write()?;
+
+    // Sync state with Cellar/Caskroom before upgrading
+    // This removes orphaned entries that would otherwise accumulate.
+    reconcile_state(&paths, args.dry_run)?;
+
+    // Auto-update index if needed (unless --no-update flag is set)
+    let sync = super::index_sync(&config, &paths)?;
+
+    let db = Database::open(paths.index_db())
+        .context("Failed to open index. Run 'stout update' first.")?;
+    update_index_if_outdated(&sync, &db, &paths, args.dry_run).await?;
+
+    // Reopen database after potential update
+    let db = Database::open(paths.index_db()).context("Failed to open index after update")?;
+
+    let mut installed = InstalledPackages::load(&paths)?;
+
+    crate::outln!("\n{}...", style("Checking for updates").cyan());
+
+    let mut upgradable: Vec<UpgradeCandidate> = Vec::new();
+    let mut pinned_skipped: Vec<String> = Vec::new();
+    let mut head_updates: Vec<candidates::HeadUpdate> = Vec::new();
+
+    // Find upgradable formulas (skip if --cask)
+    if !args.cask {
+        for update in candidates::formula_updates(&db, &installed, &args.formulas)? {
+            // Pinned formulas are skipped unless requested by name.
+            if update.pinned && args.formulas.is_empty() {
+                pinned_skipped.push(update.name);
+                continue;
+            }
+            upgradable.push(UpgradeCandidate {
+                name: update.name,
+                old_version: update.installed_version,
+                new_version: update.current_version,
+                explicitly_requested: update.requested,
+                version_scheme: update.version_scheme,
+            });
+        }
+
+        // Check HEAD packages for updates if --fetch-HEAD is specified
+        if args.fetch_head {
+            let sync = super::index_sync(&config, &paths)?;
+            head_updates = candidates::head_updates(&sync, &installed).await;
+        }
+    } // end if !args.cask
+
+    // Check for cask upgrades (skip if --formula)
+    let mut cask_upgrades: Vec<(String, String, String)> = Vec::new(); // (token, old, new)
+    if !args.formula {
+        if let Ok(installed_casks) = InstalledCasks::load(&paths) {
+            // Honour explicit names (`stout upgrade --cask firefox`) instead of
+            // upgrading every installed cask. Auto-updating casks are included:
+            // `upgrade` acts on them, unlike `outdated` without `--greedy`.
+            for update in candidates::cask_updates(&db, &installed_casks, &args.formulas, true)? {
+                cask_upgrades.push((
+                    update.token,
+                    update.installed_version,
+                    update.current_version,
+                ));
+            }
+        }
+    } // end if !args.formula
+
+    print_upgrade_plan(&upgradable, &cask_upgrades, &head_updates, &pinned_skipped);
+
+    if upgradable.is_empty() && head_updates.is_empty() && cask_upgrades.is_empty() {
+        crate::outln!("\n{}", style("All packages are up to date.").green());
+        return Ok(());
+    }
 
     if args.dry_run {
-        println!("\n{}", style("Dry run - no changes made.").yellow());
+        crate::outln!("\n{}", style("Dry run - no changes made.").yellow());
         return Ok(());
     }
 
     // Targeted Cellar pre-check: detect packages already upgraded externally (e.g. by brew)
-    let mut already_upgraded: Vec<String> = Vec::new();
-    let remaining_upgradable: Vec<UpgradeCandidate> = upgradable
-        .into_iter()
-        .filter(|candidate| {
-            if let Ok(Some(cellar_pkg)) = scan_cellar_package(&paths.cellar, &candidate.name) {
-                if cellar_pkg.version == candidate.new_version {
-                    // Already at target version in Cellar — just update state
-                    // Preserve installed_by since stout didn't perform this upgrade
-                    if let Some(existing) = installed.get(&candidate.name) {
-                        let existing = existing.clone();
-                        installed.add_imported(
-                            &candidate.name,
-                            &candidate.new_version,
-                            0,
-                            candidate.explicitly_requested,
-                            &existing.installed_by,
-                            &existing.installed_at,
-                            existing.dependencies.clone(),
-                        );
-                    } else {
-                        installed.add(
-                            &candidate.name,
-                            &candidate.new_version,
-                            0,
-                            candidate.explicitly_requested,
-                        );
-                    }
-                    println!(
-                        "  {} {} {} → {} {}",
-                        style("✓").green(),
-                        candidate.name,
-                        style(&candidate.old_version).dim(),
-                        style(&candidate.new_version).cyan(),
-                        style("(already upgraded externally)").dim()
-                    );
-                    already_upgraded.push(candidate.name.clone());
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
+    // `take_already_upgraded` persists its own state changes under the lock.
+    let (upgradable, already_upgraded) = take_already_upgraded(&mut installed, upgradable, &paths)?;
 
-    let upgradable = remaining_upgradable;
-
-    if upgradable.is_empty() && !already_upgraded.is_empty() {
-        installed.save(&paths)?;
-        println!(
+    if upgradable.is_empty() && !already_upgraded.is_empty() && cask_upgrades.is_empty() {
+        crate::outln!(
             "\n{} {} packages (all already upgraded externally)",
             style("Updated state for").green().bold(),
             already_upgraded.len()
@@ -425,12 +405,8 @@ pub async fn run(args: Args) -> Result<()> {
     let platform = super::detect_platform();
 
     // Fetch formula data and prepare bottle specs
-    println!("\n{}...", style("Fetching package data").cyan());
-    let sync = IndexSync::with_security_policy(
-        Some(&config.index.base_url),
-        &paths.stout_dir,
-        config.security.to_security_policy(),
-    )?;
+    crate::outln!("\n{}...", style("Fetching package data").cyan());
+    let sync = super::index_sync(&config, &paths)?;
 
     let mut formulas_to_upgrade: Vec<(UpgradeCandidate, Formula)> = Vec::new();
     let mut bottle_specs: Vec<BottleSpec> = Vec::new();
@@ -438,60 +414,78 @@ pub async fn run(args: Args) -> Result<()> {
 
     let mut index_refreshed = false;
 
+    // Prefetch each formula's JSON concurrently; these fetches are independent.
+    let fetch_names: Vec<String> = upgradable
+        .iter()
+        .map(|candidate| candidate.name.clone())
+        .collect();
+    let mut prefetched: std::collections::HashMap<String, std::result::Result<Formula, String>> =
+        super::pipeline::fetch_indexed_formulas(&db, &sync, &fetch_names, 8)
+            .await?
+            .into_iter()
+            .collect();
+
     for candidate in upgradable {
-        match sync.fetch_formula_cached(&candidate.name, None).await {
-            Ok(formula) => {
+        match prefetched.remove(&candidate.name) {
+            Some(Ok(formula)) => {
                 // Verify formula version matches expected version from index.
                 // Compare effective versions (with _N revision suffix) so that
                 // rebuilds of the same base version are handled correctly.
-                let formula_effective = effective_version(&formula.version, formula.revision);
+                let formula_effective = version_string(&formula.version, formula.revision);
                 if formula_effective != candidate.new_version {
-                    // Try auto-updating the index once
-                    if !index_refreshed {
-                        println!(
+                    // Fetch fresh data, refreshing the index at most once per
+                    // run. Reopening picks up the replaced database and binds
+                    // the JSON to the freshly signed index hash.
+                    let fetched = if !index_refreshed {
+                        crate::outln!(
                             "\n{} Version mismatch for {} (index: {}, formula: {}). Updating index...",
                             style("!").yellow(),
                             candidate.name,
                             candidate.new_version,
                             formula.version
                         );
-                        match sync.sync_index(paths.index_db()).await {
-                            Ok(_) => {
-                                println!("  {} Index updated", style("✓").green());
+                        match super::pipeline::refresh_and_refetch_formula(
+                            &candidate.name,
+                            &config,
+                            &paths,
+                            &sync,
+                        )
+                        .await
+                        {
+                            Ok((_db, fresh)) => {
+                                crate::outln!("  {} Index updated", style("✓").green());
                                 index_refreshed = true;
+                                Ok(fresh)
                             }
-                            Err(e) => {
-                                failed_fetches.push((
-                                    candidate.name.clone(),
-                                    format!(
-                                        "formula version mismatch and auto-update failed: {}",
-                                        e
-                                    ),
-                                ));
-                                continue;
-                            }
+                            Err(e) => Err(format!(
+                                "formula version mismatch and auto-update failed: {}",
+                                e
+                            )),
                         }
-                    }
+                    } else {
+                        super::pipeline::refetch_indexed_formula(&candidate.name, &paths, &sync)
+                            .await
+                            .map(|(_db, fresh)| fresh)
+                            .map_err(|e| e.to_string())
+                    };
 
-                    // Re-fetch with fresh data
-                    match sync.fetch_formula(&candidate.name).await {
+                    match fetched {
                         Ok(fresh)
-                            if effective_version(&fresh.version, fresh.revision)
+                            if version_string(&fresh.version, fresh.revision)
                                 == candidate.new_version
                                 || fresh.version != formula.version =>
                         {
                             // Accept the fresh formula — proceed below
                             // (version may have changed, use fresh effective version)
-                            let fresh_version = effective_version(&fresh.version, fresh.revision);
-                            match fresh.bottle_for_platform(&platform) {
-                                Some(bottle) => {
-                                    bottle_specs.push(BottleSpec {
-                                        name: candidate.name.clone(),
-                                        version: fresh_version.clone(),
-                                        platform: platform.clone(),
-                                        url: bottle.url.clone(),
-                                        sha256: bottle.sha256.clone(),
-                                    });
+                            let fresh_version = version_string(&fresh.version, fresh.revision);
+                            match super::pipeline::bottle_spec(
+                                &fresh,
+                                &candidate.name,
+                                &fresh_version,
+                                &platform,
+                            ) {
+                                Some(spec) => {
+                                    bottle_specs.push(spec);
                                     let mut updated = candidate;
                                     updated.new_version = fresh_version;
                                     formulas_to_upgrade.push((updated, fresh));
@@ -505,7 +499,7 @@ pub async fn run(args: Args) -> Result<()> {
                             }
                             continue;
                         }
-                        _ => {
+                        Ok(_) => {
                             failed_fetches.push((
                                 candidate.name.clone(),
                                 format!(
@@ -515,18 +509,24 @@ pub async fn run(args: Args) -> Result<()> {
                             ));
                             continue;
                         }
+                        Err(e) => {
+                            failed_fetches.push((
+                                candidate.name.clone(),
+                                format!("formula refetch failed: {}", e),
+                            ));
+                            continue;
+                        }
                     }
                 }
 
-                match formula.bottle_for_platform(&platform) {
-                    Some(bottle) => {
-                        bottle_specs.push(BottleSpec {
-                            name: candidate.name.clone(),
-                            version: candidate.new_version.clone(),
-                            platform: platform.clone(),
-                            url: bottle.url.clone(),
-                            sha256: bottle.sha256.clone(),
-                        });
+                match super::pipeline::bottle_spec(
+                    &formula,
+                    &candidate.name,
+                    &candidate.new_version,
+                    &platform,
+                ) {
+                    Some(spec) => {
+                        bottle_specs.push(spec);
                         formulas_to_upgrade.push((candidate, formula));
                     }
                     None => {
@@ -537,15 +537,21 @@ pub async fn run(args: Args) -> Result<()> {
                     }
                 }
             }
-            Err(e) => {
-                failed_fetches.push((candidate.name.clone(), e.to_string()));
+            Some(Err(e)) => {
+                failed_fetches.push((candidate.name.clone(), e));
+            }
+            None => {
+                failed_fetches.push((
+                    candidate.name.clone(),
+                    "formula JSON was not fetched".to_string(),
+                ));
             }
         }
     }
 
     // Report formulas that couldn't be fetched
     if !failed_fetches.is_empty() {
-        println!(
+        crate::outln!(
             "\n{} {} {} could not be upgraded:",
             style("!").yellow(),
             failed_fetches.len(),
@@ -556,7 +562,7 @@ pub async fn run(args: Args) -> Result<()> {
             }
         );
         for (name, reason) in &failed_fetches {
-            println!(
+            crate::outln!(
                 "  {} {} - {}",
                 style("✗").red(),
                 style(name).yellow(),
@@ -567,11 +573,14 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Download and upgrade formulas (if any)
     let mut had_upgrade_errors = false;
+    let mut formulas_upgraded = 0usize;
     let mut affected_packages: Vec<String> = Vec::new();
 
     if !bottle_specs.is_empty() {
-        // Download all bottles in parallel
-        println!(
+        // Download and extraction overlap: each bottle is extracted as soon
+        // as its transfer completes. Manifests are prefetched by the pipeline
+        // and used for selective relocation.
+        crate::outln!(
             "\n{} {} packages...",
             style("Downloading").cyan(),
             bottle_specs.len()
@@ -581,23 +590,36 @@ pub async fn run(args: Args) -> Result<()> {
         let client = DownloadClient::new(cache, config.install.parallel_downloads as usize)?;
         let progress = Arc::new(ProgressReporter::new());
 
-        let bottle_paths = client
-            .download_bottles(bottle_specs, Arc::clone(&progress))
-            .await
-            .context("Failed to download bottles")?;
+        // Upgrade all packages. Extraction (the expensive, CPU/IO-bound phase)
+        // runs as downloads finish via `ParallelInstaller`; the unlink/link
+        // reconciliation stays sequential so one package's failure cannot abort
+        // the rest of the upgrade.
+        crate::outln!("\n{}...", style("Upgrading").cyan());
 
-        // Upgrade all packages
-        println!("\n{}...", style("Upgrading").cyan());
+        let installer = stout_install::ParallelInstaller::new();
+        let extractions = super::pipeline::download_and_extract_bottles(
+            &client,
+            bottle_specs,
+            &installer,
+            &paths.cellar,
+            &paths.prefix,
+            progress,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
 
-        for ((candidate, formula), bottle_path) in
-            formulas_to_upgrade.iter().zip(bottle_paths.iter())
-        {
-            // Extract NEW version FIRST (before removing old)
-            // This ensures we don't break the system if extraction fails
-            let install_path = match extract_bottle(bottle_path, &paths.cellar) {
-                Ok(path) => path,
+        // Successful upgrades are persisted in one state update after the
+        // loop: updating per package would rescan the Cellar and fsync the
+        // state file for every package.
+        let mut state_updates: Vec<(String, String, bool, Option<String>, u32)> = Vec::new();
+
+        for ((candidate, formula), extraction) in formulas_to_upgrade.iter().zip(extractions) {
+            // Extraction and placeholder relocation already happened in
+            // parallel. A failure rolled the keg back; report and continue.
+            let (pending, manifest) = match extraction {
+                Ok(bottle) => (bottle.pending, bottle.manifest),
                 Err(e) => {
-                    println!(
+                    crate::outln!(
                         "  {} {} - {}",
                         style("✗").red(),
                         style(&candidate.name).yellow(),
@@ -608,60 +630,16 @@ pub async fn run(args: Args) -> Result<()> {
                     continue;
                 }
             };
+            let install_path = pending.path().to_path_buf();
 
-            // Relocate Homebrew placeholders to actual paths
-            match relocate_bottle(&install_path, &paths.prefix) {
-                Ok(0) => {
-                    // No placeholders needed relocation — this is fine
-                }
-                Ok(count) => {
-                    debug!("Relocated {} files in {}", count, candidate.name);
-                }
-                Err(e) => {
-                    // Non-fatal - package may still work, but warn explicitly
-                    println!(
-                        "  {} {} - {}",
-                        style("⚠").yellow(),
-                        style(&candidate.name).yellow(),
-                        style(format!("placeholder relocation failed: {}", e)).dim()
-                    );
-                    had_upgrade_errors = true;
-                    affected_packages.push(candidate.name.clone());
-                }
-            }
-
-            // Now that extraction succeeded, unlink and remove OLD version
-            let old_install_path = paths.package_path(&candidate.name, &candidate.old_version);
-            if old_install_path.exists() {
-                if let Err(e) = unlink_package(&old_install_path, &paths.prefix) {
-                    println!(
-                        "  {} {} - {}",
-                        style("✗").red(),
-                        style(&candidate.name).yellow(),
-                        style(format!("unlink old version failed: {}", e)).dim()
-                    );
-                    had_upgrade_errors = true;
-                    affected_packages.push(candidate.name.clone());
-                    // Try to clean up the newly extracted version
-                    let _ = remove_package(&paths.cellar, &candidate.name, &candidate.new_version);
-                    continue;
-                }
-                if let Err(e) =
-                    remove_package(&paths.cellar, &candidate.name, &candidate.old_version)
-                {
-                    // Non-fatal - old files remain but new version is installed
-                    warn!(
-                        "Failed to remove old version {} of {}: {}",
-                        candidate.old_version, candidate.name, e
-                    );
-                }
-            }
-
-            // Link new version — use overwrite since we own this package
-            match link_package(&install_path, &paths.prefix, true) {
+            // Now that extraction succeeded, replace the OLD links with the
+            // new keg's. The old keg itself is removed only after the new links
+            // are in place; `relink_package` restores them if linking fails.
+            let old_install_path = paths.package_path(&candidate.name, &candidate.old_version)?;
+            match super::pipeline::relink_package(&old_install_path, &install_path, &paths.prefix) {
                 Ok(result) => {
                     if !result.overwritten.is_empty() {
-                        println!(
+                        crate::outln!(
                             "  {} {} - {} conflicting symlink(s) overwritten",
                             style("⚠").yellow(),
                             style(&candidate.name).yellow(),
@@ -670,99 +648,116 @@ pub async fn run(args: Args) -> Result<()> {
                     }
                 }
                 Err(e) => {
-                    println!(
+                    crate::outln!(
                         "  {} {} - {}",
                         style("✗").red(),
                         style(&candidate.name).yellow(),
-                        style(format!("link failed: {}", e)).dim()
+                        style(format!("relink failed: {}", e)).dim()
                     );
                     had_upgrade_errors = true;
                     affected_packages.push(candidate.name.clone());
-                    // Package is extracted but not linked - user can manually fix
+                    // Dropping `pending` removes the newly extracted keg.
                     continue;
                 }
             }
 
-            // Write receipt
-            let runtime_deps: Vec<RuntimeDependency> = formula
-                .runtime_deps()
-                .iter()
-                .filter_map(|dep| {
-                    db.get_formula(dep)
-                        .ok()
-                        .flatten()
-                        .map(|info| RuntimeDependency {
-                            full_name: dep.clone(),
-                            version: info.version,
-                            revision: Some(info.revision),
-                        })
-                })
-                .collect();
+            // The new version is linked: keep the extraction (discarding any
+            // backup of a replaced keg) before touching the old keg. The
+            // relocation report is needed for the receipt after the commit.
+            let relocation = pending.relocation().clone();
+            pending.commit();
 
-            let receipt = InstallReceipt::new_bottle(
-                &formula.tap,
-                candidate.explicitly_requested,
-                runtime_deps,
-            );
-            if let Err(e) = write_receipt(&install_path, &receipt) {
-                warn!("Failed to write receipt for {}: {}", candidate.name, e);
-            }
-
-            // Update state - remove old, add new
-            installed.remove(&candidate.name);
-            installed.add(
-                &candidate.name,
-                &candidate.new_version,
-                formula.revision,
-                candidate.explicitly_requested,
-            );
-            if let Some(bottle) = formula.bottle_for_platform(&platform) {
-                if let Some(pkg) = installed.packages.get_mut(&candidate.name) {
-                    pkg.bottle_sha256 = Some(bottle.sha256.clone());
+            // Only now is the new version linked: remove the old keg. Doing
+            // this earlier would leave the package entirely broken if linking
+            // failed.
+            if old_install_path.exists() {
+                if let Err(e) =
+                    remove_package(&paths.cellar, &candidate.name, &candidate.old_version)
+                {
+                    // Non-fatal - old files remain but new version is linked
+                    warn!(
+                        "Failed to remove old version {} of {}: {}",
+                        candidate.old_version, candidate.name, e
+                    );
                 }
             }
 
-            println!(
+            // Write receipt
+            if let Err(e) = super::pipeline::record_install(
+                &db,
+                &install_path,
+                formula,
+                candidate.explicitly_requested,
+                false,
+                Some(&relocation),
+                manifest.as_ref(),
+            ) {
+                warn!("Failed to write receipt for {}: {}", candidate.name, e);
+            }
+
+            // Defer the state write to one batched update after the loop.
+            state_updates.push((
+                candidate.name.clone(),
+                candidate.new_version.clone(),
+                candidate.explicitly_requested,
+                formula
+                    .bottle_for_platform(&platform)
+                    .map(|bottle| bottle.sha256.clone()),
+                formula.version_scheme,
+            ));
+
+            crate::outln!(
                 "  {} {} {} → {}",
                 style("✓").green(),
                 candidate.name,
                 style(&candidate.old_version).dim(),
                 style(&candidate.new_version).cyan()
             );
+            formulas_upgraded += 1;
         }
-    } // end if !bottle_specs.is_empty()
 
-    // Save state
-    installed.save(&paths)?;
+        // Store the *bare* version with the revision kept separately, and
+        // preserve dependencies / provenance from the previous install
+        // (mirrors the external-upgrade branch above).
+        InstalledPackages::update_async(&paths, |state| {
+            for (name, new_version, explicitly_requested, bottle_sha256, version_scheme) in
+                &state_updates
+            {
+                let (bare, revision) = split_version_revision(new_version);
+                state.set_installed_version(name, &bare, revision, *explicitly_requested);
+                state.set_version_scheme(name, *version_scheme);
+                if let Some(sha) = bottle_sha256 {
+                    if let Some(pkg) = state.packages.get_mut(name) {
+                        pkg.bottle_sha256 = Some(sha.clone());
+                    }
+                }
+            }
+        })
+        .await?;
+    } // end if !bottle_specs.is_empty()
 
     // Upgrade casks if any
     let mut casks_upgraded = 0usize;
     if !cask_upgrades.is_empty() {
-        println!("\n{}...", style("Upgrading casks").cyan());
+        crate::outln!("\n{}...", style("Upgrading casks").cyan());
 
-        let cask_cache_dir = paths.stout_dir.join("cache").join("casks");
         let tokens: Vec<String> = cask_upgrades.iter().map(|(t, _, _)| t.clone()).collect();
         let version_map: std::collections::HashMap<String, (String, String)> = cask_upgrades
             .iter()
             .map(|(t, old, new)| (t.clone(), (old.clone(), new.clone())))
             .collect();
 
-        // Phase 1: Download all artifacts in parallel
-        let downloads = crate::cli::install::download_casks(
-            &tokens,
-            &db,
-            &cask_cache_dir,
-            &config,
-            &paths,
-            true,
-            false,
-        )
-        .await;
+        // Phase 1: resolve cask metadata. The transfer happens in phase 2, so
+        // only resolve the casks up front and skip a redundant download.
+        let downloads = crate::cli::install::resolve_casks(&tokens, &db, &config, &paths).await;
 
-        // Report download errors
+        // Report resolution errors. Their tokens are reported here and skipped
+        // below: `prepare_casks` passes the same error through, so reporting it
+        // again would double-count the failure (and the affected package).
+        let mut resolution_failures = std::collections::HashSet::new();
         for dl in &downloads {
             if let Some(e) = &dl.error {
-                println!(
+                crate::outln!(
                     "  {} {} - {}",
                     style("✗").red(),
                     style(&dl.token).yellow(),
@@ -770,117 +765,66 @@ pub async fn run(args: Args) -> Result<()> {
                 );
                 had_upgrade_errors = true;
                 affected_packages.push(dl.token.clone());
+                resolution_failures.insert(dl.token.clone());
             }
         }
 
-        // Phase 2: Install all casks sequentially
-        let mut installed_casks =
-            stout_cask::InstalledCasks::load(&cask_state_path).unwrap_or_default();
+        // Phase 2: download/verify every artifact, then install the casks
+        // concurrently. `install_prepared_cask` writes the state file under a
+        // lock and records the full artifact list so that uninstall/zap
+        // continue to work after an upgrade.
+        let install_options = stout_cask::CaskInstallOptions {
+            force: true,
+            dry_run: false,
+            ..Default::default()
+        };
+        let concurrency = crate::cli::install::cask_concurrency(&config, None);
+        let prepared = crate::cli::install::prepare_casks(
+            downloads,
+            &paths,
+            &install_options,
+            crate::cli::install::cask_download_concurrency(&config),
+        )
+        .await;
 
-        for dl in downloads {
-            if dl.error.is_some() {
+        let mut ready = Vec::new();
+        for item in prepared {
+            if resolution_failures.contains(&item.token) {
                 continue;
             }
-
-            let (old_version, new_version) = version_map
-                .get(&dl.token)
-                .cloned()
-                .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
-
-            let install_options = stout_cask::CaskInstallOptions {
-                force: true,
-                dry_run: false,
-                ..Default::default()
-            };
-
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(CASK_INSTALL_TIMEOUT_SECS),
-                tokio::task::spawn_blocking(move || {
-                    stout_cask::install_artifact_sync(
-                        &dl.cask.unwrap(),
-                        &dl.artifact_path,
-                        dl.artifact_type,
-                        &install_options,
-                    )
-                }),
-            )
-            .await;
-
-            match result {
-                Err(_elapsed) => {
-                    println!(
+            match item.prepared {
+                Some(prepared) => ready.push(prepared),
+                None => {
+                    let e = item
+                        .error
+                        .unwrap_or_else(|| anyhow::anyhow!("cask preparation failed"));
+                    crate::outln!(
                         "  {} {} - {}",
                         style("✗").red(),
-                        style(&dl.token).yellow(),
-                        style(format!(
-                            "install timed out after {}s",
-                            CASK_INSTALL_TIMEOUT_SECS
-                        ))
-                        .dim()
+                        style(&item.token).yellow(),
+                        style(e).dim()
                     );
                     had_upgrade_errors = true;
-                    affected_packages.push(dl.token.clone());
-                }
-                Ok(Ok(Ok(install_path))) => {
-                    casks_upgraded += 1;
-                    let installed = stout_cask::InstalledCask {
-                        version: new_version.clone(),
-                        installed_at: stout_cask::now_timestamp(),
-                        artifact_path: install_path,
-                        auto_updates: false,
-                        artifacts: vec![],
-                    };
-                    installed_casks.add(&dl.token, installed);
-
-                    // Update Caskroom so sync sees the correct version
-                    if let Err(e) = stout_install::cask_scan::register_cask_in_caskroom(
-                        &paths.prefix,
-                        &dl.token,
-                        &new_version,
-                    ) {
-                        tracing::debug!("Failed to register {} in Caskroom: {}", dl.token, e);
-                    }
-
-                    println!(
-                        "  {} {} {} → {}",
-                        style("✓").green(),
-                        dl.token,
-                        style(&old_version).dim(),
-                        style(&new_version).cyan()
-                    );
-                }
-                Ok(Ok(Err(e))) => {
-                    println!(
-                        "  {} {} - {}",
-                        style("✗").red(),
-                        style(&dl.token).yellow(),
-                        style(format!("install failed: {}", e)).dim()
-                    );
-                    had_upgrade_errors = true;
-                    affected_packages.push(dl.token.clone());
-                }
-                Ok(Err(e)) => {
-                    println!(
-                        "  {} {} - {}",
-                        style("✗").red(),
-                        style(&dl.token).yellow(),
-                        style(format!("spawn error: {}", e)).dim()
-                    );
-                    had_upgrade_errors = true;
-                    affected_packages.push(dl.token.clone());
+                    affected_packages.push(item.token);
                 }
             }
         }
 
-        // Save state once
-        if let Err(e) = installed_casks.save(&cask_state_path) {
-            warn!("Failed to save cask state: {}", e);
+        let mut reporter = crate::cli::install::CaskBatchReporter::new(Some(&version_map));
+        crate::cli::install::install_casks_concurrently(ready, &paths, concurrency, |event| {
+            reporter.handle(event)
+        })
+        .await;
+        casks_upgraded += reporter.installed;
+        for (token, _err) in reporter.errors {
+            had_upgrade_errors = true;
+            affected_packages.push(token);
         }
     }
 
     let elapsed = start.elapsed();
-    let total = formulas_to_upgrade.len() + casks_upgraded + already_upgraded.len();
-    println!(
+    let total = formulas_upgraded + casks_upgraded + already_upgraded.len();
+    crate::outln!(
         "\n{} {} {} in {:.1}s",
         style("Upgraded").green().bold(),
         total,
@@ -890,7 +834,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Fix issues in affected packages (placeholders, code signatures)
     if had_upgrade_errors && !affected_packages.is_empty() {
-        println!(
+        crate::outln!(
             "\n{}...",
             style("Fixing issues in affected packages").cyan()
         );
@@ -898,72 +842,108 @@ pub async fn run(args: Args) -> Result<()> {
         match crate::cli::doctor::fix_upgrade_issues(affected_packages, &paths, true).await {
             Ok(results) => {
                 if results.placeholders_fixed > 0 {
-                    println!(
+                    crate::outln!(
                         "  {} Fixed {} placeholder files",
                         style("✓").green(),
                         results.placeholders_fixed
                     );
                 }
                 if results.signatures_fixed > 0 {
-                    println!(
+                    crate::outln!(
                         "  {} Re-signed {} files",
                         style("✓").green(),
                         results.signatures_fixed
                     );
                 }
                 if !results.packages_reinstalled.is_empty() {
-                    println!(
+                    crate::outln!(
                         "  {} Reinstalled {} packages with corrupted signatures",
                         style("✓").green(),
                         results.packages_reinstalled.len()
                     );
                 }
+                for failure in &results.scan_failures {
+                    crate::outln!("  {} {}", style("⚠").yellow(), failure);
+                }
             }
             Err(e) => {
-                println!("  {} Could not auto-fix issues: {}", style("⚠").yellow(), e);
+                crate::outln!("  {} Could not auto-fix issues: {}", style("⚠").yellow(), e);
             }
         }
 
-        println!(
+        crate::outln!(
             "{}",
             style("  For additional checks (dependencies), run 'stout doctor --fix'").dim()
         );
     }
 
+    if had_upgrade_errors {
+        anyhow::bail!("one or more packages failed to upgrade");
+    }
+
     Ok(())
 }
 
-/// Get remote HEAD SHA without cloning (uses git ls-remote)
-fn get_remote_head_sha(url: &str, branch: &Option<String>) -> Result<String> {
-    let branch = branch.as_deref().unwrap_or("HEAD");
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+    use stout_audit::compare_versions;
 
-    let output = std::process::Command::new("git")
-        .args(["ls-remote", url, branch])
-        .output()
-        .context("git ls-remote failed")?;
-
-    if !output.status.success() {
-        anyhow::bail!("git ls-remote returned non-zero exit code");
+    #[test]
+    fn version_string_is_idempotent_for_bare_and_suffixed_inputs() {
+        // Bare version + revision composes the Cellar name.
+        assert_eq!(version_string("1.2.3", 1), "1.2.3_1");
+        // Composing again must not append a second suffix (the old bug produced
+        // `1.2.3_1_1`, which permanently broke future upgrades).
+        assert_eq!(version_string(&version_string("1.2.3", 1), 1), "1.2.3_1");
+        // A value that already carries the suffix normalises instead of doubling.
+        assert_eq!(version_string("1.2.3_1", 1), "1.2.3_1");
+        // No revision -> bare version, unchanged.
+        assert_eq!(version_string("1.2.3", 0), "1.2.3");
+        // HEAD-style versions are untouched.
+        assert_eq!(version_string("HEAD-abc1234", 0), "HEAD-abc1234");
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let sha = stdout
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("No SHA in git ls-remote output"))?;
+    #[test]
+    fn split_version_revision_round_trips() {
+        assert_eq!(split_version_revision("1.2.3"), ("1.2.3".to_string(), 0));
+        assert_eq!(split_version_revision("1.2.3_7"), ("1.2.3".to_string(), 7));
+        // A double-suffixed (legacy-corrupt) value keeps the outermost revision
+        // and the inner suffix is healed on the next `version_string` call.
+        let (bare, rev) = split_version_revision("1.2.3_1_1");
+        assert_eq!(rev, 1);
+        assert_eq!(version_string(&bare, rev), "1.2.3_1");
+    }
 
-    Ok(sha.to_string())
-}
+    /// Simulates an install/upgrade round-trip for a revised formula: state
+    /// stores the bare version + revision, and the effective version used for
+    /// comparison still equals the Cellar directory name afterwards, so a
+    /// second upgrade is detected correctly instead of being stuck.
+    #[test]
+    fn revised_formula_upgrade_can_upgrade_again() {
+        // Install `1.2.3` revision 1 -> Cellar dir `1.2.3_1`, state stores the
+        // bare version with the revision held separately.
+        let mut installed = InstalledPackages::default();
+        installed.add("foo", "1.2.3", 1, true);
 
-/// Build the effective version string used for comparison, incorporating the
-/// Homebrew revision suffix (`_N`) when revision > 0.
-///
-/// This ensures that a rebuild of the same base version (e.g. `25.9.0_1`)
-/// is correctly detected as newer than the previously installed `25.9.0`.
-fn effective_version(version: &str, revision: u32) -> String {
-    if revision > 0 {
-        format!("{}_{}", version, revision)
-    } else {
-        version.to_string()
+        let pkg = installed.get("foo").expect("stored");
+        assert_eq!(pkg.version, "1.2.3");
+        assert_eq!(pkg.revision, 1);
+        assert_eq!(version_string(&pkg.version, pkg.revision), "1.2.3_1");
+
+        // Index offers `1.2.3` revision 2 (a rebuild) -> strictly newer.
+        let index_ver = version_string("1.2.3", 2);
+        assert_eq!(
+            compare_versions(&version_string(&pkg.version, pkg.revision), &index_ver),
+            Ordering::Less
+        );
+
+        // After the upgrade we store the same bare version with the new revision
+        // and the Cellar directory is still derivable (no `_1_2` corruption).
+        installed.add("foo", "1.2.3", 2, true);
+        let pkg = installed.get("foo").expect("stored");
+        assert_eq!(pkg.version, "1.2.3");
+        assert_eq!(version_string(&pkg.version, pkg.revision), "1.2.3_2");
     }
 }

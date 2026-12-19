@@ -10,6 +10,7 @@ keywords = ["download", "async", "http-client", "progress-bar", "cache"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
+stout-util.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 sha2.workspace = true
@@ -17,10 +18,11 @@ hex.workspace = true
 indicatif.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-dirs.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 futures = "0.3"
 urlencoding = "2"
+tempfile.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

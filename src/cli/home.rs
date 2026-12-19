@@ -3,8 +3,9 @@
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
-use stout_index::{Database, IndexSync};
-use stout_state::{Config, Paths};
+use stout_index::Database;
+
+use super::CliContext;
 #[cfg(target_os = "linux")]
 use tracing::warn;
 
@@ -15,8 +16,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load()?;
 
     // If no formula specified, open stout/homebrew homepage
     let url = if let Some(ref name) = args.formula {
@@ -28,20 +28,16 @@ pub async fn run(args: Args) -> Result<()> {
         }
 
         // Try to get formula info
-        let sync = IndexSync::with_security_policy(
-            Some(&config.index.base_url),
-            &paths.stout_dir,
-            config.security.to_security_policy(),
-        )?;
+        let sync = super::index_sync(&config, &paths)?;
 
         // Try as formula first
-        if let Ok(formula) = sync.fetch_formula_cached(name, None).await {
+        if let Ok(formula) = super::mirror_bundle::fetch_formula(&sync, name, None).await {
             if let Some(homepage) = formula.homepage {
                 homepage
             } else {
                 bail!("Formula '{}' has no homepage", name);
             }
-        } else if let Ok(cask) = sync.fetch_cask_cached(name, None).await {
+        } else if let Ok(cask) = super::mirror_bundle::fetch_cask(&sync, name, None).await {
             // Try as cask
             if let Some(homepage) = cask.homepage {
                 homepage
@@ -56,7 +52,7 @@ pub async fn run(args: Args) -> Result<()> {
         "https://brew.sh".to_string()
     };
 
-    println!(
+    crate::outln!(
         "{} Opening {}",
         style("==>").blue().bold(),
         style(&url).cyan().underlined()
@@ -69,6 +65,11 @@ pub async fn run(args: Args) -> Result<()> {
 
 /// Open a URL in the default browser
 fn open_url(url: &str) -> Result<()> {
+    // Formula homepages are untrusted input. Only hand http(s) URLs to the
+    // browser, and never to a shell.
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        bail!("Refusing to open non-HTTP URL: {}", url);
+    }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
@@ -94,8 +95,11 @@ fn open_url(url: &str) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", url])
+        // Do not use `cmd /C start`: cmd re-parses `&`/`|` in the URL and
+        // could execute arbitrary commands. rundll32 takes the URL as a single
+        // argument without a shell.
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
             .spawn()
             .context("Failed to open URL")?;
     }

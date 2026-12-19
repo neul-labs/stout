@@ -2,11 +2,12 @@
 
 use std::collections::HashSet;
 
+use super::CliContext;
 use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_index::{Database, Formula, IndexSync};
-use stout_state::{Config, InstalledPackages, Paths, TapManager};
+use stout_state::{InstalledPackages, Paths, TapManager};
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -23,18 +24,13 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load()?;
 
     // Open the database
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;
 
-    let sync = IndexSync::with_security_policy(
-        Some(&config.index.base_url),
-        &paths.stout_dir,
-        config.security.to_security_policy(),
-    )?;
+    let sync = super::index_sync(&config, &paths)?;
 
     // Try formula first (unless --cask specified)
     if !args.cask {
@@ -48,6 +44,7 @@ pub async fn run(args: Args) -> Result<()> {
                 name: formula.name.clone(),
                 version: formula.version.clone(),
                 revision: formula.revision,
+                version_scheme: formula.version_scheme,
                 desc: formula.desc.clone(),
                 homepage: formula.homepage.clone(),
                 license: formula.license.clone(),
@@ -109,31 +106,30 @@ pub async fn run(args: Args) -> Result<()> {
     let formula_suggestions = db.find_similar(&args.name, 3)?;
     let cask_suggestions = db.find_similar_casks(&args.name, 3)?;
 
-    eprintln!(
-        "\n{} '{}' not found",
-        style("error:").red().bold(),
-        args.name
-    );
+    // This is a fatal diagnostic, not progress: print it even under
+    // `--quiet` so a nonzero exit never happens silently.
+    crate::output::report_error(format!("'{}' not found", args.name));
 
     if !formula_suggestions.is_empty() {
-        eprintln!("\n{} (formulas):", style("Did you mean?").yellow());
+        crate::errln!("\n{} (formulas):", style("Did you mean?").yellow());
         for s in &formula_suggestions {
-            eprintln!("  {} {}", style("•").dim(), s);
+            crate::errln!("  {} {}", style("•").dim(), s);
         }
     }
 
     if !cask_suggestions.is_empty() {
-        eprintln!("\n{} (casks):", style("Did you mean?").yellow());
+        crate::errln!("\n{} (casks):", style("Did you mean?").yellow());
         for s in &cask_suggestions {
-            eprintln!("  {} {}", style("•").dim(), s);
+            crate::errln!("  {} {}", style("•").dim(), s);
         }
     }
 
-    eprintln!(
+    crate::errln!(
         "\n{}",
         style("Run 'stout search <query>' to find packages").dim()
     );
-    std::process::exit(1);
+    // Package not found is documented as exit code 3.
+    std::process::exit(3);
 }
 
 async fn show_formula_info(
@@ -143,8 +139,7 @@ async fn show_formula_info(
     paths: &Paths,
     db: &Database,
 ) -> Result<()> {
-    let formula = sync
-        .fetch_formula_cached(name, info.json_hash.as_deref())
+    let formula = super::mirror_bundle::fetch_formula(sync, name, info.json_hash.as_deref())
         .await
         .context("Failed to fetch formula details")?;
     display_formula_info(&formula, paths, db)
@@ -152,8 +147,8 @@ async fn show_formula_info(
 
 fn display_formula_info(formula: &Formula, paths: &Paths, db: &Database) -> Result<()> {
     // Display
-    println!();
-    println!(
+    crate::outln!();
+    crate::outln!(
         "{} {} {}",
         style(&formula.name).green().bold(),
         style(&formula.version).cyan(),
@@ -161,36 +156,36 @@ fn display_formula_info(formula: &Formula, paths: &Paths, db: &Database) -> Resu
     );
 
     if let Some(desc) = &formula.desc {
-        println!("{}", style(desc).dim());
+        crate::outln!("{}", style(desc).dim());
     }
 
-    println!();
+    crate::outln!();
 
     // Metadata
     if let Some(homepage) = &formula.homepage {
-        println!("{:12} {}", style("Homepage:").dim(), homepage);
+        crate::outln!("{:12} {}", style("Homepage:").dim(), homepage);
     }
     if let Some(license) = &formula.license {
-        println!("{:12} {}", style("License:").dim(), license);
+        crate::outln!("{:12} {}", style("License:").dim(), license);
     }
-    println!("{:12} {}", style("Tap:").dim(), formula.tap);
+    crate::outln!("{:12} {}", style("Tap:").dim(), formula.tap);
 
     // Dependencies
     if !formula.dependencies.runtime.is_empty() || !formula.dependencies.build.is_empty() {
-        println!("\n{}:", style("Dependencies").cyan());
+        crate::outln!("\n{}:", style("Dependencies").cyan());
 
         let deps = &formula.dependencies;
 
         for (i, dep) in deps.runtime.iter().enumerate() {
             let is_last = i == deps.runtime.len() - 1 && deps.build.is_empty();
             let prefix = if is_last { "└──" } else { "├──" };
-            println!("  {} {} {}", prefix, dep, style("(runtime)").dim());
+            crate::outln!("  {} {} {}", prefix, dep, style("(runtime)").dim());
         }
 
         for (i, dep) in deps.build.iter().enumerate() {
             let is_last = i == deps.build.len() - 1;
             let prefix = if is_last { "└──" } else { "├──" };
-            println!("  {} {} {}", prefix, dep, style("(build)").dim());
+            crate::outln!("  {} {} {}", prefix, dep, style("(build)").dim());
         }
     }
 
@@ -203,7 +198,7 @@ fn display_formula_info(formula: &Formula, paths: &Paths, db: &Database) -> Resu
             .filter(|d| installed_pkgs.is_installed(&d.formula))
             .count();
 
-        println!("\n{}:", style("Dependents").cyan());
+        crate::outln!("\n{}:", style("Dependents").cyan());
 
         // Group by type: runtime/recommended first, then build, then others
         let mut runtime_deps: Vec<&stout_index::Dependent> = Vec::new();
@@ -236,7 +231,7 @@ fn display_formula_info(formula: &Formula, paths: &Paths, db: &Database) -> Resu
             idx += 1;
         }
 
-        println!(
+        crate::outln!(
             "  {} {}/{} installed",
             style("→").dim(),
             installed_count,
@@ -246,26 +241,26 @@ fn display_formula_info(formula: &Formula, paths: &Paths, db: &Database) -> Resu
 
     // Bottles
     if !formula.bottles.is_empty() {
-        println!("\n{}:", style("Bottles").cyan());
+        crate::outln!("\n{}:", style("Bottles").cyan());
         let platforms: Vec<_> = formula.bottles.keys().collect();
         let mut line = String::from("  ");
         for platform in platforms {
             line.push_str(&format!("{} {}  ", style("✓").green(), platform));
         }
-        println!("{}", line);
+        crate::outln!("{}", line);
     }
 
     // Caveats
     if let Some(caveats) = &formula.caveats {
-        println!("\n{}:", style("Caveats").yellow());
+        crate::outln!("\n{}:", style("Caveats").yellow());
         for line in caveats.lines() {
-            println!("  {}", line);
+            crate::outln!("  {}", line);
         }
     }
 
     // Install status — check both Cellar filesystem and InstalledPackages state
     // (tap formulas are recorded under the tap-qualified name, e.g. "user/tap/formula")
-    println!();
+    crate::outln!();
     let installed_pkgs = InstalledPackages::load(paths).unwrap_or_default();
     let tap_qualified = format!("{}/{}", formula.tap, formula.name);
     let installed = paths.is_installed(&formula.name, &formula.version)
@@ -277,17 +272,17 @@ fn display_formula_info(formula: &Formula, paths: &Paths, db: &Database) -> Resu
             .or_else(|| installed_pkgs.get(&tap_qualified))
             .map(|p| p.version.as_str())
             .unwrap_or(&formula.version);
-        println!(
+        crate::outln!(
             "{}: {} {}",
             style("Installed").green(),
             formula.name,
             version
         );
     } else {
-        println!("{}: {}", style("Installed").dim(), style("No").dim());
+        crate::outln!("{}: {}", style("Installed").dim(), style("No").dim());
     }
 
-    println!();
+    crate::outln!();
     Ok(())
 }
 
@@ -303,7 +298,7 @@ fn print_dependent(
     } else {
         style("○").dim()
     };
-    println!(
+    crate::outln!(
         "  {} {} {} {}",
         prefix,
         marker,
@@ -320,14 +315,13 @@ async fn show_cask_info(
     db: &Database,
 ) -> Result<()> {
     // Fetch full cask data
-    let cask = sync
-        .fetch_cask_cached(token, info.json_hash.as_deref())
+    let cask = super::mirror_bundle::fetch_cask(sync, token, info.json_hash.as_deref())
         .await
         .context("Failed to fetch cask details")?;
 
     // Display
-    println!();
-    println!(
+    crate::outln!();
+    crate::outln!(
         "{} {} {}",
         style(&cask.token).magenta().bold(),
         style(&cask.version).cyan(),
@@ -337,21 +331,21 @@ async fn show_cask_info(
     // Display name if different from token
     if let Some(name) = cask.name.first() {
         if name != &cask.token {
-            println!("{}", style(name).bold());
+            crate::outln!("{}", style(name).bold());
         }
     }
 
     if let Some(desc) = &cask.desc {
-        println!("{}", style(desc).dim());
+        crate::outln!("{}", style(desc).dim());
     }
 
-    println!();
+    crate::outln!();
 
     // Metadata
     if let Some(homepage) = &cask.homepage {
-        println!("{:12} {}", style("Homepage:").dim(), homepage);
+        crate::outln!("{:12} {}", style("Homepage:").dim(), homepage);
     }
-    println!(
+    crate::outln!(
         "{:12} {}",
         style("Tap:").dim(),
         if cask.tap.is_empty() {
@@ -360,7 +354,7 @@ async fn show_cask_info(
             &cask.tap
         }
     );
-    println!(
+    crate::outln!(
         "{:12} {}",
         style("Type:").dim(),
         cask.primary_artifact_type()
@@ -369,23 +363,23 @@ async fn show_cask_info(
     // Apps
     let apps = cask.apps();
     if !apps.is_empty() {
-        println!("\n{}:", style("Artifacts").cyan());
+        crate::outln!("\n{}:", style("Artifacts").cyan());
         for app in apps {
-            println!("  {} {}", style("•").green(), app);
+            crate::outln!("  {} {}", style("•").green(), app);
         }
     }
 
     // Dependencies
     if !cask.depends_on.formula.is_empty() || !cask.depends_on.cask.is_empty() {
-        println!("\n{}:", style("Dependencies").cyan());
+        crate::outln!("\n{}:", style("Dependencies").cyan());
 
         for dep in &cask.depends_on.formula {
-            println!("  ├── {} {}", dep, style("(formula)").dim());
+            crate::outln!("  ├── {} {}", dep, style("(formula)").dim());
         }
         for (i, dep) in cask.depends_on.cask.iter().enumerate() {
             let is_last = i == cask.depends_on.cask.len() - 1;
             let prefix = if is_last { "└──" } else { "├──" };
-            println!("  {} {} {}", prefix, dep, style("(cask)").dim());
+            crate::outln!("  {} {} {}", prefix, dep, style("(cask)").dim());
         }
     }
 
@@ -406,10 +400,10 @@ async fn show_cask_info(
 
         if !all_dependents.is_empty() {
             let cask_dependents = db.get_cask_dependents(token)?;
-            println!("\n{}:", style("Required by").cyan());
+            crate::outln!("\n{}:", style("Required by").cyan());
             for dep in &all_dependents {
                 let marker = style("•").dim();
-                println!(
+                crate::outln!(
                     "  {} {} {}",
                     marker,
                     dep.formula,
@@ -418,7 +412,7 @@ async fn show_cask_info(
             }
             if !cask_dependents.is_empty() {
                 for cask_dep in &cask_dependents {
-                    println!(
+                    crate::outln!(
                         "  {} {} {}",
                         style("•").green(),
                         cask_dep,
@@ -431,9 +425,9 @@ async fn show_cask_info(
         // Cask has no formula deps, but may have cask dependents
         let cask_dependents = db.get_cask_dependents(token)?;
         if !cask_dependents.is_empty() {
-            println!("\n{}:", style("Required by").cyan());
+            crate::outln!("\n{}:", style("Required by").cyan());
             for cask_dep in &cask_dependents {
-                println!(
+                crate::outln!(
                     "  {} {} {}",
                     style("•").green(),
                     cask_dep,
@@ -445,23 +439,22 @@ async fn show_cask_info(
 
     // Download URL
     if let Some(url) = cask.download_url() {
-        println!("\n{:12} {}", style("URL:").dim(), url);
+        crate::outln!("\n{:12} {}", style("URL:").dim(), url);
     }
 
     // Caveats
     if let Some(caveats) = &cask.caveats {
-        println!("\n{}:", style("Caveats").yellow());
+        crate::outln!("\n{}:", style("Caveats").yellow());
         for line in caveats.lines() {
-            println!("  {}", line);
+            crate::outln!("  {}", line);
         }
     }
 
     // Install status
-    println!();
-    let cask_state_path = paths.stout_dir.join("casks.json");
-    if let Ok(installed_casks) = stout_cask::InstalledCasks::load(&cask_state_path) {
+    crate::outln!();
+    if let Ok(installed_casks) = stout_cask::InstalledCasks::load(paths) {
         if let Some(inst) = installed_casks.get(token) {
-            println!(
+            crate::outln!(
                 "{}: {} {} ({})",
                 style("Installed").green().bold(),
                 style("Yes").green(),
@@ -469,12 +462,12 @@ async fn show_cask_info(
                 inst.artifact_path.display()
             );
         } else {
-            println!("{}: {}", style("Installed").dim(), style("No").dim());
+            crate::outln!("{}: {}", style("Installed").dim(), style("No").dim());
         }
     } else {
-        println!("{}: {}", style("Installed").dim(), style("No").dim());
+        crate::outln!("{}: {}", style("Installed").dim(), style("No").dim());
     }
 
-    println!();
+    crate::outln!();
     Ok(())
 }

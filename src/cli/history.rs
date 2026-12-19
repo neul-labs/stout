@@ -1,10 +1,11 @@
 //! History command - show package version history
 
+use super::CliContext;
 use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
 use serde::Serialize;
-use stout_state::{HistoryAction, PackageHistory, Paths};
+use stout_state::{HistoryAction, PackageHistory};
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -42,7 +43,12 @@ struct EntryOutput {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    // Pure informational output: nothing to print under `--quiet`.
+    if !args.json && crate::output::is_quiet() {
+        return Ok(());
+    }
+
+    let CliContext { paths, .. } = CliContext::load()?;
     let history = PackageHistory::load(&paths)?;
 
     if let Some(formula) = &args.formula {
@@ -51,9 +57,9 @@ pub async fn run(args: Args) -> Result<()> {
 
         if entries.as_ref().is_none_or(|e| e.is_empty()) {
             if args.json {
-                println!("{{\"packages\": []}}");
+                crate::outln!("{{\"packages\": []}}");
             } else {
-                println!("No history found for {}", style(formula).cyan());
+                crate::outln!("No history found for {}", style(formula).cyan());
             }
             return Ok(());
         }
@@ -83,12 +89,12 @@ pub async fn run(args: Args) -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&output)?);
         } else {
-            println!(
+            crate::outln!(
                 "{} History for {}",
                 style("==>").blue().bold(),
                 style(formula).cyan().bold()
             );
-            println!();
+            crate::outln!();
 
             for entry in entries {
                 print_entry(formula, entry);
@@ -98,9 +104,9 @@ pub async fn run(args: Args) -> Result<()> {
         // Show history for all packages
         if history.packages.is_empty() {
             if args.json {
-                println!("{{\"packages\": []}}");
+                crate::outln!("{{\"packages\": []}}");
             } else {
-                println!("No package history found");
+                crate::outln!("No package history found");
             }
             return Ok(());
         }
@@ -133,12 +139,12 @@ pub async fn run(args: Args) -> Result<()> {
             let output = HistoryOutput { packages };
             println!("{}", serde_json::to_string_pretty(&output)?);
         } else {
-            println!(
+            crate::outln!(
                 "{} Package History ({} packages)",
                 style("==>").blue().bold(),
                 history.packages.len()
             );
-            println!();
+            crate::outln!();
 
             let mut names: Vec<_> = history.packages.keys().collect();
             names.sort();
@@ -153,11 +159,11 @@ pub async fn run(args: Args) -> Result<()> {
                     entries.iter().rev().collect()
                 };
 
-                println!("{}", style(name).cyan().bold());
+                crate::outln!("{}", style(name).cyan().bold());
                 for entry in entries {
                     print_entry(name, entry);
                 }
-                println!();
+                crate::outln!();
             }
         }
     }
@@ -172,6 +178,7 @@ fn print_entry(_name: &str, entry: &stout_state::HistoryEntry) {
         HistoryAction::Downgrade => style("downgrade").yellow(),
         HistoryAction::Reinstall => style("reinstall").cyan(),
         HistoryAction::Uninstall => style("uninstall").red(),
+        HistoryAction::Unknown => style("unknown").dim(),
     };
 
     let version_str = if entry.revision > 0 {
@@ -183,7 +190,7 @@ fn print_entry(_name: &str, entry: &stout_state::HistoryEntry) {
     let from_str = if let Some(from) = &entry.from_version {
         let from_rev = entry.from_revision.unwrap_or(0);
         if from_rev > 0 {
-            format!(" (from {}_{}", from, from_rev)
+            format!(" (from {}_{})", from, from_rev)
         } else {
             format!(" (from {})", from)
         }
@@ -191,7 +198,7 @@ fn print_entry(_name: &str, entry: &stout_state::HistoryEntry) {
         String::new()
     };
 
-    println!(
+    crate::outln!(
         "  {} {} {} {}",
         style(&entry.timestamp).dim(),
         action_style,

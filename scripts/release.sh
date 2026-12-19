@@ -111,10 +111,10 @@ if ! $SKIP_BUILD; then
         info "Building for ${target}..."
 
         if $DRY_RUN; then
-            echo "  [dry-run] cargo zigbuild --release --target ${target}"
+            echo "  [dry-run] cargo zigbuild --release --features man --target ${target}"
         else
             # Use cargo-zigbuild for cross-compilation
-            STOUT_GEN_MAN=1 cargo zigbuild --release --target "$target"
+            cargo zigbuild --release --features man --target "$target"
         fi
 
         # Create tarball
@@ -127,9 +127,10 @@ if ! $SKIP_BUILD; then
             # Create temp dir for packaging
             TEMP_DIR=$(mktemp -d)
             cp "$BINARY_PATH" "$TEMP_DIR/stout"
+            "$BINARY_PATH" man --out "$TEMP_DIR/man"
 
             # Create tarball
-            tar -czvf "$DIST_DIR/${ARTIFACT_NAME}.tar.gz" -C "$TEMP_DIR" stout
+            tar -czvf "$DIST_DIR/${ARTIFACT_NAME}.tar.gz" -C "$TEMP_DIR" stout man
 
             # Create checksum
             cd "$DIST_DIR"

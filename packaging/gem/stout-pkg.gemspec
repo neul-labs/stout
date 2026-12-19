@@ -18,6 +18,8 @@ Gem::Specification.new do |spec|
   spec.metadata["bug_tracker_uri"] = "https://github.com/neul-labs/stout/issues"
 
   spec.files = Dir["lib/**/*", "exe/*", "README.md", "LICENSE"]
+  spec.files = Dir["lib/**/*", "exe/*", "README.md", "LICENSE"]
+
   spec.bindir = "exe"
   spec.executables = ["stout"]
   spec.require_paths = ["lib"]

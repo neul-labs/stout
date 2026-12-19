@@ -1,5 +1,6 @@
 //! Tap command for managing custom formula repositories
 
+use super::CliContext;
 use anyhow::{bail, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
@@ -9,6 +10,10 @@ use stout_state::{Paths, Tap, TapManager};
 pub struct Args {
     #[command(subcommand)]
     pub command: Option<TapCommand>,
+
+    /// Tap to add (shorthand for `tap add <TAP>`)
+    #[arg(value_name = "TAP")]
+    pub name: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -34,24 +39,20 @@ pub enum TapCommand {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
-    let mut tap_manager = TapManager::load(&paths)?;
+    let CliContext { paths, .. } = CliContext::load()?;
 
     match args.command {
-        Some(TapCommand::Add { name, url }) => {
-            add_tap(&mut tap_manager, &paths, &name, url.as_deref()).await
-        }
-        Some(TapCommand::Remove { name }) => remove_tap(&mut tap_manager, &paths, &name),
-        Some(TapCommand::List) | None => list_taps(&tap_manager),
+        Some(TapCommand::Add { name, url }) => add_tap(&paths, &name, url.as_deref()).await,
+        Some(TapCommand::Remove { name }) => remove_tap(&paths, &name),
+        Some(TapCommand::List) | None => match args.name {
+            // `stout tap <user/repo>` is shorthand for `stout tap add <user/repo>`.
+            Some(name) => add_tap(&paths, &name, None).await,
+            None => list_taps(&TapManager::load(&paths)?),
+        },
     }
 }
 
-async fn add_tap(
-    manager: &mut TapManager,
-    paths: &Paths,
-    name: &str,
-    custom_url: Option<&str>,
-) -> Result<()> {
+async fn add_tap(paths: &Paths, name: &str, custom_url: Option<&str>) -> Result<()> {
     let (tap_name, url) = if let Some(url) = custom_url {
         (name.to_string(), url.to_string())
     } else if name.contains('/') && !name.contains("://") {
@@ -79,16 +80,18 @@ async fn add_tap(
         bail!("Invalid tap format. Use 'user/repo' or provide a URL with --url");
     };
 
-    // Check if already added
-    if manager.get(&tap_name).is_some() {
-        println!("{} Tap '{}' is already added", style("•").dim(), tap_name);
+    // Read-only check against the current file so an existing tap is reported
+    // without doing any (slow) network work.
+    if TapManager::load(paths)?.contains(&tap_name) {
+        crate::outln!("{} Tap '{}' is already added", style("•").dim(), tap_name);
         return Ok(());
     }
 
     // Verify the tap exists by checking the GitHub repository
-    println!("{}...", style(format!("Adding tap {}", tap_name)).cyan());
+    crate::outln!("{}...", style(format!("Adding tap {}", tap_name)).cyan());
 
-    let client = reqwest::Client::builder()
+    stout_util::install_crypto_provider();
+    let client = stout_util::client_builder()?
         .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
         .build()?;
 
@@ -114,12 +117,24 @@ async fn add_tap(
                 pinned: false,
             };
 
-            manager.add(tap);
-            manager.save(paths)?;
+            // Apply under the state lock. `false` means a concurrent run added
+            // the same tap while the repository was being verified.
+            let (_, added) = TapManager::update_with_async(paths, |manager| {
+                if manager.contains(&tap_name) {
+                    return Ok(false);
+                }
+                manager.add(tap.clone());
+                Ok(true)
+            })
+            .await?;
+            if !added {
+                crate::outln!("{} Tap '{}' is already added", style("•").dim(), tap_name);
+                return Ok(());
+            }
 
-            println!("\n{} Added tap '{}'", style("✓").green(), tap_name);
-            println!("  {}: {}", style("URL").dim(), url);
-            println!(
+            crate::outln!("\n{} Added tap '{}'", style("✓").green(), tap_name);
+            crate::outln!("  {}: {}", style("URL").dim(), url);
+            crate::outln!(
                 "\n{}",
                 style("Run 'stout update' to sync the new tap").dim()
             );
@@ -140,8 +155,8 @@ async fn add_tap(
     Ok(())
 }
 
-fn remove_tap(manager: &mut TapManager, paths: &Paths, name: &str) -> Result<()> {
-    if manager.get(name).is_none() {
+fn remove_tap(paths: &Paths, name: &str) -> Result<()> {
+    if TapManager::load(paths)?.get(name).is_none() {
         bail!("Tap '{}' is not installed", name);
     }
 
@@ -150,10 +165,17 @@ fn remove_tap(manager: &mut TapManager, paths: &Paths, name: &str) -> Result<()>
         bail!("Cannot remove the core tap");
     }
 
-    manager.remove(name);
-    manager.save(paths)?;
+    // Re-load under the lock so a tap added concurrently is not dropped.
+    let (_, removed) = TapManager::update_with(paths, |manager| {
+        let existed = manager.contains(name);
+        manager.remove(name);
+        Ok(existed)
+    })?;
+    if !removed {
+        bail!("Tap '{}' is not installed", name);
+    }
 
-    println!("{} Removed tap '{}'", style("✓").green(), name);
+    crate::outln!("{} Removed tap '{}'", style("✓").green(), name);
 
     Ok(())
 }
@@ -162,12 +184,12 @@ fn list_taps(manager: &TapManager) -> Result<()> {
     let taps = manager.list();
 
     if taps.is_empty() {
-        println!("\n{}", style("No taps configured.").dim());
-        println!("{}", style("Run 'stout tap add <name>' to add a tap").dim());
+        crate::outln!("\n{}", style("No taps configured.").dim());
+        crate::outln!("{}", style("Run 'stout tap add <name>' to add a tap").dim());
         return Ok(());
     }
 
-    println!("\n{}:\n", style("Installed taps").cyan());
+    crate::outln!("\n{}:\n", style("Installed taps").cyan());
 
     for tap in taps {
         let pinned = if tap.pinned {
@@ -176,10 +198,10 @@ fn list_taps(manager: &TapManager) -> Result<()> {
             String::new()
         };
 
-        println!("  {} {}{}", style("•").green(), tap.name, pinned);
-        println!("    {}", style(&tap.url).dim());
+        crate::outln!("  {} {}{}", style("•").green(), tap.name, pinned);
+        crate::outln!("    {}", style(&tap.url).dim());
     }
 
-    println!();
+    crate::outln!();
     Ok(())
 }

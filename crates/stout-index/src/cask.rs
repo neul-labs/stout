@@ -105,7 +105,6 @@ pub struct CaskArtifact {
 pub struct ContainerSpec {
     #[serde(rename = "type")]
     pub container_type: Option<String>,
-    pub nested: Option<String>,
 }
 
 /// URL specification for architecture-specific downloads
@@ -138,7 +137,104 @@ pub enum MacOsRequirement {
     ComparisonList(std::collections::HashMap<String, Vec<String>>),
 }
 
+impl MacOsRequirement {
+    /// Whether this requirement places no version constraint at all.
+    ///
+    /// Homebrew emits `depends_on macos: {}` for casks that are simply
+    /// macOS-only; that must not be treated as an unsatisfiable requirement.
+    pub fn is_unconstrained(&self) -> bool {
+        match self {
+            Self::Version(v) => v.trim().is_empty(),
+            Self::Versions(v) => v.iter().all(|s| s.trim().is_empty()),
+            Self::Comparison { op, version } => op.trim().is_empty() || version.trim().is_empty(),
+            Self::ComparisonList(map) => map
+                .iter()
+                .all(|(op, versions)| op.trim().is_empty() || versions.is_empty()),
+        }
+    }
+
+    /// Whether a machine running `current` satisfies this requirement.
+    ///
+    /// Mirrors Homebrew's Cask DSL semantics: a bare version/codename is a
+    /// minimum, a list is an exact set of supported versions, and comparison
+    /// operators are evaluated against the current version.
+    pub fn satisfied_by(&self, current: (u32, u32)) -> bool {
+        use stout_util::parse_macos_version;
+
+        let current = comparable_macos_version(current);
+
+        match self {
+            Self::Version(v) => parse_macos_version(v).is_none_or(|min| current >= min),
+            Self::Versions(list) => {
+                let versions: Vec<_> = list.iter().filter_map(|v| parse_macos_version(v)).collect();
+                versions.is_empty() || versions.contains(&current)
+            }
+            Self::Comparison { op, version } => {
+                parse_macos_version(version).is_none_or(|v| compare_macos(current, v, op))
+            }
+            Self::ComparisonList(map) => map.iter().all(|(op, versions)| {
+                let versions: Vec<_> = versions
+                    .iter()
+                    .filter_map(|v| parse_macos_version(v))
+                    .collect();
+                versions.is_empty() || versions.iter().any(|v| compare_macos(current, *v, op))
+            }),
+        }
+    }
+}
+
+/// Normalise a macOS version for requirement comparisons.
+///
+/// Homebrew compares requirements against `MacOS.version`, which strips the
+/// minor/patch components from Big Sur (11) onward. A cask listing
+/// `:golden_gate` therefore matches any 27.x machine, not just 27.0. Keep the
+/// minor for 10.x, where it is part of the release (10.15 is Catalina).
+fn comparable_macos_version(current: (u32, u32)) -> (u32, u32) {
+    if current.0 >= 11 {
+        (current.0, 0)
+    } else {
+        current
+    }
+}
+
+fn compare_macos(current: (u32, u32), required: (u32, u32), op: &str) -> bool {
+    match op.trim() {
+        ">=" => current >= required,
+        ">" => current > required,
+        "<=" => current <= required,
+        "<" => current < required,
+        "==" | "=" => current == required,
+        "!=" => current != required,
+        // Unknown operators are treated as unsatisfied rather than silently
+        // allowing an install the cask author did not permit.
+        _ => false,
+    }
+}
+
+impl std::fmt::Display for MacOsRequirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Version(v) => write!(f, ">= {v}"),
+            Self::Versions(v) => write!(f, "one of {}", v.join(", ")),
+            Self::Comparison { op, version } => write!(f, "{op} {version}"),
+            Self::ComparisonList(map) => {
+                let parts: Vec<String> = map
+                    .iter()
+                    .map(|(op, versions)| format!("{op} {}", versions.join(" or ")))
+                    .collect();
+                write!(f, "{}", parts.join(", "))
+            }
+        }
+    }
+}
+
 impl Cask {
+    /// Architecture key used by [`url_specs`](Self::url_specs) and
+    /// [`download_url`](Self::download_url).
+    fn current_arch() -> &'static str {
+        stout_util::Arch::current().as_index()
+    }
+
     /// Get the display name (first name or token)
     pub fn display_name(&self) -> &str {
         self.name.first().map(|s| s.as_str()).unwrap_or(&self.token)
@@ -168,17 +264,25 @@ impl Cask {
     /// Get the download URL for the current architecture
     pub fn download_url(&self) -> Option<&str> {
         // Check architecture-specific URLs first
-        let arch = if cfg!(target_arch = "aarch64") {
-            "arm64"
-        } else {
-            "intel"
-        };
-
-        if let Some(spec) = self.url_specs.get(arch) {
+        if let Some(spec) = self.url_specs.get(Self::current_arch()) {
             return Some(&spec.url);
         }
 
         self.url.as_deref()
+    }
+
+    /// Get the SHA256 for the artifact selected by [`download_url`](Self::download_url).
+    ///
+    /// The top-level `sha256` is parsed for the index builder's architecture,
+    /// which may differ from the client's. When the current architecture has a
+    /// URL spec, its checksum is the one that matches the URL we will download.
+    pub fn download_sha256(&self) -> Option<&str> {
+        if let Some(spec) = self.url_specs.get(Self::current_arch()) {
+            if let Some(hash) = &spec.sha256 {
+                return Some(hash);
+            }
+        }
+        self.sha256.as_str()
     }
 
     /// Get formula dependencies
@@ -189,5 +293,67 @@ impl Cask {
     /// Get cask dependencies
     pub fn cask_deps(&self) -> &[String] {
         &self.depends_on.cask
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cask(url_specs: HashMap<String, UrlSpec>, sha256: CaskSha256) -> Cask {
+        Cask {
+            token: "test".to_string(),
+            name: Vec::new(),
+            version: "1.0".to_string(),
+            desc: None,
+            homepage: None,
+            tap: String::new(),
+            url: Some("https://example.com/generic.dmg".to_string()),
+            sha256,
+            artifacts: Vec::new(),
+            depends_on: CaskDependsOn::default(),
+            caveats: None,
+            auto_updates: false,
+            deprecated: false,
+            disabled: false,
+            container: None,
+            url_specs,
+        }
+    }
+
+    #[test]
+    fn download_sha256_matches_the_selected_architecture() {
+        let mut url_specs = HashMap::new();
+        url_specs.insert(
+            Cask::current_arch().to_string(),
+            UrlSpec {
+                url: "https://example.com/current.dmg".to_string(),
+                sha256: Some("current-hash".to_string()),
+            },
+        );
+        // A spec for the other architecture must never be used.
+        let other = if Cask::current_arch() == "arm64" {
+            "intel"
+        } else {
+            "arm64"
+        };
+        url_specs.insert(
+            other.to_string(),
+            UrlSpec {
+                url: "https://example.com/other.dmg".to_string(),
+                sha256: Some("other-hash".to_string()),
+            },
+        );
+
+        let cask = cask(url_specs, CaskSha256::Hash("generic-hash".to_string()));
+        assert_eq!(cask.download_url(), Some("https://example.com/current.dmg"));
+        assert_eq!(cask.download_sha256(), Some("current-hash"));
+    }
+
+    #[test]
+    fn download_sha256_falls_back_to_the_top_level_hash() {
+        let cask = cask(HashMap::new(), CaskSha256::Hash("generic-hash".to_string()));
+        assert_eq!(cask.download_url(), Some("https://example.com/generic.dmg"));
+        assert_eq!(cask.download_sha256(), Some("generic-hash"));
     }
 }

@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/stout-index",
     "crates/stout-resolve",
@@ -10,6 +10,7 @@ members = [
     "crates/stout-bundle",
     "crates/stout-audit",
     "crates/stout-mirror",
+    "crates/stout-util",
 ]
 
 [workspace.package]
@@ -17,7 +18,7 @@ version = "0.3.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/neul-labs/stout"
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 # Internal crates
@@ -30,6 +31,7 @@ stout-cask = { version = "0.3.0", path = "crates/stout-cask" }
 stout-bundle = { version = "0.3.0", path = "crates/stout-bundle" }
 stout-audit = { version = "0.3.0", path = "crates/stout-audit" }
 stout-mirror = { version = "0.3.0", path = "crates/stout-mirror" }
+stout-util = { version = "0.3.0", path = "crates/stout-util" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -49,10 +51,11 @@ toml = "1"
 rusqlite = { version = "0.40", features = ["bundled", "backup"] }
 
 # HTTP
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "gzip", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "gzip", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # Compression
-zstd = "0.13"
+zstd = "0.14"
 flate2 = "1"
 
 # Archive
@@ -60,20 +63,18 @@ tar = "0.4"
 
 # Crypto
 sha2 = "0.11"
-ed25519-dalek = { version = "2", features = ["std", "rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 hex = "0.4"
 
 # Terminal UI
 indicatif = "0.18"
 console = "0.16"
-dialoguer = "0.12"
 
 # Formatting
 humansize = "2"
-humantime = "2"
 
 # Paths
-dirs = "6"
+dirs = "7"
 
 # Error handling
 thiserror = "2"
@@ -84,12 +85,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Misc
-once_cell = "1"
-strsim = "0.11"  # Fuzzy matching for "did you mean?"
+tempfile = "3"
 num_cpus = "1.17"
 memchr = "2"
 rayon = "1"
 jiff = "0.2"
+libc = "0.2"
 
 [package]
 name = "stout"
@@ -109,6 +110,13 @@ readme = "README.md"
 name = "stout"
 path = "src/main.rs"
 
+[features]
+default = []
+# Enable `stout mirror serve` (pulls in axum/tower-http).
+serve = ["stout-mirror/serve"]
+# Enable `stout man` (pulls in clap_mangen); used by packaging.
+man = ["dep:clap_mangen"]
+
 [dependencies]
 stout-index.workspace = true
 stout-resolve.workspace = true
@@ -119,35 +127,38 @@ stout-cask.workspace = true
 stout-bundle.workspace = true
 stout-audit.workspace = true
 stout-mirror.workspace = true
+stout-util.workspace = true
 
 tokio.workspace = true
 futures-util.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
+clap_mangen = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 
 indicatif.workspace = true
 console.workspace = true
-dialoguer.workspace = true
 
 anyhow.workspace = true
 tracing.workspace = true
-jiff.workspace = true
 humansize.workspace = true
 tracing-subscriber.workspace = true
-flate2.workspace = true
-tar.workspace = true
 sha2.workspace = true
 hex.workspace = true
+zstd.workspace = true
+flate2.workspace = true
+tar.workspace = true
 walkdir = "2"
 rayon.workspace = true
 dirs.workspace = true
 
-[build-dependencies]
-clap = { version = "4", features = ["derive", "env"] }
-clap_mangen = { version = "0.3", features = ["env"] }
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [profile.release]
 lto = true
@@ -170,7 +181,7 @@ assets = [
     ["target/release/stout", "usr/bin/", "755"],
     ["README.md", "usr/share/doc/stout/", "644"],
     ["LICENSE", "usr/share/doc/stout/", "644"],
-    ["target/release/build/stout-*/out/man/stout.1", "usr/share/man/man1/", "644"],
+    ["man/stout.1", "usr/share/man/man1/", "644"],
     ["target/completions/stout.bash", "usr/share/bash-completion/completions/stout", "644"],
     ["target/completions/stout.fish", "usr/share/fish/vendor_completions.d/stout.fish", "644"],
     ["target/completions/_stout", "usr/share/zsh/vendor-completions/_stout", "644"],

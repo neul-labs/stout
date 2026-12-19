@@ -1,338 +1,212 @@
 //! Version comparison utilities for vulnerability matching
 
+pub use stout_state::{compare_bare_versions, compare_versions};
+
 /// Check if an installed version is affected by a vulnerability
 ///
-/// Returns true if the installed version is potentially affected.
-/// Uses conservative matching when version ranges are ambiguous.
+/// Returns true if the installed version is potentially affected. Uses
+/// conservative (fail-closed) matching: when a range is unrecognised or
+/// ambiguous, the package is treated as affected so a vulnerability is never
+/// silently hidden.
 pub fn version_affected(
     installed: &str,
     affected_range: Option<&str>,
     fixed_version: Option<&str>,
 ) -> bool {
-    // If we have a fixed version, check if installed is less than fixed
+    let mut had_signal = false;
+    let mut affected = false;
+
+    // If we have an affected range, parse and check it.
+    if let Some(range) = affected_range {
+        if !range.trim().is_empty() {
+            had_signal = true;
+            if version_in_range(installed, range) {
+                affected = true;
+            }
+        }
+    }
+
+    // A fixed version is an independent (OR) signal. It is deliberately not
+    // given precedence over the range: advisories that fix multiple branches
+    // store a single `fixed_version`, and short-circuiting on it would hide the
+    // other affected branch.
     if let Some(fixed) = fixed_version {
         if !fixed.is_empty() {
-            return compare_versions(installed, fixed) == std::cmp::Ordering::Less;
-        }
-    }
-
-    // If we have an affected range, parse and check
-    if let Some(range) = affected_range {
-        return version_in_range(installed, range);
-    }
-
-    // If no version info available, conservatively assume affected
-    true
-}
-
-/// Compare two version strings
-///
-/// Returns Ordering::Less if v1 < v2, Equal if v1 == v2, Greater if v1 > v2
-///
-/// Handles Homebrew revision syntax: `1.24.4_1` means version 1.24.4, revision 1.
-pub fn compare_versions(v1: &str, v2: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-
-    // Extract revisions first
-    let (base1, rev1) = split_revision(v1);
-    let (base2, rev2) = split_revision(v2);
-
-    // Parse and compare base versions
-    let parts1 = parse_version(&base1);
-    let parts2 = parse_version(&base2);
-
-    for (p1, p2) in parts1.iter().zip(parts2.iter()) {
-        match p1.cmp(p2) {
-            Ordering::Equal => continue,
-            other => return other,
-        }
-    }
-
-    // Handle remaining parts after common prefix
-    if parts1.len() != parts2.len() {
-        let (longer, shorter_len, is_v1_longer) = if parts1.len() > parts2.len() {
-            (&parts1, parts2.len(), true)
-        } else {
-            (&parts2, parts1.len(), false)
-        };
-
-        // Check if the extra parts start with a pre-release
-        if let Some(first_extra) = longer.get(shorter_len) {
-            if matches!(first_extra, VersionPart::PreRelease(_)) {
-                return if is_v1_longer {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                };
-            }
-        }
-
-        return if is_v1_longer {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-
-    // Base versions are equal - compare revisions
-    rev1.cmp(&rev2)
-}
-
-/// Split a version string into (base_version, revision)
-///
-/// Homebrew uses `_N` suffix for revisions (e.g., `1.24.4_1` = version 1.24.4, revision 1).
-/// If no revision suffix, returns (version, 0).
-fn split_revision(v: &str) -> (String, u64) {
-    // Remove common prefixes
-    let v = v.trim_start_matches('v').trim_start_matches('V');
-
-    // Look for revision suffix: _N where N is purely numeric
-    if let Some(underscore_pos) = v.rfind('_') {
-        let base = &v[..underscore_pos];
-        let suffix = &v[underscore_pos + 1..];
-        if let Ok(rev) = suffix.parse::<u64>() {
-            return (base.to_string(), rev);
-        }
-    }
-
-    (v.to_string(), 0)
-}
-
-/// Parse a version string (without revision) into comparable parts
-fn parse_version(v: &str) -> Vec<VersionPart> {
-    let mut parts = Vec::new();
-
-    // Split on common separators
-    for segment in v.split(['.', '-', '_']) {
-        if segment.is_empty() {
-            continue;
-        }
-
-        // Try to parse as number first
-        if let Ok(num) = segment.parse::<u64>() {
-            parts.push(VersionPart::Number(num));
-        } else {
-            // Check for pre-release indicators
-            let lower = segment.to_lowercase();
-            if let Some((kind, num)) = parse_pre_release(&lower) {
-                parts.push(VersionPart::PreRelease(kind));
-                if let Some(num) = num {
-                    parts.push(VersionPart::Number(num));
-                }
-            } else if lower == "dev" || lower == "snapshot" {
-                parts.push(VersionPart::PreRelease(PreRelease::Dev));
-            } else {
-                parts.push(VersionPart::String(segment.to_string()));
+            had_signal = true;
+            if compare_versions(installed, fixed) == std::cmp::Ordering::Less {
+                affected = true;
             }
         }
     }
 
-    parts
-}
-
-/// Recognise a pre-release segment such as `alpha`, `beta2`, `rc10` or `b1`.
-///
-/// Returns the pre-release kind and its number, if the segment has one.
-/// The long forms (`alpha`, `beta`, `rc`, `pre`) match as a prefix, as before;
-/// a number right after them is kept (`rc1 < rc2 < rc10`). The single-letter
-/// forms (`a`, `b`) only match when the rest of the segment is empty or numeric,
-/// so words like `build`, `armv7` or a git hash such as `a1b2c3` are not
-/// mistaken for pre-releases.
-fn parse_pre_release(lower: &str) -> Option<(PreRelease, Option<u64>)> {
-    const LONG: [(&str, PreRelease); 4] = [
-        ("alpha", PreRelease::Alpha),
-        ("beta", PreRelease::Beta),
-        ("rc", PreRelease::RC),
-        ("pre", PreRelease::RC),
-    ];
-    const SHORT: [(&str, PreRelease); 2] = [("a", PreRelease::Alpha), ("b", PreRelease::Beta)];
-
-    for (prefix, kind) in LONG {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            return Some((kind, rest.parse::<u64>().ok()));
-        }
+    // If no version info was available at all, conservatively assume affected.
+    if !had_signal {
+        return true;
     }
 
-    for (prefix, kind) in SHORT {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            if rest.is_empty() {
-                return Some((kind, None));
-            }
-            if rest.bytes().all(|b| b.is_ascii_digit()) {
-                return Some((kind, rest.parse::<u64>().ok()));
-            }
-        }
-    }
-
-    None
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum VersionPart {
-    Number(u64),
-    PreRelease(PreRelease),
-    String(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum PreRelease {
-    Dev,   // dev, snapshot (lowest)
-    Alpha, // alpha, a
-    Beta,  // beta, b
-    RC,    // rc, pre
-}
-
-impl PartialOrd for VersionPart {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for VersionPart {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        use VersionPart::*;
-
-        match (self, other) {
-            (Number(a), Number(b)) => a.cmp(b),
-            (PreRelease(a), PreRelease(b)) => a.cmp(b),
-            (String(a), String(b)) => a.cmp(b),
-
-            // Numbers are greater than pre-releases
-            (Number(_), PreRelease(_)) => Ordering::Greater,
-            (PreRelease(_), Number(_)) => Ordering::Less,
-
-            // Strings are compared with numbers lexicographically
-            (Number(n), String(s)) => n.to_string().cmp(s),
-            (String(s), Number(n)) => s.cmp(&n.to_string()),
-
-            // Pre-releases are less than strings
-            (PreRelease(_), String(_)) => Ordering::Less,
-            (String(_), PreRelease(_)) => Ordering::Greater,
-        }
-    }
+    affected
 }
 
 /// Check if a version is in a given range expression
 fn version_in_range(version: &str, range: &str) -> bool {
-    // Handle common range formats:
-    // - ">=1.0, <2.0"
-    // - ">=1.0; <2.0"
-    // - "1.0, 1.1, 1.2" (explicit versions)
-    // - ">= 1.0"
-    // - "< 2.0"
-    // - "<= 1.5"
-
-    let constraints: Vec<&str> = range
-        .split([',', ';'])
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let constraints = split_constraints(range);
 
     if constraints.is_empty() {
         return true; // No constraints means affected
     }
 
-    // Check if it looks like explicit versions (no operators)
     let has_operators = constraints.iter().any(|c| {
-        c.starts_with(">=") || c.starts_with("<=") || c.starts_with('>') || c.starts_with('<')
+        c.starts_with(">=")
+            || c.starts_with("<=")
+            || c.starts_with('>')
+            || c.starts_with('<')
+            || c.starts_with('=')
+            || c.starts_with("~>")
+            || c.starts_with('^')
+            || c.starts_with("!=")
+            || c.contains('*')
+            || c.contains('!')
+            || c.contains('~')
+            || c.contains('^')
     });
 
+    // A bare list of versions (`"1.0, 1.1, 1.2"`) means "any of these".
     if !has_operators {
-        // Explicit version list - check if our version matches any
         return constraints
             .iter()
-            .any(|c| compare_versions(version, c) == std::cmp::Ordering::Equal);
+            .any(|c| compare_bare_versions(version, c) == std::cmp::Ordering::Equal);
     }
 
-    // Range constraints - all must be satisfied
-    for constraint in constraints {
-        let constraint = constraint.trim();
+    for constraint in &constraints {
+        let c = constraint.as_str();
 
-        if let Some(v) = constraint.strip_prefix(">=") {
-            let v = v.trim();
-            if compare_versions(version, v) == std::cmp::Ordering::Less {
-                return false;
-            }
-        } else if let Some(v) = constraint.strip_prefix("<=") {
-            let v = v.trim();
-            if compare_versions(version, v) == std::cmp::Ordering::Greater {
-                return false;
-            }
-        } else if let Some(v) = constraint.strip_prefix('>') {
-            let v = v.trim();
-            if compare_versions(version, v) != std::cmp::Ordering::Greater {
-                return false;
-            }
-        } else if let Some(v) = constraint.strip_prefix('<') {
-            let v = v.trim();
-            if compare_versions(version, v) != std::cmp::Ordering::Less {
-                return false;
-            }
+        let satisfied = if let Some(v) = c.strip_prefix(">=") {
+            compare_versions(version, v.trim()) != std::cmp::Ordering::Less
+        } else if let Some(v) = c.strip_prefix("<=") {
+            compare_versions(version, v.trim()) != std::cmp::Ordering::Greater
+        } else if let Some(v) = c.strip_prefix('>') {
+            compare_versions(version, v.trim()) == std::cmp::Ordering::Greater
+        } else if let Some(v) = c.strip_prefix('<') {
+            compare_versions(version, v.trim()) == std::cmp::Ordering::Less
+        } else if let Some(v) = c.strip_prefix("~>") {
+            version_satisfies_pessimistic(version, v.trim())
+        } else if let Some(v) = c.strip_prefix('^') {
+            version_satisfies_caret(version, v.trim())
+        } else if let Some(v) = c.strip_prefix('=') {
+            compare_bare_versions(version, v.trim()) == std::cmp::Ordering::Equal
+        } else if c.contains('*') || c.contains('!') || c.contains('~') || c.contains('^') {
+            // Unrecognised operator or glob: fail closed by reporting the
+            // version as affected rather than risk hiding a vulnerability.
+            return true;
+        } else {
+            // A bare version is an exact match, including rebuilds of it.
+            compare_bare_versions(version, c) == std::cmp::Ordering::Equal
+        };
+
+        if !satisfied {
+            return false;
         }
     }
 
     true
 }
 
+/// Split a range expression into individual constraints.
+///
+/// Constraints may be separated by commas, semicolons, or whitespace
+/// (`">=1.0 <2.0"`). When an operator is separated from its version by
+/// whitespace (`">= 1.0"`), the two tokens are rejoined.
+fn split_constraints(range: &str) -> Vec<String> {
+    fn is_operator(word: &str) -> bool {
+        matches!(word, ">=" | "<=" | ">" | "<" | "=" | "~>" | "^" | "!=")
+    }
+
+    let mut constraints = Vec::new();
+    for chunk in range.split([',', ';']) {
+        let mut pending_op: Option<&str> = None;
+        for word in chunk.split_whitespace() {
+            if is_operator(word) {
+                if let Some(op) = pending_op.replace(word) {
+                    // Two operators in a row: keep the dangling one so the
+                    // evaluator treats it as unrecognised and fails closed.
+                    constraints.push(op.to_string());
+                }
+            } else if let Some(op) = pending_op.take() {
+                constraints.push(format!("{op}{word}"));
+            } else {
+                constraints.push(word.to_string());
+            }
+        }
+        if let Some(op) = pending_op {
+            constraints.push(op.to_string());
+        }
+    }
+    constraints
+}
+
+/// Parse the numeric components of a version, ignoring any suffix such as
+/// `-alpha` or `_1`. Returns `None` if the version does not start numerically.
+fn numeric_components(version: &str) -> Option<Vec<u64>> {
+    let mut components = Vec::new();
+    for part in version.split('.') {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            if components.is_empty() {
+                return None;
+            }
+            break;
+        }
+        components.push(digits.parse().ok()?);
+    }
+    if components.is_empty() {
+        None
+    } else {
+        Some(components)
+    }
+}
+
+/// Upper bound for a pessimistic (`~>`) constraint, following RubyGems
+/// semantics: increment the second-to-last numeric component and drop the
+/// rest. `~> 1.2.3` means `>= 1.2.3, < 1.3`; `~> 1.2` means `>= 1.2, < 2`.
+fn pessimistic_upper(version: &str) -> Option<String> {
+    let mut nums = numeric_components(version)?;
+    let index = if nums.len() == 1 { 0 } else { nums.len() - 2 };
+    nums[index] = nums[index].checked_add(1)?;
+    nums.truncate(index + 1);
+    Some(
+        nums.iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("."),
+    )
+}
+
+/// Upper bound for a caret (`^`) constraint: the next major release.
+fn caret_upper(version: &str) -> Option<String> {
+    let mut nums = numeric_components(version)?;
+    nums[0] = nums[0].checked_add(1)?;
+    Some(nums[0].to_string())
+}
+
+fn version_satisfies_pessimistic(version: &str, spec: &str) -> bool {
+    let lower_ok = compare_versions(version, spec) != std::cmp::Ordering::Less;
+    match pessimistic_upper(spec) {
+        Some(upper) => lower_ok && compare_versions(version, &upper) == std::cmp::Ordering::Less,
+        None => true,
+    }
+}
+
+fn version_satisfies_caret(version: &str, spec: &str) -> bool {
+    let lower_ok = compare_versions(version, spec) != std::cmp::Ordering::Less;
+    match caret_upper(spec) {
+        Some(upper) => lower_ok && compare_versions(version, &upper) == std::cmp::Ordering::Less,
+        None => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_compare_versions() {
-        use std::cmp::Ordering::*;
-
-        assert_eq!(compare_versions("1.0", "2.0"), Less);
-        assert_eq!(compare_versions("2.0", "1.0"), Greater);
-        assert_eq!(compare_versions("1.0", "1.0"), Equal);
-
-        assert_eq!(compare_versions("1.0.0", "1.0.1"), Less);
-        assert_eq!(compare_versions("1.0.10", "1.0.2"), Greater);
-        assert_eq!(compare_versions("1.0", "1.0.0"), Less);
-
-        assert_eq!(compare_versions("1.0-alpha", "1.0"), Less);
-        assert_eq!(compare_versions("1.0-beta", "1.0-alpha"), Greater);
-        assert_eq!(compare_versions("1.0-rc1", "1.0-beta"), Greater);
-
-        assert_eq!(compare_versions("v1.0", "1.0"), Equal);
-    }
-
-    #[test]
-    fn test_pre_release_numbers() {
-        use std::cmp::Ordering::*;
-
-        assert_eq!(compare_versions("1.0-rc1", "1.0-rc2"), Less);
-        assert_eq!(compare_versions("1.0-rc2", "1.0-rc10"), Less);
-        assert_eq!(compare_versions("2.0-beta2", "2.0-beta10"), Less);
-        assert_eq!(compare_versions("2.0-b1", "2.0-b2"), Less);
-        assert_eq!(compare_versions("1.0-alpha1", "1.0-alpha2"), Less);
-        assert_eq!(compare_versions("1.0-a1", "1.0-a2"), Less);
-        assert_eq!(compare_versions("1.0-pre1", "1.0-pre2"), Less);
-        assert_eq!(compare_versions("1.0-rc2", "1.0-rc2"), Equal);
-
-        assert_eq!(compare_versions("1.0-alpha", "1.0-beta1"), Less);
-        assert_eq!(compare_versions("1.0-beta10", "1.0-rc1"), Less);
-        assert_eq!(compare_versions("1.0-rc10", "1.0"), Less);
-    }
-
-    #[test]
-    fn test_words_are_not_pre_releases() {
-        use std::cmp::Ordering::*;
-
-        // "build5" is not "beta 5": it must not sort below the plain release.
-        assert_eq!(compare_versions("1.0-build5", "1.0"), Greater);
-        assert_eq!(compare_versions("1.0-build5", "1.0-beta1"), Greater);
-        assert_eq!(compare_versions("1.0-armv7", "1.0"), Greater);
-        // A git short hash starting with "a" is not an alpha.
-        assert_eq!(compare_versions("1.0-a1b2c3", "1.0"), Greater);
-
-        assert_eq!(parse_pre_release("build"), None);
-        assert_eq!(parse_pre_release("a1b2c3"), None);
-        assert_eq!(parse_pre_release("a"), Some((PreRelease::Alpha, None)));
-        assert_eq!(parse_pre_release("b2"), Some((PreRelease::Beta, Some(2))));
-        assert_eq!(parse_pre_release("rc10"), Some((PreRelease::RC, Some(10))));
-    }
 
     #[test]
     fn test_version_in_range() {
@@ -343,6 +217,90 @@ mod tests {
         assert!(version_in_range("1.0", "1.0, 1.1, 1.2"));
         assert!(version_in_range("1.2", "1.0, 1.1, 1.2"));
         assert!(!version_in_range("1.3", "1.0, 1.1, 1.2"));
+    }
+
+    #[test]
+    fn test_version_in_range_trailing_zero_equivalence() {
+        // A version that differs only by trailing zero components must be
+        // treated as equal, so `<=1.0` still matches `1.0.0` (no false
+        // negative).
+        assert!(version_in_range("1.0.0", "<=1.0"));
+        assert!(version_in_range("1.0", "<=1.0.0"));
+        assert!(version_in_range("2.0.0", ">=1.0.0, <3.0"));
+        assert!(!version_in_range("3.0.0", ">=1.0.0, <3.0"));
+        // Explicit equality lists honour the same equivalence.
+        assert!(version_in_range("1.0.0", "1.0, 1.1"));
+        assert!(version_in_range("1.0", "1.0.0, 1.1"));
+    }
+
+    #[test]
+    fn test_version_affected_trailing_zero_false_negative() {
+        // Regression: this used to report "not affected".
+        assert!(version_affected("1.0.0", Some("<=1.0"), None));
+    }
+
+    #[test]
+    fn test_version_in_range_matches_revision_suffixed_installs() {
+        // A rebuild of the affected release is still the affected release.
+        assert!(version_in_range("1.2.3_1", "1.2.3"));
+        assert!(version_in_range("1.2.3_1", "=1.2.3"));
+        assert!(version_in_range("1.2.3_2", "1.0, 1.2.3"));
+        assert!(version_affected("1.2.3_1", Some("1.2.3"), None));
+        // Different bases still do not match.
+        assert!(!version_in_range("1.2.4_1", "1.2.3"));
+    }
+
+    #[test]
+    fn test_version_in_range_fails_closed_on_unknown_operators() {
+        // Unrecognised constraint syntax must not report "not affected".
+        assert!(version_in_range("2.5", "!=2.5"));
+        assert!(version_in_range("1.0", "*"));
+        assert!(version_in_range("1.0", ">=1.0, !2.0"));
+    }
+
+    #[test]
+    fn test_version_in_range_space_separated() {
+        assert!(version_in_range("1.5", ">=1.0 <2.0"));
+        assert!(!version_in_range("0.5", ">=1.0 <2.0"));
+        assert!(!version_in_range("2.5", ">=1.0 <2.0"));
+        assert!(version_in_range("1.5", ">= 1.0, < 2.0"));
+        assert!(!version_in_range("2.5", ">= 1.0 < 2.0"));
+    }
+
+    #[test]
+    fn test_version_in_range_exact_operator() {
+        assert!(version_in_range("1.2.3", "=1.2.3"));
+        assert!(!version_in_range("1.2.4", "=1.2.3"));
+        assert!(version_in_range("1.2", "= 1.2.0"));
+    }
+
+    #[test]
+    fn test_version_in_range_pessimistic() {
+        assert!(version_in_range("1.2.3", "~> 1.2.3"));
+        assert!(version_in_range("1.2.9", "~> 1.2.3"));
+        assert!(!version_in_range("1.3.0", "~> 1.2.3"));
+        assert!(!version_in_range("1.2.2", "~> 1.2.3"));
+
+        assert!(version_in_range("1.2", "~> 1.2"));
+        assert!(version_in_range("1.9", "~> 1.2"));
+        assert!(!version_in_range("2.0", "~> 1.2"));
+    }
+
+    #[test]
+    fn test_version_in_range_caret() {
+        assert!(version_in_range("1.2.3", "^1.2.3"));
+        assert!(version_in_range("1.9.0", "^1.2.3"));
+        assert!(!version_in_range("2.0.0", "^1.2.3"));
+        assert!(!version_in_range("1.2.2", "^1.2.3"));
+    }
+
+    #[test]
+    fn test_version_affected_unions_range_and_fixed() {
+        // A version outside the range but below `fixed` is still reported
+        // affected (fail-closed) rather than hidden by fixed precedence.
+        assert!(version_affected("1.5", Some(">=2.0, <3.0"), Some("2.5")));
+        // Outside both signals -> not affected.
+        assert!(!version_affected("3.5", Some(">=1.0, <2.0"), Some("1.5")));
     }
 
     #[test]
@@ -357,29 +315,5 @@ mod tests {
 
         // Both specified - fixed takes precedence
         assert!(!version_affected("2.0", Some(">=1.0, <2.0"), Some("1.5")));
-    }
-
-    #[test]
-    fn test_homebrew_revisions() {
-        use std::cmp::Ordering::*;
-
-        // Same base version, different revisions
-        assert_eq!(compare_versions("1.24.4_1", "1.24.4"), Greater);
-        assert_eq!(compare_versions("1.24.4", "1.24.4_1"), Less);
-        assert_eq!(compare_versions("1.24.4_0", "1.24.4"), Equal);
-        assert_eq!(compare_versions("1.24.4", "1.24.4_0"), Equal);
-        assert_eq!(compare_versions("1.24.4_2", "1.24.4_1"), Greater);
-        assert_eq!(compare_versions("1.24.4_1", "1.24.4_2"), Less);
-        assert_eq!(compare_versions("1.24.4_1", "1.24.4_1"), Equal);
-
-        // Different base versions - revision doesn't override
-        assert_eq!(compare_versions("1.24.5", "1.24.4_1"), Greater);
-        assert_eq!(compare_versions("1.24.4_1", "1.24.5"), Less);
-        assert_eq!(compare_versions("1.24.4_99", "1.24.5"), Less);
-
-        // Complex version with revision
-        assert_eq!(compare_versions("1.9.2_1", "1.9.2"), Greater);
-        assert_eq!(compare_versions("1.20.1_5", "1.20.1"), Greater);
-        assert_eq!(compare_versions("25.8.1_1", "25.8.2"), Less);
     }
 }

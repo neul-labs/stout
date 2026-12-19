@@ -1,9 +1,10 @@
 //! Unpin command - allow packages to be upgraded again
 
+use super::CliContext;
 use anyhow::{bail, Result};
 use clap::Args as ClapArgs;
 use console::style;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::InstalledPackages;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -16,30 +17,27 @@ pub async fn run(args: Args) -> Result<()> {
         bail!("No formulas specified. Use 'stout pin' to see pinned packages.");
     }
 
-    let paths = Paths::default();
-    let mut installed = InstalledPackages::load(&paths)?;
+    let CliContext { paths, .. } = CliContext::load()?;
 
-    let mut unpinned_count = 0;
+    // Hold the state lock across the load/modify/save so a concurrent command
+    // cannot overwrite the new unpins with a stale snapshot.
+    InstalledPackages::update_async(&paths, |installed| {
+        for name in &args.formulas {
+            if !installed.is_installed(name) {
+                crate::errln!("{} {} is not installed", style("Warning:").yellow(), name);
+                continue;
+            }
 
-    for name in &args.formulas {
-        if !installed.is_installed(name) {
-            eprintln!("{} {} is not installed", style("Warning:").yellow(), name);
-            continue;
+            if !installed.is_pinned(name) {
+                crate::outln!("{} {} is not pinned", style("•").dim(), name);
+                continue;
+            }
+
+            installed.unpin(name);
+            crate::outln!("{} Unpinned {}", style("✓").green(), name);
         }
-
-        if !installed.is_pinned(name) {
-            println!("{} {} is not pinned", style("•").dim(), name);
-            continue;
-        }
-
-        installed.unpin(name);
-        unpinned_count += 1;
-        println!("{} Unpinned {}", style("✓").green(), name);
-    }
-
-    if unpinned_count > 0 {
-        installed.save(&paths)?;
-    }
+    })
+    .await?;
 
     Ok(())
 }

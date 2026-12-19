@@ -43,3 +43,6 @@ stout = "stout_pkg:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/stout_pkg"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/stout_pkg/fetch-binary.sh" = "stout_pkg/fetch-binary.sh"

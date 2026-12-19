@@ -1,18 +1,19 @@
 //! Link command - create symlinks for a package
 
+use super::CliContext;
 use anyhow::{bail, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_install::link_package;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::InstalledPackages;
 
 #[derive(ClapArgs)]
 pub struct Args {
     /// Formula to link
     pub formula: String,
 
-    /// Overwrite existing files and symlinks
-    #[arg(long)]
+    /// Overwrite existing files and symlinks (also `--force`)
+    #[arg(long, short = 'f', alias = "force")]
     pub overwrite: bool,
 
     /// Only show what would be linked without actually linking
@@ -21,28 +22,29 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     let installed = InstalledPackages::load(&paths)?;
 
     let pkg = installed
         .get(&args.formula)
         .ok_or_else(|| anyhow::anyhow!("Formula '{}' is not installed", args.formula))?;
 
-    let install_path = paths.cellar.join(&args.formula).join(&pkg.version);
+    let version = stout_state::version_string(&pkg.version, pkg.revision);
+    let install_path = paths.cellar.join(&args.formula).join(&version);
 
     if !install_path.exists() {
         bail!("Cellar path does not exist: {}", install_path.display());
     }
 
-    println!(
+    crate::outln!(
         "{} Linking {} {}",
         style("==>").blue().bold(),
         style(&args.formula).cyan(),
-        style(&pkg.version).dim()
+        style(&version).dim()
     );
 
     if args.dry_run {
-        println!("{}", style("Dry run - no changes made").yellow());
+        crate::outln!("{}", style("Dry run - no changes made").yellow());
         // Would need to implement dry-run in link_package
         return Ok(());
     }
@@ -50,9 +52,9 @@ pub async fn run(args: Args) -> Result<()> {
     let result = link_package(&install_path, &paths.prefix, args.overwrite)?;
 
     if result.linked.is_empty() {
-        println!("{}", style("No files to link.").dim());
+        crate::outln!("{}", style("No files to link.").dim());
     } else {
-        println!(
+        crate::outln!(
             "{} Linked {} files",
             style("✓").green(),
             result.linked.len()
@@ -60,7 +62,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     if !result.overwritten.is_empty() {
-        println!(
+        crate::outln!(
             "{} Overwrote {} conflicting files",
             style("⚠").yellow(),
             result.overwritten.len()

@@ -171,10 +171,10 @@ Python scripts that:
 3. Build SQLite index with compressed JSON blobs
 4. Push to GitHub repository as a release artifact
 
-#### Script: `scripts/sync.py`
+#### Index builder
 
 ```
-Usage: python scripts/sync.py [--full | --incremental]
+The index is built by the separate `neul-labs/stout-index` repository.
 
 Options:
   --full         Rebuild entire index from scratch
@@ -705,7 +705,7 @@ Commands:
   config                  Manage configuration
 
 Options:
-  -v, --verbose           Verbose output
+  --verbose               Verbose output
   -q, --quiet             Suppress output
   --dry-run               Show what would be done
   --offline               Use cached index only
@@ -926,19 +926,24 @@ humantime = "2"         # "2 days ago" formatting
 [index]
 # Base URL for stout-index repository (raw GitHub content)
 base_url = "https://raw.githubusercontent.com/<org>/stout-index/main"
-auto_update = true
-update_interval = 1800  # seconds (30 min for index)
 
 [install]
-cellar = "/opt/homebrew/Cellar"
-prefix = "/opt/homebrew"
-parallel_downloads = 4
+parallel_downloads = 16
+parallel_installs = 4
 
-[cache]
-max_size = "2GB"
-formula_ttl = 86400     # 1 day - formula JSONs
-download_ttl = 604800   # 7 days - bottle downloads
+[security]
+require_signature = true
+allow_unsigned = false
+max_signature_age = 604800
+additional_trusted_keys = []
+
+[sync]
+sync_on_update = true
 ```
+
+Install paths are detected from the OS (or overridden per invocation with
+`STOUT_PREFIX`), not stored in `config.toml`. Unknown keys are ignored; see
+[Configuration](configuration.md).
 
 ### installed.toml
 

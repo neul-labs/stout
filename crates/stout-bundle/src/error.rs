@@ -21,8 +21,17 @@ pub enum Error {
     #[error("Snapshot not found: {0}")]
     SnapshotNotFound(String),
 
+    #[error("Invalid snapshot name: {0}")]
+    InvalidSnapshotName(String),
+
+    #[error("Snapshot contains an invalid package name: {0}")]
+    InvalidSnapshotPackage(String),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+
+    #[error("state error: {0}")]
+    State(#[from] stout_state::Error),
 
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),

@@ -290,7 +290,6 @@ stout implements 35+ commands with full Homebrew CLI compatibility:
 | `stout create <url>` | `brew create` | Create formula from URL |
 | `stout create --cask <url>` | `brew create --cask` | Create cask from URL |
 | `stout test <pkg>` | `brew test` | Test installed packages |
-| `stout analytics on\|off\|status` | `brew analytics` | Manage opt-in analytics |
 
 ### Multi-prefix Support
 
@@ -367,24 +366,29 @@ stout is designed to work alongside existing Homebrew installations:
 
 ## Configuration
 
-Configuration is stored in `~/.stout/config.toml`:
+Configuration is read from `~/.stout/config.toml` (optional, hand-edited):
 
 ```toml
 [index]
 base_url = "https://raw.githubusercontent.com/neul-labs/stout-index/main"
-auto_update = true
-update_interval = 1800  # 30 minutes
 
 [install]
-cellar = "/opt/homebrew/Cellar"
-prefix = "/opt/homebrew"
-parallel_downloads = 4
+parallel_downloads = 16
+parallel_installs = 4
 
-[cache]
-max_size = "2GB"
-formula_ttl = 86400      # 1 day
-download_ttl = 604800    # 7 days
+[security]
+require_signature = true
+allow_unsigned = false
+max_signature_age = 604800
+additional_trusted_keys = []
+
+[sync]
+sync_on_update = true
 ```
+
+Install paths come from the OS (or `STOUT_PREFIX`), not from this file. See
+[docs/configuration.md](documentation/docs/configuration.md) for the full
+reference.
 
 ## Project Structure
 
@@ -413,7 +417,7 @@ stout/
 │   ├── aur/               # Arch Linux PKGBUILD
 │   └── nix/               # Nix flake
 ├── completions/           # Shell completions
-└── docs/                  # Documentation
+└── documentation/         # Documentation (mkdocs)
 ```
 
 ## Security
@@ -436,7 +440,7 @@ stout audit
 stout audit --update
 ```
 
-See [Security Model](docs/SECURITY.md) for full details.
+See [Security Model](documentation/docs/security.md) for full details.
 
 ## Enterprise Features
 
@@ -462,19 +466,19 @@ stout lock generate
 stout lock install
 ```
 
-See [Enterprise Guide](docs/ENTERPRISE.md) for deployment options.
+See [Enterprise Guide](documentation/docs/enterprise.md) for deployment options.
 
 ## Documentation
 
-- [Installation Guide](docs/INSTALL.md)
-- [Usage Guide](docs/USAGE.md)
-- [Security Model](docs/SECURITY.md)
-- [Enterprise Guide](docs/ENTERPRISE.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Technical Specification](docs/SPEC.md)
-- [Contributing](docs/CONTRIBUTING.md)
-- [Packaging Guide](docs/PACKAGING.md)
-- [Roadmap](docs/ROADMAP.md)
+- [Installation Guide](documentation/docs/getting-started.md)
+- [Usage Guide](documentation/docs/commands.md)
+- [Security Model](documentation/docs/security.md)
+- [Enterprise Guide](documentation/docs/enterprise.md)
+- [Architecture](documentation/docs/architecture.md)
+- [Technical Specification](documentation/docs/spec.md)
+- [Contributing](CONTRIBUTING.md)
+- [Packaging](packaging/)
+- [Roadmap](https://github.com/neul-labs/stout/issues)
 
 ## Development
 

@@ -3,9 +3,7 @@
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
-use reqwest::Client;
-use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -43,6 +41,10 @@ pub struct Args {
     /// Skip downloading and calculating checksum
     #[arg(long)]
     pub skip_download: bool,
+
+    /// Overwrite an existing formula or cask file
+    #[arg(long)]
+    pub force: bool,
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -54,7 +56,7 @@ pub async fn run(args: Args) -> Result<()> {
 }
 
 async fn create_formula(args: Args) -> Result<()> {
-    println!(
+    crate::outln!(
         "\n{} formula from {}...\n",
         style("Creating").cyan().bold(),
         args.url
@@ -65,6 +67,7 @@ async fn create_formula(args: Args) -> Result<()> {
         Some(n) => n.clone(),
         None => extract_name_from_url(&args.url)?,
     };
+    validate_output_name(&name)?;
 
     // Extract version from URL if not provided
     let version = match &args.version {
@@ -72,17 +75,17 @@ async fn create_formula(args: Args) -> Result<()> {
         None => extract_version_from_url(&args.url).unwrap_or_else(|| "1.0.0".to_string()),
     };
 
-    println!("  Name: {}", style(&name).green());
-    println!("  Version: {}", style(&version).green());
+    crate::outln!("  Name: {}", style(&name).green());
+    crate::outln!("  Version: {}", style(&version).green());
 
     // Calculate SHA256 if needed
     let sha256 = if args.skip_download {
         "REPLACE_WITH_SHA256".to_string()
     } else {
-        println!("  {}...", style("Calculating SHA256").dim());
+        crate::outln!("  {}...", style("Calculating SHA256").dim());
         calculate_sha256(&args.url).await?
     };
-    println!("  SHA256: {}", style(&sha256).dim());
+    crate::outln!("  SHA256: {}", style(&sha256).dim());
 
     // Generate formula content
     let formula = generate_formula(
@@ -98,20 +101,21 @@ async fn create_formula(args: Args) -> Result<()> {
     // Determine output path
     let output_dir = args.output.unwrap_or_else(|| PathBuf::from("."));
     let output_path = output_dir.join(format!("{}.rb", name));
+    ensure_output_writable(&output_path, args.force)?;
 
     // Write formula
     std::fs::write(&output_path, &formula)?;
 
-    println!(
+    crate::outln!(
         "\n{} Formula created: {}\n",
         style("✓").green().bold(),
         output_path.display()
     );
 
-    println!("{}", style("Next steps:").bold());
-    println!("  1. Edit the formula to add build instructions");
-    println!("  2. Test with: stout test {}", name);
-    println!(
+    crate::outln!("{}", style("Next steps:").bold());
+    crate::outln!("  1. Edit the formula to add build instructions");
+    crate::outln!("  2. Test with: stout test {}", name);
+    crate::outln!(
         "  3. Audit with: stout audit --formula {}",
         output_path.display()
     );
@@ -120,7 +124,7 @@ async fn create_formula(args: Args) -> Result<()> {
 }
 
 async fn create_cask(args: Args) -> Result<()> {
-    println!(
+    crate::outln!(
         "\n{} cask from {}...\n",
         style("Creating").cyan().bold(),
         args.url
@@ -131,6 +135,7 @@ async fn create_cask(args: Args) -> Result<()> {
         Some(n) => n.clone(),
         None => extract_name_from_url(&args.url)?,
     };
+    validate_output_name(&name)?;
 
     // Extract version from URL if not provided
     let version = match &args.version {
@@ -138,17 +143,17 @@ async fn create_cask(args: Args) -> Result<()> {
         None => extract_version_from_url(&args.url).unwrap_or_else(|| "1.0.0".to_string()),
     };
 
-    println!("  Token: {}", style(&name).green());
-    println!("  Version: {}", style(&version).green());
+    crate::outln!("  Token: {}", style(&name).green());
+    crate::outln!("  Version: {}", style(&version).green());
 
     // Calculate SHA256 if needed
     let sha256 = if args.skip_download {
         "REPLACE_WITH_SHA256".to_string()
     } else {
-        println!("  {}...", style("Calculating SHA256").dim());
+        crate::outln!("  {}...", style("Calculating SHA256").dim());
         calculate_sha256(&args.url).await?
     };
-    println!("  SHA256: {}", style(&sha256).dim());
+    crate::outln!("  SHA256: {}", style(&sha256).dim());
 
     // Determine app name
     let app_name = args.desc.as_deref().unwrap_or(&name);
@@ -166,19 +171,20 @@ async fn create_cask(args: Args) -> Result<()> {
     // Determine output path
     let output_dir = args.output.unwrap_or_else(|| PathBuf::from("."));
     let output_path = output_dir.join(format!("{}.rb", name));
+    ensure_output_writable(&output_path, args.force)?;
 
     // Write cask
     std::fs::write(&output_path, &cask)?;
 
-    println!(
+    crate::outln!(
         "\n{} Cask created: {}\n",
         style("✓").green().bold(),
         output_path.display()
     );
 
-    println!("{}", style("Next steps:").bold());
-    println!("  1. Edit the cask to specify artifacts (app, pkg, binary, etc.)");
-    println!(
+    crate::outln!("{}", style("Next steps:").bold());
+    crate::outln!("  1. Edit the cask to specify artifacts (app, pkg, binary, etc.)");
+    crate::outln!(
         "  2. Audit with: stout audit --cask {}",
         output_path.display()
     );
@@ -299,7 +305,10 @@ fn extract_version_from_url(url: &str) -> Option<String> {
 }
 
 async fn calculate_sha256(url: &str) -> Result<String> {
-    let client = Client::builder().user_agent("stout/0.1.0").build()?;
+    stout_util::install_crypto_provider();
+    let client = stout_util::client_builder()?
+        .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
+        .build()?;
 
     let response = client
         .get(url)
@@ -311,13 +320,66 @@ async fn calculate_sha256(url: &str) -> Result<String> {
         bail!("Failed to download: HTTP {}", response.status());
     }
 
-    let bytes = response.bytes().await?;
+    // Hash the body as it streams: a large tarball must not be buffered
+    // entirely in memory just to compute its checksum.
+    use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
 
+    let mut stream = response.bytes_stream();
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let hash = hex::encode(hasher.finalize());
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("Failed while reading download body")?;
+        hasher.update(&chunk);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
 
-    Ok(hash)
+/// Reject names that would escape `--output`, produce an invalid filename, or
+/// cannot be turned into a valid Ruby class name.
+fn validate_output_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        bail!("Invalid package name for output file: empty");
+    };
+
+    let valid = first.is_ascii_lowercase()
+        && chars.all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | '@' | '+')
+        });
+
+    if !valid {
+        bail!(
+            "Invalid package name {:?}: expected [a-z][a-z0-9@+._-]*",
+            name
+        );
+    }
+
+    // Defensive: the generated formula uses this as a Ruby constant.
+    let class_name = to_class_name(name);
+    if class_name.is_empty() || !class_name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        bail!("Cannot derive a valid Ruby class name from {:?}", name);
+    }
+    Ok(())
+}
+
+/// Refuse to clobber an existing output file unless `--force` was given.
+fn ensure_output_writable(path: &Path, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        bail!(
+            "{} already exists; pass --force to overwrite",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Escape a value for interpolation into a double-quoted Ruby string.
+fn escape_ruby(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
 }
 
 fn generate_formula(
@@ -330,10 +392,12 @@ fn generate_formula(
     license: Option<&str>,
 ) -> String {
     let class_name = to_class_name(name);
-    // Use provided values or clear placeholders that must be filled in
-    let desc = desc.unwrap_or("REPLACE: Add a one-line description of this software");
-    let homepage = homepage.unwrap_or("REPLACE: https://example.com");
-    let license = license.unwrap_or("REPLACE: e.g., MIT, Apache-2.0");
+    // Use provided values or clear placeholders that must be filled in.
+    // Escape them: these strings are interpolated into Ruby source.
+    let desc = escape_ruby(desc.unwrap_or("REPLACE: Add a one-line description of this software"));
+    let homepage = escape_ruby(homepage.unwrap_or("REPLACE: https://example.com"));
+    let license = escape_ruby(license.unwrap_or("REPLACE: e.g., MIT, Apache-2.0"));
+    let url = escape_ruby(url);
 
     format!(
         r#"class {class_name} < Formula
@@ -392,8 +456,13 @@ fn generate_cask(
     app_name: &str,
     homepage: Option<&str>,
 ) -> String {
-    // Use provided homepage or clear placeholder
-    let homepage = homepage.unwrap_or("REPLACE: https://example.com");
+    // Use provided homepage or clear placeholder. Escape every interpolated
+    // value: a newline or quote would otherwise inject arbitrary Ruby code.
+    let homepage = escape_ruby(homepage.unwrap_or("REPLACE: https://example.com"));
+    let token = escape_ruby(token);
+    let version = escape_ruby(version);
+    let url = escape_ruby(url);
+    let app_name = escape_ruby(app_name);
 
     // Determine likely artifact type from URL
     let artifact_type = if url.ends_with(".dmg") {
@@ -449,12 +518,14 @@ end
 fn to_class_name(name: &str) -> String {
     // Convert kebab-case or snake_case to PascalCase
     name.split(['-', '_'])
-        .map(|word| {
+        .filter_map(|word| {
+            // Keep only identifier characters so the generated Ruby class name
+            // is always syntactically valid.
+            let word: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
             let mut chars = word.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(first) => first.to_uppercase().chain(chars).collect(),
-            }
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect::<String>())
         })
         .collect()
 }
@@ -480,5 +551,32 @@ mod tests {
         assert_eq!(to_class_name("hello-world"), "HelloWorld");
         assert_eq!(to_class_name("my_package"), "MyPackage");
         assert_eq!(to_class_name("simple"), "Simple");
+    }
+
+    #[test]
+    fn test_validate_output_name() {
+        assert!(validate_output_name("jq").is_ok());
+        assert!(validate_output_name("python@3.12").is_ok());
+        assert!(validate_output_name("libc++").is_ok());
+        assert!(validate_output_name("openssl@1.1").is_ok());
+        assert!(validate_output_name("foo.bar").is_ok());
+
+        for invalid in ["", ".", "..", "123", "Foo", "-x", "../x", "foo/bar"] {
+            assert!(
+                validate_output_name(invalid).is_err(),
+                "{invalid:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ensure_output_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("jq.rb");
+        assert!(ensure_output_writable(&path, false).is_ok());
+
+        std::fs::write(&path, "x").unwrap();
+        assert!(ensure_output_writable(&path, false).is_err());
+        assert!(ensure_output_writable(&path, true).is_ok());
     }
 }

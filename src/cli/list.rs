@@ -1,5 +1,6 @@
 //! List command
 
+use super::CliContext;
 use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
@@ -45,10 +46,24 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
 
     let show_formulas = !args.cask;
-    let show_casks = !args.formula;
+    // The remaining filters describe formula-only metadata (source, requested,
+    // pinning); casks track none of it, so an active filter must not leave the
+    // unfiltered cask section behind.
+    let show_casks = !args.formula && !formula_only_filter_active(&args);
+
+    // `--json` emits a single valid JSON document covering whichever kinds
+    // were selected, rather than interleaving JSON with the text output.
+    if args.json {
+        return list_json(&args, &paths, show_formulas, show_casks);
+    }
+
+    // Listing is pure display output; `--quiet` suppresses it entirely.
+    if crate::output::is_quiet() {
+        return Ok(());
+    }
 
     if show_formulas {
         list_formulas(&args, &paths)?;
@@ -61,18 +76,16 @@ pub async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
-    let installed = InstalledPackages::load(paths)?;
+/// Whether a filter that only makes sense for formulas is active.
+fn formula_only_filter_active(args: &Args) -> bool {
+    args.source.is_some() || args.requested || args.deps || args.pinned
+}
 
-    if installed.count() == 0 {
-        if args.cask {
-            return Ok(()); // Skip silently when only showing casks
-        }
-        println!("\n{}", style("No packages installed.").dim());
-        return Ok(());
-    }
-
-    // Collect, filter, and sort
+/// Apply the `--source`/`--requested`/`--deps`/`--pinned` filters and sort.
+fn filtered_formulas<'a>(
+    args: &Args,
+    installed: &'a InstalledPackages,
+) -> Vec<(&'a String, &'a InstalledPackage)> {
     let mut packages: Vec<(&String, &InstalledPackage)> = installed
         .packages
         .iter()
@@ -96,15 +109,79 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
         .collect();
 
     packages.sort_by(|a, b| a.0.cmp(b.0));
+    packages
+}
+
+/// Emit formulas and casks as one valid JSON array.
+fn list_json(args: &Args, paths: &Paths, show_formulas: bool, show_casks: bool) -> Result<()> {
+    let mut items: Vec<serde_json::Value> = Vec::new();
+
+    if show_formulas {
+        let installed = InstalledPackages::load(paths)?;
+        for (name, pkg) in filtered_formulas(args, &installed) {
+            let mut obj = serde_json::json!({
+                "type": "formula",
+                "name": name,
+                "version": pkg.version,
+                "revision": pkg.revision,
+                "installed_by": pkg.installed_by,
+                "installed_at": pkg.installed_at,
+                "requested": pkg.requested,
+                "pinned": pkg.pinned,
+            });
+            if args.paths {
+                obj["path"] = match paths.package_path(
+                    name,
+                    &stout_state::version_string(&pkg.version, pkg.revision),
+                ) {
+                    Ok(path) => serde_json::Value::String(path.display().to_string()),
+                    Err(_) => serde_json::Value::Null,
+                };
+            }
+            items.push(obj);
+        }
+    }
+
+    if show_casks {
+        let installed_casks = stout_cask::InstalledCasks::load(paths)?;
+        let mut casks: Vec<(&String, &stout_cask::InstalledCask)> =
+            installed_casks.iter().collect();
+        casks.sort_by(|a, b| a.0.cmp(b.0));
+        for (token, cask) in casks {
+            items.push(serde_json::json!({
+                "type": "cask",
+                "token": token,
+                "version": cask.version,
+                "installed_at": cask.installed_at,
+            }));
+        }
+    }
+
+    println!("{}", serde_json::to_string_pretty(&items)?);
+    Ok(())
+}
+
+fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
+    let installed = InstalledPackages::load(paths)?;
+
+    if installed.count() == 0 {
+        if args.cask {
+            return Ok(()); // Skip silently when only showing casks
+        }
+        crate::outln!("\n{}", style("No packages installed.").dim());
+        return Ok(());
+    }
+
+    let packages = filtered_formulas(args, &installed);
 
     if packages.is_empty() {
         if !args.cask {
-            println!("\n{}", style("No packages match the filter.").dim());
+            crate::outln!("\n{}", style("No packages match the filter.").dim());
         }
         return Ok(());
     }
 
-    println!(
+    crate::outln!(
         "\n{} ({}):\n",
         style("Installed formulas").cyan(),
         packages.len()
@@ -126,7 +203,7 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
 
     // Print header
     if !args.versions && !args.paths {
-        println!(
+        crate::outln!(
             "  {:<name_w$}  {:<ver_w$}  {:<src_w$}  {}",
             style("Name").dim(),
             style("Version").dim(),
@@ -136,7 +213,7 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
             ver_w = max_ver,
             src_w = max_source,
         );
-        println!(
+        crate::outln!(
             "  {}",
             style("─".repeat(max_name + max_ver + max_source + 30)).dim(),
         );
@@ -144,18 +221,24 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
 
     for (name, pkg) in &packages {
         if args.paths {
-            let path = paths.package_path(name, &pkg.version);
-            println!(
+            let path = paths
+                .package_path(
+                    name,
+                    &stout_state::version_string(&pkg.version, pkg.revision),
+                )
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "<invalid path>".to_string());
+            crate::outln!(
                 "  {:<width$}  {}",
                 style(name).green(),
-                path.display(),
+                path,
                 width = max_name
             );
         } else if args.versions {
-            println!("  {} {}", style(name).green(), style(&pkg.version).dim());
+            crate::outln!("  {} {}", style(name).green(), style(&pkg.version).dim());
         } else {
             let req_marker = if pkg.requested { "" } else { " (dep)" };
-            println!(
+            crate::outln!(
                 "  {:<name_w$}  {:<ver_w$}  {:<src_w$}  {}{}",
                 style(name).green(),
                 style(&pkg.version).dim(),
@@ -192,7 +275,7 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
             parts.push(format!("{} unknown", unknown_count));
         }
 
-        println!(
+        crate::outln!(
             "\n{}: {} packages ({})",
             style("Total").dim(),
             packages.len(),
@@ -200,41 +283,25 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
         );
     }
 
-    println!();
+    crate::outln!();
     Ok(())
 }
 
 fn list_casks(args: &Args, paths: &Paths) -> Result<()> {
-    let cask_state_path = paths.stout_dir.join("casks.json");
-    let installed_casks = stout_cask::InstalledCasks::load(&cask_state_path)?;
+    let installed_casks = stout_cask::InstalledCasks::load(paths)?;
 
     if installed_casks.count() == 0 {
         if args.formula {
             return Ok(()); // Skip silently when only showing formulas
         }
-        println!("\n{}", style("No casks installed.").dim());
+        crate::outln!("\n{}", style("No casks installed.").dim());
         return Ok(());
     }
 
     let mut casks: Vec<_> = installed_casks.iter().collect();
     casks.sort_by(|a, b| a.0.cmp(b.0));
 
-    if args.json {
-        let cask_list: Vec<serde_json::Value> = casks
-            .iter()
-            .map(|(token, cask)| {
-                serde_json::json!({
-                    "token": token,
-                    "version": cask.version,
-                    "installed_at": cask.installed_at,
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&cask_list)?);
-        return Ok(());
-    }
-
-    println!(
+    crate::outln!(
         "\n{} ({}):\n",
         style("Installed casks").magenta(),
         casks.len()
@@ -244,13 +311,13 @@ fn list_casks(args: &Args, paths: &Paths) -> Result<()> {
 
     for (token, cask) in &casks {
         if args.versions {
-            println!(
+            crate::outln!(
                 "  {} {}",
                 style(token).magenta(),
                 style(&cask.version).dim()
             );
         } else {
-            println!(
+            crate::outln!(
                 "  {:<name_w$}  {}  {}",
                 style(token).magenta(),
                 style(&cask.version).dim(),
@@ -260,8 +327,48 @@ fn list_casks(args: &Args, paths: &Paths) -> Result<()> {
         }
     }
 
-    println!("\n{}: {} casks", style("Total").dim(), casks.len());
+    crate::outln!("\n{}: {} casks", style("Total").dim(), casks.len());
 
-    println!();
+    crate::outln!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args() -> Args {
+        Args {
+            versions: false,
+            paths: false,
+            source: None,
+            requested: false,
+            deps: false,
+            pinned: false,
+            cask: false,
+            formula: false,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn formula_only_filters_suppress_casks() {
+        assert!(!formula_only_filter_active(&args()));
+
+        let mut by_source = args();
+        by_source.source = Some("brew".into());
+        assert!(formula_only_filter_active(&by_source));
+
+        let mut requested = args();
+        requested.requested = true;
+        assert!(formula_only_filter_active(&requested));
+
+        let mut deps = args();
+        deps.deps = true;
+        assert!(formula_only_filter_active(&deps));
+
+        let mut pinned = args();
+        pinned.pinned = true;
+        assert!(formula_only_filter_active(&pinned));
+    }
 }

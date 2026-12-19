@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS formulas (
     name TEXT PRIMARY KEY,
     version TEXT NOT NULL,
     revision INTEGER DEFAULT 0,
+    version_scheme INTEGER DEFAULT 0,
     desc TEXT,
     homepage TEXT,
     license TEXT,
@@ -53,13 +54,6 @@ CREATE TABLE IF NOT EXISTS bottles (
     formula TEXT NOT NULL,
     platform TEXT NOT NULL,
     PRIMARY KEY (formula, platform),
-    FOREIGN KEY (formula) REFERENCES formulas(name)
-);
-
--- Aliases and old names (for search)
-CREATE TABLE IF NOT EXISTS aliases (
-    alias TEXT PRIMARY KEY,
-    formula TEXT NOT NULL,
     FOREIGN KEY (formula) REFERENCES formulas(name)
 );
 
@@ -127,4 +121,8 @@ CREATE INDEX IF NOT EXISTS idx_cask_dependencies_dep ON cask_dependencies(dep_na
 /// Meta keys
 pub mod meta_keys {
     pub const VERSION: &str = "version";
+    /// `signed_at` of the manifest that produced this database (signed field).
+    pub const SIGNED_AT: &str = "signed_at";
+    /// `index_version` of the manifest that produced this database (signed field).
+    pub const INDEX_VERSION: &str = "index_version";
 }

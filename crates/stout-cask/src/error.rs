@@ -2,6 +2,15 @@
 
 use thiserror::Error;
 
+impl From<stout_util::ExtractError> for Error {
+    fn from(e: stout_util::ExtractError) -> Self {
+        match e {
+            stout_util::ExtractError::Io(io) => Error::Io(io),
+            other => Error::InstallFailed(other.to_string()),
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("IO error: {0}")]
@@ -9,6 +18,9 @@ pub enum Error {
 
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
+
+    #[error("Download error: {0}")]
+    Fetch(#[from] stout_fetch::Error),
 
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
@@ -36,6 +48,9 @@ pub enum Error {
 
     #[error("Unsupported platform: {0}")]
     UnsupportedPlatform(String),
+
+    #[error("Unsupported archive format: {0}")]
+    UnsupportedArchive(String),
 
     #[error("Command failed: {cmd} - {message}")]
     CommandFailed { cmd: String, message: String },

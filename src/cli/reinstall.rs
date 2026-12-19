@@ -1,16 +1,23 @@
 //! Reinstall command - uninstall and reinstall a package
 
+use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use std::sync::Arc;
-use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
-use stout_index::{Database, IndexSync};
-use stout_install::{
-    extract_bottle, link_package, relocate_bottle, unlink_package, write_receipt, BuildConfig,
-    HeadBuildConfig, HeadBuilder, InstallReceipt, RuntimeDependency, SourceBuilder,
-};
-use stout_state::{Config, InstalledPackages, Paths};
+use stout_fetch::{DownloadCache, DownloadClient, ProgressReporter};
+use stout_index::Database;
+use stout_install::{extract_bottle_pending_checked, relocate_bottle};
+use stout_state::{compare_package_versions, version_string, InstalledPackages};
+
+/// The state mutation owed for one package, applied in a single locked update
+/// after the (slow) download/build/link work has completed.
+enum StateUpdate {
+    /// HEAD install: record the new commit SHA.
+    Head { short_sha: String, full_sha: String },
+    /// Stable install: record the new version and bottle hash.
+    Stable { bottle_sha256: Option<String> },
+}
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -35,9 +42,7 @@ pub async fn run(args: Args) -> Result<()> {
         bail!("No formulas specified");
     }
 
-    let paths = Paths::default();
-    paths.ensure_dirs()?;
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load_for_write()?;
 
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;
@@ -47,36 +52,43 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     let mut installed = InstalledPackages::load(&paths)?;
-    let sync = IndexSync::with_security_policy(
-        Some(&config.index.base_url),
-        &paths.stout_dir,
-        config.security.to_security_policy(),
-    )?;
+    let sync = super::index_sync(&config, &paths)?;
 
     let platform = super::detect_platform();
+    let build_options = super::pipeline::BuildOptions::default();
 
     for name in &args.formulas {
         // Check if installed
         let old_pkg = installed.get(name).cloned().ok_or_else(|| {
-            anyhow::anyhow!("{} is not installed, use 'stout install' instead", name)
+            stout_install::Error::PackageNotFound(format!(
+                "{} is not installed, use 'stout install' instead",
+                name
+            ))
         })?;
 
-        println!(
+        crate::outln!(
             "\n{} Reinstalling {} {}",
             style("==>").blue().bold(),
             style(name).cyan(),
             style(&old_pkg.version).dim()
         );
 
-        // Fetch formula
-        let formula = sync
-            .fetch_formula_cached(name, None)
-            .await
-            .context(format!("Failed to fetch formula {}", name))?;
+        // Fetch formula, authenticating its JSON against the signed index hash.
+        let formula = super::pipeline::fetch_indexed_formula(&db, &sync, name).await?;
 
-        // Warn if formula version differs from installed version
-        if formula.version != old_pkg.version && !old_pkg.is_head_install() {
-            println!(
+        // Warn if the index formula is newer than what is installed, honoring
+        // revision and version_scheme (a scheme bump is always newer).
+        if !old_pkg.is_head_install()
+            && compare_package_versions(
+                old_pkg.version_scheme,
+                &old_pkg.version,
+                old_pkg.revision,
+                formula.version_scheme,
+                &formula.version,
+                formula.revision,
+            ) == std::cmp::Ordering::Less
+        {
+            crate::outln!(
                 "  {} Formula version {} differs from installed {} - will reinstall to newer version",
                 style("!").yellow(),
                 formula.version,
@@ -87,59 +99,36 @@ pub async fn run(args: Args) -> Result<()> {
         // Determine reinstall type
         let reinstall_as_head = args.head || (old_pkg.is_head_install() && !args.build_from_source);
 
-        // Unlink old version
-        let old_install_path = paths.cellar.join(name).join(&old_pkg.version);
-        if old_install_path.exists() {
-            println!("  {} Unlinking old version...", style("•").dim());
-            let _ = unlink_package(&old_install_path, &paths.prefix);
-        }
+        let old_install_path = paths
+            .cellar
+            .join(name)
+            .join(version_string(&old_pkg.version, old_pkg.revision));
 
+        // Which mutation to apply once the filesystem work below is done.
+        let mut state_update = StateUpdate::Stable {
+            bottle_sha256: formula
+                .bottle_for_platform(&platform)
+                .map(|bottle| bottle.sha256.clone()),
+        };
+
+        let mut relocation: Option<stout_install::RelocationReport> = None;
         let install_path = if reinstall_as_head {
             // Build from HEAD
-            let head_url = formula.urls.head.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "No HEAD URL available for {}. Use -s for stable source builds.",
-                    name
-                )
-            })?;
+            crate::outln!("  {} Building from HEAD...", style("•").dim());
 
-            println!("  {} Building from HEAD...", style("•").dim());
-
-            let head_config = HeadBuildConfig {
-                git_url: head_url.url.clone(),
-                branch: head_url
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| "master".to_string()),
-                name: name.clone(),
-                prefix: paths.prefix.clone(),
-                cellar: paths.cellar.clone(),
-                jobs: None,
-                cc: None,
-                cxx: None,
-            };
-
-            let work_dir = paths.stout_dir.join("build").join(name);
-            let builder = HeadBuilder::new(head_config, &work_dir);
-
-            let result = builder
-                .build()
-                .await
-                .context(format!("Failed to build {} from HEAD", name))?;
-
-            // Cleanup build directory
-            let _ = std::fs::remove_dir_all(&work_dir);
+            let result =
+                super::pipeline::build_from_head(name, &formula, &paths, &build_options).await?;
 
             // Check if SHA changed
             if let Some(ref old_sha) = old_pkg.head_sha {
                 if old_sha == &result.commit_sha {
-                    println!(
+                    crate::outln!(
                         "  {} Already at latest HEAD ({})",
                         style("•").dim(),
                         result.short_sha
                     );
                 } else {
-                    println!(
+                    crate::outln!(
                         "  {} Updated {} → {}",
                         style("•").dim(),
                         old_pkg.short_sha().unwrap_or("?"),
@@ -148,49 +137,27 @@ pub async fn run(args: Args) -> Result<()> {
                 }
             }
 
-            // Update state with new HEAD SHA
-            installed.add_head(
-                name,
-                &result.short_sha,
-                &result.commit_sha,
-                old_pkg.requested,
-                formula.runtime_deps().to_vec(),
-            );
+            // Remember the new HEAD SHA; the state is written once, under the
+            // lock, after all filesystem work for this package is done.
+            state_update = StateUpdate::Head {
+                short_sha: result.short_sha.clone(),
+                full_sha: result.commit_sha.clone(),
+            };
 
             result.install_path
         } else if args.build_from_source || formula.bottle_for_platform(&platform).is_none() {
             // Build from source
-            let source = formula
-                .urls
-                .stable
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("No source URL available for {}", name))?;
+            crate::outln!("  {} Building from source...", style("•").dim());
 
-            println!("  {} Building from source...", style("•").dim());
-
-            let build_config = BuildConfig {
-                source_url: source.url.clone(),
-                sha256: source.sha256.clone().unwrap_or_default(),
-                name: name.clone(),
-                version: formula.version.clone(),
-                prefix: paths.prefix.clone(),
-                cellar: paths.cellar.clone(),
-                build_deps: formula.build_deps().to_vec(),
-                jobs: None,
-                cc: None,
-                cxx: None,
-            };
-
-            let work_dir = paths.stout_dir.join("build").join(name);
-            let builder = SourceBuilder::new(build_config, &work_dir);
-
-            let result = builder
-                .build()
-                .await
-                .context(format!("Failed to build {} from source", name))?;
-
-            // Cleanup build directory
-            let _ = std::fs::remove_dir_all(&work_dir);
+            let result = super::pipeline::build_from_source(
+                name,
+                &formula,
+                &formula.version,
+                formula.revision,
+                &paths,
+                &build_options,
+            )
+            .await?;
 
             result.install_path
         } else {
@@ -207,44 +174,48 @@ pub async fn run(args: Args) -> Result<()> {
                 old_pkg.bottle_sha256.as_ref() == Some(&bottle.sha256) && old_install_path.exists();
 
             if can_skip_extraction {
-                println!(
+                crate::outln!(
                     "  {} Bottle unchanged, skipping download and extraction",
                     style("•").dim()
                 );
                 old_install_path.clone()
             } else {
-                println!("  {} Downloading bottle...", style("•").dim());
+                crate::outln!("  {} Downloading bottle...", style("•").dim());
 
                 let cache = DownloadCache::new(&paths.stout_dir);
                 let client = DownloadClient::new(cache, 1)?;
                 let progress = Arc::new(ProgressReporter::new());
 
-                let bottle_spec = BottleSpec {
-                    name: name.clone(),
-                    version: formula.version.clone(),
-                    platform: platform.clone(),
-                    url: bottle.url.clone(),
-                    sha256: bottle.sha256.clone(),
-                };
+                let bottle_spec =
+                    super::pipeline::bottle_spec(&formula, name, &formula.version, &platform)
+                        .expect("bottle_for_platform returned Some after check");
 
                 let bottle_paths = client
                     .download_bottles(vec![bottle_spec], progress)
                     .await
                     .context("Failed to download bottle")?;
 
-                let bottle_path = &bottle_paths[0];
+                let bottle_path = bottle_paths
+                    .first()
+                    .ok_or_else(|| anyhow::anyhow!("No bottle was downloaded for {}", name))?;
 
-                println!("  {} Extracting...", style("•").dim());
-                let install_path = extract_bottle(bottle_path, &paths.cellar)?;
+                crate::outln!("  {} Extracting...", style("•").dim());
+                let pending = extract_bottle_pending_checked(
+                    bottle_path,
+                    &paths.cellar,
+                    &formula.name,
+                    &formula.version,
+                )?;
 
-                // Relocate Homebrew placeholders to actual paths
-                if let Err(e) = relocate_bottle(&install_path, &paths.prefix) {
-                    eprintln!(
-                        "  {} Warning: relocation failed: {}",
-                        style("!").yellow(),
-                        e
-                    );
-                }
+                // Relocate Homebrew placeholders to actual paths. This is
+                // fatal (as in the install path): dropping `pending` removes
+                // the new keg and restores any version it replaced, so a
+                // broken install is never reported as a successful reinstall.
+                let report = relocate_bottle(pending.path(), &paths.prefix)
+                    .with_context(|| format!("Failed to relocate {} after extraction", name))?;
+                let install_path = pending.path().to_path_buf();
+                pending.commit();
+                relocation = Some(report);
 
                 // Cleanup bottle if not keeping
                 if !args.keep_bottles {
@@ -263,11 +234,41 @@ pub async fn run(args: Args) -> Result<()> {
             .unwrap_or(&formula.version)
             .to_string();
 
-        // Link new version — use overwrite since we own this package
-        println!("  {} Linking...", style("•").dim());
-        let result = link_package(&install_path, &paths.prefix, true)?;
+        // Only after the new keg exists do we replace the old links. A failed
+        // fetch/build above therefore leaves the package fully usable.
+        if old_install_path.exists() {
+            crate::outln!("  {} Relinking...", style("•").dim());
+        } else {
+            crate::outln!("  {} Linking...", style("•").dim());
+        }
+        let result = match super::pipeline::relink_package(
+            &old_install_path,
+            &install_path,
+            &paths.prefix,
+        ) {
+            Ok(result) => result,
+            Err(e) => {
+                // A version bump extracted into a new keg; remove it so a link
+                // failure does not orphan a keg in the Cellar. When the path is
+                // the same version the (re)extracted keg is the only copy left
+                // (commit() already dropped the backup), so keep it.
+                if install_path != old_install_path {
+                    if let Err(remove_err) = std::fs::remove_dir_all(&install_path) {
+                        if remove_err.kind() != std::io::ErrorKind::NotFound {
+                            crate::errln!(
+                                "  {} Failed to remove new keg {}: {}",
+                                style("!").yellow(),
+                                install_path.display(),
+                                remove_err
+                            );
+                        }
+                    }
+                }
+                return Err(e);
+            }
+        };
         if !result.overwritten.is_empty() {
-            println!(
+            crate::outln!(
                 "  {} {} conflicting symlink(s) overwritten",
                 style("⚠").yellow(),
                 result.overwritten.len()
@@ -275,61 +276,73 @@ pub async fn run(args: Args) -> Result<()> {
         }
 
         // Write receipt
-        let runtime_deps: Vec<RuntimeDependency> = formula
-            .runtime_deps()
-            .iter()
-            .filter_map(|dep| {
-                db.get_formula(dep)
-                    .ok()
-                    .flatten()
-                    .map(|info| RuntimeDependency {
-                        full_name: dep.clone(),
-                        version: info.version,
-                        revision: Some(info.revision),
-                    })
-            })
-            .collect();
-
-        let receipt = if reinstall_as_head
+        let from_source = reinstall_as_head
             || args.build_from_source
-            || formula.bottle_for_platform(&platform).is_none()
-        {
-            InstallReceipt::new_source(&formula.tap, old_pkg.requested, runtime_deps)
-        } else {
-            InstallReceipt::new_bottle(&formula.tap, old_pkg.requested, runtime_deps)
-        };
-        write_receipt(&install_path, &receipt)?;
+            || formula.bottle_for_platform(&platform).is_none();
+        super::pipeline::record_install(
+            &db,
+            &install_path,
+            &formula,
+            old_pkg.requested,
+            from_source,
+            relocation.as_ref(),
+            None,
+        )?;
 
-        // Update installed state
-        if reinstall_as_head {
-            // HEAD install - state already updated in the HEAD build branch
-        } else {
-            // Stable install - preserve requested status
-            // Use installed_version which includes revision suffix
-            installed.add(
-                name,
-                &installed_version,
-                formula.revision,
-                old_pkg.requested,
-            );
-            // Store bottle SHA256 for future reinstall optimization
-            if let Some(bottle) = formula.bottle_for_platform(&platform) {
-                if let Some(pkg) = installed.packages.get_mut(name) {
-                    pkg.bottle_sha256 = Some(bottle.sha256.clone());
+        // Update installed state under the lock, storing the *bare* version with
+        // the revision kept separately so future upgrades/cleanups compose the
+        // Cellar name correctly instead of doubling the `_N` suffix.
+        //
+        // The build/download work above happened outside the lock; this short
+        // read-modify-write re-reads the file so a concurrent run's entries are
+        // preserved. Persisting per package means an error on a later package
+        // cannot discard the state of packages already reinstalled.
+        installed = InstalledPackages::update_async(&paths, |state| match &state_update {
+            StateUpdate::Head {
+                short_sha,
+                full_sha,
+            } => {
+                state.add_head(
+                    name,
+                    short_sha,
+                    full_sha,
+                    old_pkg.requested,
+                    formula.runtime_deps().to_vec(),
+                );
+            }
+            StateUpdate::Stable { bottle_sha256 } => {
+                // Preserve requested status, install provenance and dependency
+                // list recorded by the original install.
+                state.set_installed_version(
+                    name,
+                    &formula.version,
+                    formula.revision,
+                    old_pkg.requested,
+                );
+                state.set_version_scheme(name, formula.version_scheme);
+                // Store bottle SHA256 for future reinstall optimization
+                if let Some(sha) = bottle_sha256 {
+                    if let Some(pkg) = state.packages.get_mut(name) {
+                        pkg.bottle_sha256 = Some(sha.clone());
+                    }
                 }
             }
-        }
+        })
+        .await?;
 
-        // Remove old version from cellar if different
-        if old_pkg.version != installed_version && old_install_path.exists() {
+        // Remove old version from cellar if different. Compare against the
+        // composed Cellar name (bare version + revision), not the raw stored
+        // version, so a plain revision bump is not mistaken for a rename.
+        let old_version_string = version_string(&old_pkg.version, old_pkg.revision);
+        if old_version_string != installed_version && old_install_path.exists() {
             let _ = std::fs::remove_dir_all(&old_install_path);
         }
 
         // Print success message
         if reinstall_as_head {
-            println!("{} Reinstalled {} (HEAD)", style("✓").green(), name,);
+            crate::outln!("{} Reinstalled {} (HEAD)", style("✓").green(), name,);
         } else {
-            println!(
+            crate::outln!(
                 "{} Reinstalled {} {}",
                 style("✓").green(),
                 name,
@@ -337,9 +350,6 @@ pub async fn run(args: Args) -> Result<()> {
             );
         }
     }
-
-    // Save state
-    installed.save(&paths)?;
 
     Ok(())
 }

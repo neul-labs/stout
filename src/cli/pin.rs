@@ -1,9 +1,10 @@
 //! Pin command - prevent packages from being upgraded
 
+use super::CliContext;
 use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::InstalledPackages;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -14,17 +15,17 @@ pub struct Args {
 pub async fn run(args: Args) -> Result<()> {
     if args.formulas.is_empty() {
         // List pinned packages
-        let paths = Paths::default();
+        let CliContext { paths, .. } = CliContext::load()?;
         let installed = InstalledPackages::load(&paths)?;
 
         let pinned: Vec<_> = installed.pinned().collect();
 
         if pinned.is_empty() {
-            println!("{}", style("No pinned packages.").dim());
+            crate::outln!("{}", style("No pinned packages.").dim());
         } else {
-            println!("{} Pinned packages:", style("==>").blue().bold());
+            crate::outln!("{} Pinned packages:", style("==>").blue().bold());
             for (name, pkg) in pinned {
-                println!(
+                crate::outln!(
                     "  {} {} {}",
                     style("•").dim(),
                     name,
@@ -35,30 +36,27 @@ pub async fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
-    let paths = Paths::default();
-    let mut installed = InstalledPackages::load(&paths)?;
+    let CliContext { paths, .. } = CliContext::load()?;
 
-    let mut pinned_count = 0;
+    // Hold the state lock across the load/modify/save so a concurrent command
+    // cannot overwrite the new pins with a stale snapshot.
+    InstalledPackages::update_async(&paths, |installed| {
+        for name in &args.formulas {
+            if !installed.is_installed(name) {
+                crate::errln!("{} {} is not installed", style("Warning:").yellow(), name);
+                continue;
+            }
 
-    for name in &args.formulas {
-        if !installed.is_installed(name) {
-            eprintln!("{} {} is not installed", style("Warning:").yellow(), name);
-            continue;
+            if installed.is_pinned(name) {
+                crate::outln!("{} {} is already pinned", style("•").dim(), name);
+                continue;
+            }
+
+            installed.pin(name);
+            crate::outln!("{} Pinned {}", style("✓").green(), name);
         }
-
-        if installed.is_pinned(name) {
-            println!("{} {} is already pinned", style("•").dim(), name);
-            continue;
-        }
-
-        installed.pin(name);
-        pinned_count += 1;
-        println!("{} Pinned {}", style("✓").green(), name);
-    }
-
-    if pinned_count > 0 {
-        installed.save(&paths)?;
-    }
+    })
+    .await?;
 
     Ok(())
 }

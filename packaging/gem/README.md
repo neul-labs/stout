@@ -53,7 +53,7 @@ This gem is a thin Ruby wrapper that:
 ## Links
 
 - [GitHub Repository](https://github.com/neul-labs/stout)
-- [Documentation](https://github.com/neul-labs/stout/blob/main/docs/USAGE.md)
+- [Documentation](https://github.com/neul-labs/stout/blob/main/documentation/docs/commands.md)
 - [Issue Tracker](https://github.com/neul-labs/stout/issues)
 
 ## License
