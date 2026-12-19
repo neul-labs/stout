@@ -2,7 +2,7 @@
 
 use crate::cache::DownloadCache;
 use crate::error::{Error, Result};
-use crate::progress::ProgressReporter;
+use crate::progress::{DownloadProgress, ProgressReporter};
 use futures::future::join_all;
 use futures::StreamExt;
 use reqwest::Client;
@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::{sleep, Duration};
 use tracing::{debug, info, warn};
@@ -62,10 +62,30 @@ pub struct DownloadClient {
     allow_unverified: bool,
 }
 
+/// Parse a `file://` URL into a local path.
+///
+/// Accepts `file:///abs/path`, `file://localhost/abs/path`, and the
+/// percent-encoded form produced by `Url::from_file_path`. Returns `None` for
+/// every other scheme, which keeps the HTTP path untouched.
+fn local_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    // A literal `%` in the path would fail to decode; fall back to the raw
+    // string rather than rejecting an otherwise valid local path.
+    let decoded = urlencoding::decode(rest)
+        .map(|c| c.into_owned())
+        .unwrap_or_else(|_| rest.to_string());
+    Some(PathBuf::from(decoded))
+}
+
 impl DownloadClient {
     /// Create a new download client with specified concurrency limit
     pub fn new(cache: DownloadCache, max_concurrent: usize) -> Result<Self> {
         stout_util::install_crypto_provider();
+        // A zero-permit semaphore never yields a permit, so every download
+        // would hang forever. Callers validate the config value; this keeps a
+        // stray zero from deadlocking the command.
+        let max_concurrent = max_concurrent.max(1);
         let client = Client::builder()
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
             // Bound connection setup and the overall request so a stalled
@@ -362,11 +382,12 @@ pub struct FileDownload<'a> {
     pub sync_to_disk: bool,
 }
 
-/// Reusable HTTP downloader with retry/backoff, streaming, size caps and
-/// checksum verification.
+/// Reusable downloader with retry/backoff, streaming, size caps and checksum
+/// verification.
 ///
-/// This is the shared implementation used by non-bottle downloads (casks).
-/// `DownloadClient` keeps its bottle-specific cache/auth logic on top.
+/// This is the shared implementation used by non-bottle downloads (casks) and by
+/// `file://` sources such as an offline mirror bundle. `DownloadClient` keeps its
+/// bottle-specific cache/auth logic on top.
 pub struct FileDownloader {
     client: Client,
 }
@@ -390,6 +411,12 @@ impl FileDownloader {
 
     /// Download `req.url` to `req.dest`, retrying transient failures.
     pub async fn download(&self, req: FileDownload<'_>) -> Result<PathBuf> {
+        // A `file://` copy fails or succeeds deterministically, so retrying
+        // would only add delay before the same error is reported.
+        if local_path(req.url).is_some() {
+            return self.download_once(&req).await;
+        }
+
         let mut last_error: Option<Error> = None;
         for attempt in 1..=MAX_DOWNLOAD_ATTEMPTS {
             if attempt > 1 {
@@ -424,6 +451,10 @@ impl FileDownloader {
 
     async fn download_once(&self, req: &FileDownload<'_>) -> Result<PathBuf> {
         debug!("Downloading {} from {}", req.label, req.url);
+
+        if let Some(source) = local_path(req.url) {
+            return self.copy_local(req, &source).await;
+        }
 
         let mut request = self.client.get(req.url);
         if let Some(token) = req.bearer_token {
@@ -494,6 +525,99 @@ impl FileDownloader {
         }
         drop(file);
 
+        let actual_sha256 = hex::encode(hasher.finalize());
+        self.finish(req, tmp, actual_sha256, downloaded, total_size, pb)
+            .await
+    }
+
+    /// Copy a local file into `req.dest`, hashing as it goes.
+    ///
+    /// This is the `file://` equivalent of the HTTP path: an offline mirror
+    /// bundle is read and verified with exactly the same checksum rules, so a
+    /// tampered file fails like a tampered download would.
+    async fn copy_local(&self, req: &FileDownload<'_>, source: &Path) -> Result<PathBuf> {
+        let metadata = tokio::fs::metadata(source).await.map_err(Error::Io)?;
+        if !metadata.is_file() {
+            return Err(Error::DownloadFailed(format!(
+                "{} is not a file",
+                source.display()
+            )));
+        }
+        let total_size = metadata.len();
+        if total_size > req.max_bytes {
+            return Err(Error::DownloadFailed(format!(
+                "{} is {} bytes, exceeding the {} byte limit",
+                source.display(),
+                total_size,
+                req.max_bytes
+            )));
+        }
+
+        let parent = req
+            .dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(Error::Io)?;
+        let tmp = tempfile::NamedTempFile::new_in(parent).map_err(Error::Io)?;
+
+        let mut reader = tokio::fs::File::open(source).await.map_err(Error::Io)?;
+        let std_file = tmp.as_file().try_clone().map_err(Error::Io)?;
+        let mut writer = tokio::fs::File::from_std(std_file);
+
+        let pb = req.progress.map(|p| p.new_download(req.label, total_size));
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+
+        loop {
+            let read = reader.read(&mut buf).await.map_err(Error::Io)?;
+            if read == 0 {
+                break;
+            }
+            downloaded += read as u64;
+            if downloaded > req.max_bytes {
+                return Err(Error::DownloadFailed(format!(
+                    "copy of {} exceeded the {} byte limit",
+                    source.display(),
+                    req.max_bytes
+                )));
+            }
+            hasher.update(&buf[..read]);
+            writer.write_all(&buf[..read]).await.map_err(Error::Io)?;
+            if let Some(ref pb) = pb {
+                pb.set_position(downloaded);
+            }
+        }
+
+        writer.flush().await.map_err(Error::Io)?;
+        if req.sync_to_disk {
+            writer.sync_all().await.map_err(Error::Io)?;
+        }
+        drop(writer);
+
+        let actual_sha256 = hex::encode(hasher.finalize());
+        self.finish(req, tmp, actual_sha256, downloaded, total_size, pb)
+            .await
+    }
+
+    /// Verify the written bytes against the expected checksum, then publish the
+    /// temp file at `req.dest`.
+    async fn finish(
+        &self,
+        req: &FileDownload<'_>,
+        tmp: tempfile::NamedTempFile,
+        actual_sha256: String,
+        downloaded: u64,
+        total_size: u64,
+        pb: Option<DownloadProgress>,
+    ) -> Result<PathBuf> {
+        let parent = req
+            .dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
         if total_size > 0 && downloaded != total_size {
             return Err(Error::DownloadFailed(format!(
                 "{}: truncated download (expected {} bytes, got {})",
@@ -501,7 +625,6 @@ impl FileDownloader {
             )));
         }
 
-        let actual_sha256 = hex::encode(hasher.finalize());
         match req.expected_sha256 {
             // An empty expected hash means the metadata was malformed. Never
             // silently accept the body in that case.

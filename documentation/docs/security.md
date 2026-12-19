@@ -168,7 +168,7 @@ max_signature_age = 604800
 Stout trusts:
 
 1. The embedded Neul Labs public key
-2. Any additional keys in `trusted_keys` configuration
+2. Any additional keys in `additional_trusted_keys` configuration
 3. HTTPS certificates from standard CA roots
 
 ### Custom Trust (Enterprise)
@@ -177,7 +177,7 @@ For private indexes, add your organization's public key:
 
 ```toml
 [security]
-trusted_keys = [
+additional_trusted_keys = [
     "your-base64-encoded-ed25519-public-key"
 ]
 ```
@@ -326,7 +326,7 @@ The doctor command performs more than a connectivity ping. Each run walks
 through:
 
 - Presence and permissions of `~/.stout/` and its sub-directories
-- Validity of `config.toml` (TOML parse, known keys, sane values)
+- Validity of `config.toml` (TOML parse) and a warning for keys this build does not recognize
 - Signature freshness of the cached SQLite index
 - Drift between `state.db` and the on-disk Cellar / Caskroom
 - Unrelocated Homebrew placeholders inside installed bottles

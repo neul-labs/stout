@@ -139,7 +139,7 @@ pub async fn head_updates(sync: &IndexSync, installed: &InstalledPackages) -> Ve
             continue;
         }
 
-        let Ok(formula) = sync.fetch_formula_cached(name, None).await else {
+        let Ok(formula) = super::mirror_bundle::fetch_formula(sync, name, None).await else {
             continue;
         };
         let Some(head_url) = &formula.urls.head else {

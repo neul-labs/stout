@@ -25,6 +25,11 @@ pub struct UpgradeFixResults {
     pub placeholders_fixed: usize,
     pub signatures_fixed: usize,
     pub packages_reinstalled: Vec<String>,
+    /// Packages whose placeholder scan or relocation failed.
+    ///
+    /// An I/O error here used to be counted as "nothing to fix", which let
+    /// doctor report a clean bill of health for an unreadable keg.
+    pub scan_failures: Vec<String>,
     #[cfg(target_os = "macos")]
     pub packages_with_broken_sigs: Vec<(String, usize)>, // (pkg_name, broken_count)
 }
@@ -73,19 +78,30 @@ pub async fn fix_upgrade_issues_with_cellar(
     // Check/fix unresolved placeholders. Kegs are independent, so process them
     // concurrently instead of one at a time; both helpers also parallelize
     // within a keg, and rayon shares the same pool for the nested work.
-    let placeholder_counts: Vec<usize> = targets
+    let placeholder_results: Vec<(usize, Option<String>)> = targets
         .par_iter()
         .map(|pkg| {
             if should_fix {
-                relocate_bottle(&pkg.path, &paths.prefix).unwrap_or(0)
+                match relocate_bottle(&pkg.path, &paths.prefix) {
+                    Ok(count) => (count, None),
+                    Err(e) => (0, Some(format!("could not relocate {}: {}", pkg.name, e))),
+                }
             } else {
                 // When not fixing, scan for unresolved placeholders without
                 // modifying them.
-                scan_unrelocated_files(&pkg.path).map_or(0, |unrelocated| unrelocated.len())
+                match scan_unrelocated_files(&pkg.path) {
+                    Ok(unrelocated) => (unrelocated.len(), None),
+                    Err(e) => (0, Some(format!("could not scan {}: {}", pkg.name, e))),
+                }
             }
         })
         .collect();
-    results.placeholders_fixed = placeholder_counts.iter().sum();
+    for (count, failure) in placeholder_results {
+        results.placeholders_fixed += count;
+        if let Some(failure) = failure {
+            results.scan_failures.push(failure);
+        }
+    }
 
     // Check/fix code signatures on macOS and reinstall if necessary
     #[cfg(target_os = "macos")]
@@ -329,7 +345,39 @@ pub async fn run(args: Args) -> Result<()> {
     // Check config
     crate::outprint!("  Checking configuration... ");
     match Config::load(&paths) {
-        Ok(_) => crate::outln!("{}", style("✓").green()),
+        Ok(_) => {
+            crate::outln!("{}", style("✓").green());
+            // The loader ignores keys it does not know, so a typo (or a
+            // setting removed in a newer release) looks indistinguishable from
+            // "my setting has no effect". Report them instead of staying quiet.
+            match stout_state::unknown_keys(&paths) {
+                Ok(unknown) if !unknown.is_empty() => {
+                    crate::outln!(
+                        "    {} {} unrecognized key{} in {}",
+                        style("!").yellow(),
+                        unknown.len(),
+                        if unknown.len() == 1 { "" } else { "s" },
+                        paths.config_file().display()
+                    );
+                    for key in &unknown {
+                        crate::outln!("      {} {}", style("•").dim(), style(key).yellow());
+                    }
+                    crate::outln!(
+                        "    {}",
+                        style("These keys are ignored; remove them or fix the spelling.").dim()
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    crate::outln!(
+                        "    {} could not scan for unrecognized keys: {}",
+                        style("!").yellow(),
+                        e
+                    );
+                    issues += 1;
+                }
+            }
+        }
         Err(e) => {
             crate::outln!("{}", style("✗").red());
             crate::outln!("    {}", style(format!("Error: {}", e)).red());
@@ -340,15 +388,31 @@ pub async fn run(args: Args) -> Result<()> {
     // Check index
     crate::outprint!("  Checking formula index... ");
     match Database::open(paths.index_db()) {
-        Ok(db) => {
-            if db.is_initialized().unwrap_or(false) {
-                let count = db.formula_count().unwrap_or(0);
-                crate::outln!("{} ({} formulas)", style("✓").green(), count);
-            } else {
+        Ok(db) => match db.is_initialized() {
+            Ok(true) => match db.formula_count() {
+                Ok(count) => crate::outln!("{} ({} formulas)", style("✓").green(), count),
+                Err(e) => {
+                    crate::outln!("{}", style("✗").red());
+                    crate::outln!(
+                        "    {}",
+                        style(format!("Error reading formula count: {}", e)).red()
+                    );
+                    issues += 1;
+                }
+            },
+            Ok(false) => {
                 crate::outln!("{}", style("not initialized").yellow());
                 crate::outln!("    {}", style("Run 'stout update' to initialize").dim());
             }
-        }
+            Err(e) => {
+                crate::outln!("{}", style("✗").red());
+                crate::outln!(
+                    "    {}",
+                    style(format!("Error checking index state: {}", e)).red()
+                );
+                issues += 1;
+            }
+        },
         Err(e) => {
             crate::outln!("{}", style("✗").red());
             crate::outln!("    {}", style(format!("Error: {}", e)).red());
@@ -371,10 +435,20 @@ pub async fn run(args: Args) -> Result<()> {
     // Check Cellar
     crate::outprint!("  Checking Cellar... ");
     if paths.cellar.exists() {
-        let count = std::fs::read_dir(&paths.cellar)
-            .map(|d| d.count())
-            .unwrap_or(0);
-        crate::outln!("{} ({} packages)", style("✓").green(), count);
+        match std::fs::read_dir(&paths.cellar) {
+            Ok(dir) => {
+                let count = dir.count();
+                crate::outln!("{} ({} packages)", style("✓").green(), count);
+            }
+            Err(e) => {
+                crate::outln!("{}", style("✗").red());
+                crate::outln!(
+                    "    {}",
+                    style(format!("Error reading Cellar: {}", e)).red()
+                );
+                issues += 1;
+            }
+        }
     } else {
         crate::outln!("{}", style("not found").yellow());
     }
@@ -431,9 +505,13 @@ pub async fn run(args: Args) -> Result<()> {
         }
     }
 
-    // Scan Cellar once for both drift and placeholder checks
-    let cellar_packages = if paths.cellar.exists() {
-        scan_cellar(&paths.cellar).ok()
+    // Scan Cellar once for both drift and placeholder checks.
+    //
+    // `None` means there is no Cellar; `Some(Err(_))` means it exists but
+    // could not be read, which must be reported rather than folded into
+    // "nothing installed".
+    let cellar_scan = if paths.cellar.exists() {
+        Some(scan_cellar(&paths.cellar))
     } else {
         None
     };
@@ -441,95 +519,111 @@ pub async fn run(args: Args) -> Result<()> {
     // Check for Homebrew drift (Cellar + Caskroom)
     crate::outprint!("  Checking for Homebrew drift... ");
     std::io::stdout().flush().ok();
-    if let Some(ref cellar_packages) = cellar_packages {
-        match InstalledPackages::load(&paths) {
-            Ok(installed) => {
-                let cellar_names: std::collections::HashSet<&str> =
-                    cellar_packages.iter().map(|p| p.name.as_str()).collect();
+    match &cellar_scan {
+        Some(Ok(cellar_packages)) => {
+            match InstalledPackages::load(&paths) {
+                Ok(installed) => {
+                    let cellar_names: std::collections::HashSet<&str> =
+                        cellar_packages.iter().map(|p| p.name.as_str()).collect();
 
-                let mut added = 0usize;
-                let mut removed = 0usize;
-                let mut changed = 0usize;
+                    let mut added = 0usize;
+                    let mut removed = 0usize;
+                    let mut changed = 0usize;
 
-                for pkg in cellar_packages {
-                    match installed.get(&pkg.name) {
-                        None => added += 1,
-                        // `pkg.version` is the Cellar directory name, which may
-                        // carry a `_N` revision suffix; compare the composed
-                        // version so a revisioned keg is not reported as drift.
-                        Some(state_pkg)
-                            if stout_state::version_string(
-                                &state_pkg.version,
-                                state_pkg.revision,
-                            ) != pkg.version =>
-                        {
-                            changed += 1
+                    for pkg in cellar_packages {
+                        match installed.get(&pkg.name) {
+                            None => added += 1,
+                            // `pkg.version` is the Cellar directory name, which may
+                            // carry a `_N` revision suffix; compare the composed
+                            // version so a revisioned keg is not reported as drift.
+                            Some(state_pkg)
+                                if stout_state::version_string(
+                                    &state_pkg.version,
+                                    state_pkg.revision,
+                                ) != pkg.version =>
+                            {
+                                changed += 1
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
 
-                for (name, _) in installed.iter() {
-                    if !cellar_names.contains(name.as_str()) {
-                        removed += 1;
+                    for (name, _) in installed.iter() {
+                        if !cellar_names.contains(name.as_str()) {
+                            removed += 1;
+                        }
                     }
-                }
 
-                let total_drift = added + removed + changed;
-                if total_drift == 0 {
-                    crate::outln!("{}", style("✓").green());
-                } else if args.fix {
-                    crate::outln!();
-                    match crate::cli::sync::fix_drift(&paths).await {
-                        Ok(descriptions) if !descriptions.is_empty() => {
-                            for desc in &descriptions {
-                                crate::outln!("    {} {}", style("✓").green(), desc);
+                    let total_drift = added + removed + changed;
+                    if total_drift == 0 {
+                        crate::outln!("{}", style("✓").green());
+                    } else if args.fix {
+                        crate::outln!();
+                        match crate::cli::sync::fix_drift(&paths).await {
+                            Ok(descriptions) if !descriptions.is_empty() => {
+                                for desc in &descriptions {
+                                    crate::outln!("    {} {}", style("✓").green(), desc);
+                                }
+                            }
+                            Ok(_) => {
+                                crate::outln!("    {} no changes needed", style("✓").green());
+                            }
+                            Err(e) => {
+                                crate::outln!("    {} sync failed: {}", style("✗").red(), e);
+                                issues += 1;
                             }
                         }
-                        Ok(_) => {
-                            crate::outln!("    {} no changes needed", style("✓").green());
+                    } else {
+                        crate::outln!("{}", style(format!("{} drifted", total_drift)).yellow());
+                        if added > 0 {
+                            crate::outln!(
+                                "    {} {} in Homebrew but not tracked",
+                                style(format!("{}", added)).yellow(),
+                                if added == 1 { "package" } else { "packages" }
+                            );
                         }
-                        Err(e) => {
-                            crate::outln!("    {} sync failed: {}", style("✗").red(), e);
-                            issues += 1;
+                        if removed > 0 {
+                            crate::outln!(
+                                "    {} {} tracked but not in Homebrew",
+                                style(format!("{}", removed)).yellow(),
+                                if removed == 1 { "package" } else { "packages" }
+                            );
                         }
-                    }
-                } else {
-                    crate::outln!("{}", style(format!("{} drifted", total_drift)).yellow());
-                    if added > 0 {
+                        if changed > 0 {
+                            crate::outln!(
+                                "    {} {} with version mismatch",
+                                style(format!("{}", changed)).yellow(),
+                                if changed == 1 { "package" } else { "packages" }
+                            );
+                        }
                         crate::outln!(
-                            "    {} {} in Homebrew but not tracked",
-                            style(format!("{}", added)).yellow(),
-                            if added == 1 { "package" } else { "packages" }
+                            "    {}",
+                            style("Run 'stout sync' or 'stout doctor --fix' to reconcile").dim()
                         );
+                        issues += 1;
                     }
-                    if removed > 0 {
-                        crate::outln!(
-                            "    {} {} tracked but not in Homebrew",
-                            style(format!("{}", removed)).yellow(),
-                            if removed == 1 { "package" } else { "packages" }
-                        );
-                    }
-                    if changed > 0 {
-                        crate::outln!(
-                            "    {} {} with version mismatch",
-                            style(format!("{}", changed)).yellow(),
-                            if changed == 1 { "package" } else { "packages" }
-                        );
-                    }
+                }
+                Err(e) => {
+                    crate::outln!("{}", style("✗").red());
                     crate::outln!(
                         "    {}",
-                        style("Run 'stout sync' or 'stout doctor --fix' to reconcile").dim()
+                        style(format!("Error reading installed state: {}", e)).red()
                     );
                     issues += 1;
                 }
             }
-            _ => {
-                crate::outln!("{}", style("skipped").dim());
-            }
         }
-    } else {
-        crate::outln!("{}", style("skipped (no Cellar)").dim());
+        Some(Err(e)) => {
+            crate::outln!("{}", style("✗").red());
+            crate::outln!(
+                "    {}",
+                style(format!("Error scanning Cellar: {}", e)).red()
+            );
+            issues += 1;
+        }
+        None => {
+            crate::outln!("{}", style("skipped (no Cellar)").dim());
+        }
     }
 
     // Check patchelf on Linux (required for ELF binary relocation)
@@ -560,110 +654,123 @@ pub async fn run(args: Args) -> Result<()> {
     // Check for unresolved placeholders and invalid signatures
     crate::outprint!("  Checking for unresolved placeholders... ");
     std::io::stdout().flush().ok();
-    if cellar_packages.is_none() {
-        crate::outln!("{}", style("skipped (no Cellar)").dim());
-    } else {
-        crate::outln!();
-        // Use fix_upgrade_issues_with_cellar with should_fix flag to control
-        // behavior, reusing the Cellar scan done above.
-        match fix_upgrade_issues_with_cellar(
-            vec![],
-            cellar_packages.as_deref().unwrap_or(&[]),
-            &paths,
-            args.fix,
-        )
-        .await
-        {
-            Ok(results) => {
-                if args.fix {
-                    // Report what was fixed
-                    if results.placeholders_fixed > 0 {
-                        crate::outln!(
-                            "    {} Relocated {} placeholder files",
-                            style("✓").green(),
-                            results.placeholders_fixed
-                        );
+    match &cellar_scan {
+        None => {
+            crate::outln!("{}", style("skipped (no Cellar)").dim());
+        }
+        Some(Err(e)) => {
+            crate::outln!("{}", style("✗").red());
+            crate::outln!(
+                "    {}",
+                style(format!("Error scanning Cellar: {}", e)).red()
+            );
+            issues += 1;
+        }
+        Some(Ok(cellar_packages)) => {
+            crate::outln!();
+            // Use fix_upgrade_issues_with_cellar with should_fix flag to control
+            // behavior, reusing the Cellar scan done above.
+            match fix_upgrade_issues_with_cellar(vec![], cellar_packages, &paths, args.fix).await {
+                Ok(results) => {
+                    for failure in &results.scan_failures {
+                        crate::outln!("    {} {}", style("✗").red(), failure);
                     }
-                    if results.signatures_fixed > 0 {
-                        crate::outln!(
-                            "    {} Re-signed {} files",
-                            style("✓").green(),
-                            results.signatures_fixed
-                        );
-                    }
-                    if !results.packages_reinstalled.is_empty() {
-                        crate::outln!(
-                            "    {} Reinstalled {} corrupted package(s)",
-                            style("✓").green(),
-                            results.packages_reinstalled.len()
-                        );
-                    }
-                    if results.placeholders_fixed == 0
-                        && results.signatures_fixed == 0
-                        && results.packages_reinstalled.is_empty()
-                    {
-                        crate::outln!("    {} No issues found", style("✓").green());
-                    }
-                } else {
-                    // Report what needs fixing
-                    if results.placeholders_fixed == 0 {
-                        crate::outln!(
-                            "    {} No unresolved placeholders found",
-                            style("✓").green()
-                        );
-                    } else {
-                        crate::outln!(
-                            "    {} {} unresolved placeholders",
-                            style("⚠").yellow(),
-                            results.placeholders_fixed
-                        );
+                    if !results.scan_failures.is_empty() {
                         issues += 1;
                     }
-
-                    // Report signature issues (macOS only)
-                    #[cfg(target_os = "macos")]
-                    {
-                        if results.packages_with_broken_sigs.is_empty() {
-                            crate::outln!("    {} No invalid signatures found", style("✓").green());
-                        } else {
-                            let total_sigs: usize = results
-                                .packages_with_broken_sigs
-                                .iter()
-                                .map(|(_, c)| c)
-                                .sum();
+                    if args.fix {
+                        // Report what was fixed
+                        if results.placeholders_fixed > 0 {
                             crate::outln!(
-                                "    {} {} files with invalid signatures",
-                                style("⚠").yellow(),
-                                total_sigs
+                                "    {} Relocated {} placeholder files",
+                                style("✓").green(),
+                                results.placeholders_fixed
                             );
-                            for (name, count) in &results.packages_with_broken_sigs {
-                                crate::outln!(
-                                    "      {} {} ({} files)",
-                                    style("•").dim(),
-                                    name,
-                                    count
-                                );
-                            }
+                        }
+                        if results.signatures_fixed > 0 {
+                            crate::outln!(
+                                "    {} Re-signed {} files",
+                                style("✓").green(),
+                                results.signatures_fixed
+                            );
+                        }
+                        if !results.packages_reinstalled.is_empty() {
+                            crate::outln!(
+                                "    {} Reinstalled {} corrupted package(s)",
+                                style("✓").green(),
+                                results.packages_reinstalled.len()
+                            );
+                        }
+                        if results.placeholders_fixed == 0
+                            && results.signatures_fixed == 0
+                            && results.packages_reinstalled.is_empty()
+                        {
+                            crate::outln!("    {} No issues found", style("✓").green());
+                        }
+                    } else {
+                        // Report what needs fixing
+                        if results.placeholders_fixed == 0 {
+                            crate::outln!(
+                                "    {} No unresolved placeholders found",
+                                style("✓").green()
+                            );
+                        } else {
+                            crate::outln!(
+                                "    {} {} unresolved placeholders",
+                                style("⚠").yellow(),
+                                results.placeholders_fixed
+                            );
                             issues += 1;
                         }
-                    }
 
-                    #[cfg(target_os = "macos")]
-                    let has_broken_sigs = !results.packages_with_broken_sigs.is_empty();
-                    #[cfg(not(target_os = "macos"))]
-                    let has_broken_sigs = false;
+                        // Report signature issues (macOS only)
+                        #[cfg(target_os = "macos")]
+                        {
+                            if results.packages_with_broken_sigs.is_empty() {
+                                crate::outln!(
+                                    "    {} No invalid signatures found",
+                                    style("✓").green()
+                                );
+                            } else {
+                                let total_sigs: usize = results
+                                    .packages_with_broken_sigs
+                                    .iter()
+                                    .map(|(_, c)| c)
+                                    .sum();
+                                crate::outln!(
+                                    "    {} {} files with invalid signatures",
+                                    style("⚠").yellow(),
+                                    total_sigs
+                                );
+                                for (name, count) in &results.packages_with_broken_sigs {
+                                    crate::outln!(
+                                        "      {} {} ({} files)",
+                                        style("•").dim(),
+                                        name,
+                                        count
+                                    );
+                                }
+                                issues += 1;
+                            }
+                        }
 
-                    if results.placeholders_fixed > 0 || has_broken_sigs {
-                        crate::outln!(
-                            "    {}",
-                            style("Run 'stout doctor --fix' to fix all issues").dim()
-                        );
+                        #[cfg(target_os = "macos")]
+                        let has_broken_sigs = !results.packages_with_broken_sigs.is_empty();
+                        #[cfg(not(target_os = "macos"))]
+                        let has_broken_sigs = false;
+
+                        if results.placeholders_fixed > 0 || has_broken_sigs {
+                            crate::outln!(
+                                "    {}",
+                                style("Run 'stout doctor --fix' to fix all issues").dim()
+                            );
+                        }
                     }
                 }
-            }
-            Err(e) => {
-                crate::outln!("    {} Failed to check issues: {}", style("✗").red(), e);
-                issues += 1;
+                Err(e) => {
+                    crate::outln!("    {} Failed to check issues: {}", style("✗").red(), e);
+                    issues += 1;
+                }
             }
         }
     }
@@ -678,154 +785,161 @@ pub async fn run(args: Args) -> Result<()> {
         crate::outprint!("  Checking dynamic library dependencies... ");
         std::io::stdout().flush().ok();
 
-        if let Some(ref cellar_packages) = cellar_packages {
-            // (pkg_name, [unique missing dylib paths])
-            let affected: Vec<(String, Vec<String>)> = cellar_packages
-                .par_iter()
-                .filter_map(|pkg| {
-                    let mut seen = std::collections::HashSet::new();
-                    for file in walk_macho_files(&pkg.path) {
-                        for dylib in missing_dylibs(&file, &paths.prefix) {
-                            seen.insert(dylib);
+        match &cellar_scan {
+            Some(Ok(cellar_packages)) => {
+                // (pkg_name, [unique missing dylib paths])
+                let affected: Vec<(String, Vec<String>)> = cellar_packages
+                    .par_iter()
+                    .filter_map(|pkg| {
+                        let mut seen = std::collections::HashSet::new();
+                        for file in walk_macho_files(&pkg.path) {
+                            for dylib in missing_dylibs(&file, &paths.prefix) {
+                                seen.insert(dylib);
+                            }
                         }
-                    }
-                    if seen.is_empty() {
-                        None
-                    } else {
-                        let mut missing: Vec<String> = seen.into_iter().collect();
-                        missing.sort();
-                        Some((pkg.name.clone(), missing))
-                    }
-                })
-                .collect();
-
-            if affected.is_empty() {
-                crate::outln!("{}", style("✓").green());
-            } else if args.fix {
-                crate::outln!();
-                // Group the missing dylibs by the package that should provide
-                // them, preserving a stable order for output.
-                let mut missing_by_pkg: std::collections::BTreeMap<String, Vec<String>> =
-                    std::collections::BTreeMap::new();
-                for (_, dylibs) in &affected {
-                    for dylib in dylibs {
-                        if let Some(pkg) = package_from_dylib_path(dylib, &paths.prefix) {
-                            missing_by_pkg.entry(pkg).or_default().push(dylib.clone());
-                        }
-                    }
-                }
-
-                // Packages already in the Cellar usually just lost their
-                // `opt` symlink (for example an interrupted link step). Repair
-                // the symlink instead of asking `install` for a package it
-                // will skip as "already installed".
-                let mut to_install = Vec::new();
-                let mut repaired = Vec::new();
-                for (pkg, dylibs) in &missing_by_pkg {
-                    if repair_opt_link(pkg, dylibs, &paths.prefix, cellar_packages) {
-                        repaired.push(pkg.clone());
-                    } else {
-                        to_install.push(pkg.clone());
-                    }
-                }
-                for pkg in &repaired {
-                    crate::outln!("    {} Repaired opt link for {}", style("✓").green(), pkg);
-                }
-
-                if !to_install.is_empty() {
-                    crate::outln!(
-                        "    {} Installing {} missing {}...",
-                        style("→").cyan(),
-                        to_install.len(),
-                        if to_install.len() == 1 {
-                            "dependency"
+                        if seen.is_empty() {
+                            None
                         } else {
-                            "dependencies"
+                            let mut missing: Vec<String> = seen.into_iter().collect();
+                            missing.sort();
+                            Some((pkg.name.clone(), missing))
                         }
-                    );
-                    for pkg in &to_install {
-                        crate::outln!("      {} {}", style("•").dim(), pkg);
-                    }
-                    let install_args = crate::cli::install::Args {
-                        formulas: to_install.clone(),
-                        ..Default::default()
-                    };
-                    if let Err(e) = crate::cli::install::run(install_args).await {
-                        crate::outln!("    {} Install failed: {}", style("✗").red(), e);
-                        issues += 1;
-                    }
-                }
-
-                // Verify against the filesystem: installing an already-present
-                // package does not necessarily fix a stale soname reference.
-                let still_missing: Vec<&String> = affected
-                    .iter()
-                    .flat_map(|(_, dylibs)| dylibs.iter())
-                    .filter(|dylib| !Path::new(dylib.as_str()).exists())
+                    })
                     .collect();
 
-                if still_missing.is_empty() {
-                    if repaired.is_empty() && to_install.is_empty() {
+                if affected.is_empty() {
+                    crate::outln!("{}", style("✓").green());
+                } else if args.fix {
+                    crate::outln!();
+                    // Group the missing dylibs by the package that should provide
+                    // them, preserving a stable order for output.
+                    let mut missing_by_pkg: std::collections::BTreeMap<String, Vec<String>> =
+                        std::collections::BTreeMap::new();
+                    for (_, dylibs) in &affected {
+                        for dylib in dylibs {
+                            if let Some(pkg) = package_from_dylib_path(dylib, &paths.prefix) {
+                                missing_by_pkg.entry(pkg).or_default().push(dylib.clone());
+                            }
+                        }
+                    }
+
+                    // Packages already in the Cellar usually just lost their
+                    // `opt` symlink (for example an interrupted link step). Repair
+                    // the symlink instead of asking `install` for a package it
+                    // will skip as "already installed".
+                    let mut to_install = Vec::new();
+                    let mut repaired = Vec::new();
+                    for (pkg, dylibs) in &missing_by_pkg {
+                        if repair_opt_link(pkg, dylibs, &paths.prefix, cellar_packages) {
+                            repaired.push(pkg.clone());
+                        } else {
+                            to_install.push(pkg.clone());
+                        }
+                    }
+                    for pkg in &repaired {
+                        crate::outln!("    {} Repaired opt link for {}", style("✓").green(), pkg);
+                    }
+
+                    if !to_install.is_empty() {
                         crate::outln!(
-                            "    {} could not determine packages to install",
-                            style("✗").red()
+                            "    {} Installing {} missing {}...",
+                            style("→").cyan(),
+                            to_install.len(),
+                            if to_install.len() == 1 {
+                                "dependency"
+                            } else {
+                                "dependencies"
+                            }
+                        );
+                        for pkg in &to_install {
+                            crate::outln!("      {} {}", style("•").dim(), pkg);
+                        }
+                        let install_args = crate::cli::install::Args {
+                            formulas: to_install.clone(),
+                            ..Default::default()
+                        };
+                        if let Err(e) = crate::cli::install::run(install_args).await {
+                            crate::outln!("    {} Install failed: {}", style("✗").red(), e);
+                            issues += 1;
+                        }
+                    }
+
+                    // Verify against the filesystem: installing an already-present
+                    // package does not necessarily fix a stale soname reference.
+                    let still_missing: Vec<&String> = affected
+                        .iter()
+                        .flat_map(|(_, dylibs)| dylibs.iter())
+                        .filter(|dylib| !Path::new(dylib.as_str()).exists())
+                        .collect();
+
+                    if still_missing.is_empty() {
+                        if repaired.is_empty() && to_install.is_empty() {
+                            crate::outln!(
+                                "    {} could not determine packages to install",
+                                style("✗").red()
+                            );
+                            issues += 1;
+                        }
+                    } else {
+                        crate::outln!(
+                            "    {} {} dylib(s) still missing after repair",
+                            style("⚠").yellow(),
+                            still_missing.len()
+                        );
+                        for dylib in &still_missing {
+                            crate::outln!("      {} {}", style("•").dim(), dylib);
+                        }
+                        let dependents: Vec<&str> = affected
+                            .iter()
+                            .filter(|(_, dylibs)| dylibs.iter().any(|d| still_missing.contains(&d)))
+                            .map(|(name, _)| name.as_str())
+                            .collect();
+                        crate::outln!(
+                            "    {}",
+                            style(format!(
+                                "Reinstall the affected package(s) with 'stout reinstall {}' (the dependency soname may have changed)",
+                                dependents.join(" ")
+                            ))
+                            .dim()
                         );
                         issues += 1;
                     }
                 } else {
+                    let total_missing: usize = affected.iter().map(|(_, m)| m.len()).sum();
                     crate::outln!(
-                        "    {} {} dylib(s) still missing after repair",
-                        style("⚠").yellow(),
-                        still_missing.len()
+                        "{}",
+                        style(format!(
+                            "{} missing dylib(s) across {} package(s)",
+                            total_missing,
+                            affected.len()
+                        ))
+                        .yellow()
                     );
-                    for dylib in &still_missing {
-                        crate::outln!("      {} {}", style("•").dim(), dylib);
+                    for (name, missing) in &affected {
+                        crate::outln!(
+                            "    {} {} ({} missing dylib(s))",
+                            style("⚠").yellow(),
+                            name,
+                            missing.len()
+                        );
+                        for dylib in missing {
+                            crate::outln!("      {} {}", style("•").dim(), dylib);
+                        }
                     }
-                    let dependents: Vec<&str> = affected
-                        .iter()
-                        .filter(|(_, dylibs)| dylibs.iter().any(|d| still_missing.contains(&d)))
-                        .map(|(name, _)| name.as_str())
-                        .collect();
                     crate::outln!(
                         "    {}",
-                        style(format!(
-                            "Reinstall the affected package(s) with 'stout reinstall {}' (the dependency soname may have changed)",
-                            dependents.join(" ")
-                        ))
-                        .dim()
+                        style("Run 'stout doctor --fix' to install missing dependencies, or 'stout upgrade <package>' if the dependency soname changed").dim()
                     );
                     issues += 1;
                 }
-            } else {
-                let total_missing: usize = affected.iter().map(|(_, m)| m.len()).sum();
-                crate::outln!(
-                    "{}",
-                    style(format!(
-                        "{} missing dylib(s) across {} package(s)",
-                        total_missing,
-                        affected.len()
-                    ))
-                    .yellow()
-                );
-                for (name, missing) in &affected {
-                    crate::outln!(
-                        "    {} {} ({} missing dylib(s))",
-                        style("⚠").yellow(),
-                        name,
-                        missing.len()
-                    );
-                    for dylib in missing {
-                        crate::outln!("      {} {}", style("•").dim(), dylib);
-                    }
-                }
-                crate::outln!(
-                    "    {}",
-                    style("Run 'stout doctor --fix' to install missing dependencies, or 'stout upgrade <package>' if the dependency soname changed").dim()
-                );
-                issues += 1;
             }
-        } else {
-            crate::outln!("{}", style("skipped (no Cellar)").dim());
+            // The drift check above already reported the scan error.
+            Some(Err(_)) => {
+                crate::outln!("{}", style("skipped (Cellar unreadable)").dim());
+            }
+            None => {
+                crate::outln!("{}", style("skipped (no Cellar)").dim());
+            }
         }
     }
 
@@ -833,15 +947,19 @@ pub async fn run(args: Args) -> Result<()> {
     crate::outln!();
     if issues == 0 {
         crate::outln!("{}", style("Your system is ready to brew!").green().bold());
-    } else {
-        crate::outln!(
-            "{}",
-            style(format!("Found {} issue(s)", issues)).yellow().bold()
-        );
+        crate::outln!();
+        return Ok(());
     }
+
+    crate::outln!(
+        "{}",
+        style(format!("Found {} issue(s)", issues)).yellow().bold()
+    );
     crate::outln!();
 
-    Ok(())
+    // Scripts use `stout doctor && ...` to gate on a healthy prefix, so a
+    // reported issue must also fail the command.
+    anyhow::bail!("doctor found {issues} issue(s)")
 }
 
 #[cfg(target_os = "macos")]
@@ -1144,5 +1262,48 @@ mod opt_link_tests {
         let packages = vec![package("brotli", "1.2.1", keg)];
 
         assert!(!repair_opt_link("brotli", &[dylib], prefix, &packages));
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn unreadable_keg_is_reported_not_counted_as_clean() {
+        let tmp = tempdir().unwrap();
+        let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+        // An unreadable keg makes the placeholder scan fail.
+        let keg = paths.cellar.join("ghost/1.0.0");
+        std::fs::create_dir_all(&keg).unwrap();
+        let mut perms = std::fs::metadata(&keg).unwrap().permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&keg, perms).unwrap();
+
+        let packages = vec![CellarPackage {
+            name: "ghost".to_string(),
+            version: "1.0.0".to_string(),
+            path: keg.clone(),
+            receipt: None,
+        }];
+
+        let results = fix_upgrade_issues_with_cellar(vec![], &packages, &paths, false)
+            .await
+            .unwrap();
+
+        // Restore so the tempdir can be removed.
+        std::fs::set_permissions(&keg, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(results.placeholders_fixed, 0);
+        assert_eq!(
+            results.scan_failures.len(),
+            1,
+            "{:?}",
+            results.scan_failures
+        );
+        assert!(results.scan_failures[0].contains("ghost"));
     }
 }

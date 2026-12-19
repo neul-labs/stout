@@ -271,6 +271,18 @@ pub struct Indexes {
     pub vulnerabilities: Option<IndexEntry>,
 }
 
+/// Whether a `manifest.json` body describes a `stout mirror create` bundle.
+///
+/// Bundle manifests carry a `stout_version` and per-package `formulas`/`casks`
+/// maps; index manifests carry `indexes` (or the legacy flat `index_*`) fields
+/// instead.
+fn is_mirror_bundle_manifest(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    value.get("stout_version").is_some() && value.get("formulas").is_some()
+}
+
 /// Manifest file structure (supports both old flat format and new nested format)
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct Manifest {
@@ -506,11 +518,47 @@ impl IndexSync {
 
     /// Fetch the manifest
     pub async fn fetch_manifest(&self) -> Result<Manifest> {
+        // The HTTP client cannot open a `file://` URL. Catch that here instead
+        // of surfacing a bare "URL scheme is not allowed": the caller either
+        // meant an offline bundle (which the CLI installs from disk) or an index
+        // copy that still needs to be served over HTTP.
+        if self.base_url.starts_with("file://") {
+            let local = self.base_url.trim_start_matches("file://");
+            let problem = if std::path::Path::new(local).is_dir() {
+                "is a local path; an index mirror must be served over HTTP \
+                 (for example `python3 -m http.server` in that directory)"
+            } else {
+                "does not exist (and an index mirror must be served over HTTP \
+                 anyway)"
+            };
+            return Err(Error::InvalidIndex(format!(
+                "{} {problem}. To install from a `stout mirror create` bundle, \
+                 use `--mirror=file:///path/to/bundle`.",
+                self.base_url
+            )));
+        }
+
         let url = format!("{}/manifest.json", self.base_url);
         debug!("Fetching manifest from {}", url);
 
         let response = self.client.get(&url).send().await?.error_for_status()?;
         let body = read_capped(response, MAX_MANIFEST_SIZE).await?;
+
+        // `stout mirror create` also writes a `manifest.json`, but it describes
+        // a package bundle, not an index. Deserializing it as `Manifest`
+        // succeeds (unknown fields are ignored) and fails later with an
+        // unrelated "no formula index hash in manifest" error, so name the
+        // actual problem here.
+        if is_mirror_bundle_manifest(&body) {
+            return Err(Error::InvalidIndex(format!(
+                "{url} is a `stout mirror create` bundle, not an index mirror. \
+                 Bundles are installed from a local directory: \
+                 `stout --mirror=file:///path/to/bundle install <formula>`. \
+                 To sync from an index mirror, point at a URL serving \
+                 manifest.json plus formulas/index.db.zst."
+            )));
+        }
+
         let manifest: Manifest = serde_json::from_slice(&body)?;
 
         Ok(manifest)
@@ -1253,6 +1301,51 @@ mod tests {
             signed_at: Some(signed_at),
             cask_count: Some(3),
         }
+    }
+
+    #[tokio::test]
+    async fn file_url_mirror_reports_an_actionable_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync = IndexSync::permissive(
+            Some(&format!("file://{}", tmp.path().display())),
+            tmp.path(),
+        )
+        .unwrap();
+
+        let err = sync.fetch_manifest().await.unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("must be served over HTTP"), "{message}");
+        assert!(message.contains("--mirror=file://"), "{message}");
+    }
+
+    #[test]
+    fn detects_mirror_bundle_manifest() {
+        let bundle = r#"{
+            "version": "1.0",
+            "created_at": "2025-01-01T00:00:00Z",
+            "stout_version": "0.3.0",
+            "platforms": ["arm64_sonoma"],
+            "formulas": {"count": 1, "packages": {}},
+            "casks": {"count": 0, "packages": {}},
+            "checksums": {"formulas/index.db.zst": "abc"}
+        }"#;
+        assert!(is_mirror_bundle_manifest(bundle.as_bytes()));
+
+        let index_manifest = r#"{
+            "version": "2025.01.01",
+            "created_at": "2025-01-01T00:00:00Z",
+            "indexes": {
+                "formulas": {"db_sha256": "abc", "db_size": 1, "count": 1},
+                "casks": null
+            }
+        }"#;
+        assert!(!is_mirror_bundle_manifest(index_manifest.as_bytes()));
+
+        // Legacy flat index manifests are index manifests too.
+        let legacy = r#"{"version": "1", "created_at": "x", "index_sha256": "abc"}"#;
+        assert!(!is_mirror_bundle_manifest(legacy.as_bytes()));
+
+        assert!(!is_mirror_bundle_manifest(b"not json"));
     }
 
     fn now() -> u64 {

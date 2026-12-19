@@ -138,6 +138,42 @@ sync_on_update = false
 }
 
 #[test]
+fn test_config_rejects_zero_concurrency() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    std::fs::write(
+        paths.config_file(),
+        r#"
+[install]
+parallel_downloads = 0
+"#,
+    )
+    .unwrap();
+
+    let err = Config::load(&paths).unwrap_err().to_string();
+    assert!(
+        err.contains("install.parallel_downloads must be at least 1"),
+        "unexpected error: {err}"
+    );
+
+    std::fs::write(
+        paths.config_file(),
+        r#"
+[install]
+parallel_installs = 0
+"#,
+    )
+    .unwrap();
+
+    let err = Config::load(&paths).unwrap_err().to_string();
+    assert!(
+        err.contains("install.parallel_installs must be at least 1"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn test_config_unknown_keys_reports_removed_and_typo_keys() {
     let tmp = tempdir().unwrap();
     let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));

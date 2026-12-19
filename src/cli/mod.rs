@@ -23,6 +23,7 @@ pub mod lock;
 #[cfg(feature = "man")]
 pub mod man;
 pub mod mirror;
+pub mod mirror_bundle;
 pub mod outdated;
 pub mod pin;
 pub mod pipeline;
@@ -73,6 +74,10 @@ impl CliContext {
             config.index.base_url = url.to_string_lossy().into_owned();
         }
 
+        // A `stout mirror create` bundle is consumed from disk, not synced over
+        // HTTP. Detect it once here so every command sees the same answer.
+        mirror_bundle::detect(&config.index.base_url)?;
+
         Ok(Self { paths, config })
     }
 
@@ -80,6 +85,14 @@ impl CliContext {
     pub fn load_for_write() -> anyhow::Result<Self> {
         let ctx = Self::load()?;
         ctx.paths.ensure_dirs()?;
+
+        // Mutating commands need an index. When `--mirror` points at a bundle,
+        // that bundle *is* the index source; seeding it here means `install`,
+        // `upgrade` and friends work offline without a separate `stout update`.
+        if let Some(bundle) = mirror_bundle::active() {
+            bundle.install_index(&ctx.paths, &ctx.config.security.to_security_policy(), false)?;
+        }
+
         Ok(ctx)
     }
 }
@@ -117,10 +130,12 @@ pub struct Cli {
     #[arg(short, long, global = true)]
     pub quiet: bool,
 
-    /// Use an alternative index base URL (a mirror)
+    /// Use an alternative index source (a mirror or an offline bundle)
     ///
-    /// The URL must serve the same layout as the upstream index
-    /// (`manifest.json`, `formulas/index.db.zst`, `casks/index.db.zst`).
+    /// For an index mirror the URL must serve the same layout as the upstream
+    /// index (`manifest.json`, `formulas/index.db.zst`,
+    /// `casks/index.db.zst`). A `stout mirror create` bundle is used from disk:
+    /// `--mirror=file:///path/to/bundle`.
     #[arg(long, global = true, env = "STOUT_MIRROR")]
     pub mirror: Option<String>,
 

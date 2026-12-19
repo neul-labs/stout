@@ -1,6 +1,6 @@
 //! User configuration
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::paths::Paths;
 use serde::{Deserialize, Serialize};
 
@@ -150,10 +150,30 @@ impl Config {
         if config_path.exists() {
             let contents = std::fs::read_to_string(&config_path)?;
             let config: Config = toml::from_str(&contents)?;
+            config.validate()?;
             Ok(config)
         } else {
             Ok(Self::default())
         }
+    }
+
+    /// Reject values that would break at runtime.
+    ///
+    /// A concurrency of zero builds a zero-permit semaphore, so every command
+    /// that downloads anything would wait forever with no error message.
+    fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            (
+                "install.parallel_downloads",
+                self.install.parallel_downloads,
+            ),
+            ("install.parallel_installs", self.install.parallel_installs),
+        ] {
+            if value == 0 {
+                return Err(Error::InvalidConfig(format!("{name} must be at least 1")));
+            }
+        }
+        Ok(())
     }
 
     /// Save config to file.

@@ -140,8 +140,7 @@ async fn show_formula_info(
     paths: &Paths,
     db: &Database,
 ) -> Result<()> {
-    let formula = sync
-        .fetch_formula_cached(name, info.json_hash.as_deref())
+    let formula = super::mirror_bundle::fetch_formula(sync, name, info.json_hash.as_deref())
         .await
         .context("Failed to fetch formula details")?;
     display_formula_info(&formula, paths, db)
@@ -317,8 +316,7 @@ async fn show_cask_info(
     db: &Database,
 ) -> Result<()> {
     // Fetch full cask data
-    let cask = sync
-        .fetch_cask_cached(token, info.json_hash.as_deref())
+    let cask = super::mirror_bundle::fetch_cask(sync, token, info.json_hash.as_deref())
         .await
         .context("Failed to fetch cask details")?;
 

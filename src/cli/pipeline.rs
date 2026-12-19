@@ -50,7 +50,7 @@ pub async fn fetch_indexed_formula(db: &Database, sync: &IndexSync, name: &str) 
     // Propagate index read errors: treating them as "no hash recorded" would
     // silently downgrade the authenticated fetch to trust-on-first-use.
     let expected_hash = db.get_formula(name)?.and_then(|info| info.json_hash);
-    sync.fetch_formula_cached(name, expected_hash.as_deref())
+    super::mirror_bundle::fetch_formula(sync, name, expected_hash.as_deref())
         .await
         .with_context(|| format!("Failed to fetch formula {}", name))
 }
@@ -80,8 +80,7 @@ pub async fn fetch_indexed_formulas(
 
     let concurrency = concurrency.max(1);
     let fetched = stream::iter(expected.into_iter().map(|(name, hash)| async move {
-        let result = sync
-            .fetch_formula_cached(&name, hash.as_deref())
+        let result = super::mirror_bundle::fetch_formula(sync, &name, hash.as_deref())
             .await
             .map_err(|e| e.to_string());
         (name, result)
@@ -94,24 +93,35 @@ pub async fn fetch_indexed_formulas(
 }
 
 /// Build a [`BottleSpec`] for `platform`, if the formula has a bottle for it.
+///
+/// When `--mirror` points at an offline bundle that contains this bottle, the
+/// bundle's `file://` path and checksum are used instead of the upstream URL.
+/// A bottle missing from the bundle falls back to its upstream URL, so a
+/// partially-populated bundle still works for the rest of the catalog.
 pub fn bottle_spec(
     formula: &Formula,
     name: &str,
     version: &str,
     platform: &str,
 ) -> Option<BottleSpec> {
+    let spec = |url: String, sha256: String| BottleSpec {
+        name: name.to_string(),
+        version: version.to_string(),
+        platform: platform.to_string(),
+        url,
+        sha256,
+    };
+
+    if let Some((url, sha256)) = super::mirror_bundle::bottle(name, platform) {
+        return Some(spec(url, sha256));
+    }
+
     formula
         .bottle_for_platform(platform)
         // A Ruby-parsed bottle without a usable download URL cannot be
         // installed; fall back to a source build instead of requesting "".
         .filter(|bottle| !bottle.url.is_empty())
-        .map(|bottle| BottleSpec {
-            name: name.to_string(),
-            version: version.to_string(),
-            platform: platform.to_string(),
-            url: bottle.url.clone(),
-            sha256: bottle.sha256.clone(),
-        })
+        .map(|bottle| spec(bottle.url.clone(), bottle.sha256.clone()))
 }
 
 /// Write the Homebrew-compatible receipt for an installed keg.

@@ -366,25 +366,29 @@ stout is designed to work alongside existing Homebrew installations:
 
 ## Configuration
 
-Configuration is stored in `~/.stout/config.toml`:
+Configuration is read from `~/.stout/config.toml` (optional, hand-edited):
 
 ```toml
 [index]
 base_url = "https://raw.githubusercontent.com/neul-labs/stout-index/main"
-auto_update = true
-update_interval = 1800  # 30 minutes
 
 [install]
-cellar = "/opt/homebrew/Cellar"
-prefix = "/opt/homebrew"
 parallel_downloads = 4
 parallel_installs = 4
 
-[cache]
-max_size = "2GB"
-formula_ttl = 86400      # 1 day
-download_ttl = 604800    # 7 days
+[security]
+require_signature = false
+allow_unsigned = true
+max_signature_age = 604800
+additional_trusted_keys = []
+
+[sync]
+sync_on_update = true
 ```
+
+Install paths come from the OS (or `STOUT_PREFIX`), not from this file. See
+[docs/configuration.md](documentation/docs/configuration.md) for the full
+reference.
 
 ## Project Structure
 
