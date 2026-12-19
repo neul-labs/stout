@@ -6,6 +6,30 @@ use crate::manifest::{MirrorManifest, PackageInfo};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 
+/// Maximum size of a single downloaded file held in memory (2 GiB).
+const MAX_MIRROR_FILE_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Build an HTTP client with connection/request timeouts so a stalled mirror
+/// cannot hang the process indefinitely.
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(3600))
+        .user_agent(concat!("stout-mirror/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Reject a payload larger than [`MAX_MIRROR_FILE_SIZE`].
+fn check_size(len: u64) -> Result<()> {
+    if len > MAX_MIRROR_FILE_SIZE {
+        return Err(Error::Manifest(format!(
+            "download of {len} bytes exceeds the {MAX_MIRROR_FILE_SIZE}-byte mirror limit"
+        )));
+    }
+    Ok(())
+}
+
 /// Configuration for the mirror client
 #[derive(Debug, Clone)]
 pub struct MirrorClientConfig {
@@ -130,8 +154,11 @@ impl MirrorClient {
         let url = format!("{}/manifest.json", self.config.url.trim_end_matches('/'));
         debug!("Fetching manifest from {}", url);
 
-        let client = reqwest::Client::new();
+        let client = http_client();
         let response = client.get(&url).send().await?;
+        if let Some(len) = response.content_length() {
+            check_size(len)?;
+        }
         let manifest = response.json().await?;
 
         Ok(manifest)
@@ -234,12 +261,16 @@ impl MirrorClient {
 
         debug!("Downloading bottle from {}", url);
 
-        let client = reqwest::Client::new();
+        let client = http_client();
         let response = client.get(&url).send().await?;
         if !response.status().is_success() {
             return Err(Error::Network(response.error_for_status().unwrap_err()));
         }
+        if let Some(len) = response.content_length() {
+            check_size(len)?;
+        }
         let bytes = response.bytes().await?;
+        check_size(bytes.len() as u64)?;
 
         let filename = relative_path
             .rsplit('/')

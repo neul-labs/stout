@@ -20,6 +20,10 @@ pub struct Args {
     #[arg(long, short, default_value = "text")]
     pub format: OutputFormat,
 
+    /// Output JSON (shorthand for --format json)
+    #[arg(long)]
+    pub json: bool,
+
     /// Minimum severity to report (low, medium, high, critical)
     #[arg(long, default_value = "low")]
     pub severity: SeverityArg,
@@ -140,7 +144,12 @@ pub async fn run(args: Args) -> Result<()> {
     let report = db.audit_packages(&packages_to_audit)?;
 
     // Output results
-    match args.format {
+    let format = if args.json {
+        OutputFormat::Json
+    } else {
+        args.format.clone()
+    };
+    match format {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }

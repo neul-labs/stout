@@ -218,6 +218,27 @@ fn test_install_plan_single_package() {
 }
 
 #[test]
+fn test_install_plan_carries_revision() {
+    let mut graph = DependencyGraph::new();
+    graph.add_node("wget");
+
+    let plan = InstallPlan::from_graph(
+        &graph,
+        &["wget"],
+        |name| {
+            let mut info = make_formula_info(name, "1.0.0");
+            info.revision = 2;
+            Some(info)
+        },
+        |_| false,
+    )
+    .unwrap();
+
+    assert_eq!(plan.steps[0].version, "1.0.0");
+    assert_eq!(plan.steps[0].revision, 2);
+}
+
+#[test]
 fn test_install_plan_with_deps() {
     let mut graph = DependencyGraph::new();
     graph.add_edge("wget", "openssl");

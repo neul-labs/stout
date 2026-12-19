@@ -13,6 +13,54 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
+/// Upper bound on a compressed index payload we will buffer in memory.
+const MAX_COMPRESSED_INDEX_SIZE: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+/// Upper bound on a decompressed index payload (guards against zstd bombs from
+/// a hostile or compromised mirror).
+const MAX_DECOMPRESSED_INDEX_SIZE: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+/// Best-effort check that `remote` is strictly older than `local`.
+///
+/// Only returns true when both versions yield a comparable sequence of numeric
+/// segments; unfamiliar version schemes return false so we never block a
+/// legitimate update.
+fn version_is_older(remote: &str, local: &str) -> bool {
+    fn segments(v: &str) -> Vec<u64> {
+        v.split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse().ok())
+            .collect()
+    }
+    let remote = segments(remote);
+    let local = segments(local);
+    if remote.is_empty() || local.is_empty() {
+        return false;
+    }
+    remote < local
+}
+
+/// Stream a response body into memory, aborting as soon as `max` bytes have
+/// been exceeded rather than buffering the whole body first.
+async fn read_capped(mut response: reqwest::Response, max: u64) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length() {
+        if len > max {
+            return Err(Error::InvalidIndex(format!(
+                "index response of {len} bytes exceeds the {max}-byte limit"
+            )));
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if out.len() as u64 + chunk.len() as u64 > max {
+            return Err(Error::InvalidIndex(format!(
+                "index response exceeds the {max}-byte limit"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// Validate a package name for safe use in file paths
 /// Returns an error if the name contains path traversal characters or is empty
 /// Allows slashes for tap formulas (e.g., user/tap/formula)
@@ -27,6 +75,31 @@ pub fn validate_package_name(name: &str) -> Result<()> {
         return Err(Error::InvalidInput(format!(
             "package name '{}' contains invalid characters for file path",
             name
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a single tap path component (the user or repo segment) for safe use
+/// in a fetch URL. Only a conservative character set is allowed so that a
+/// crafted component cannot introduce path traversal or query/URL syntax.
+pub fn validate_tap_component(kind: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(Error::InvalidInput(format!("tap {} cannot be empty", kind)));
+    }
+    if value == "." || value.contains("..") || value.contains('\0') {
+        return Err(Error::InvalidInput(format!(
+            "tap {} '{}' contains invalid characters",
+            kind, value
+        )));
+    }
+    let valid = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !valid {
+        return Err(Error::InvalidInput(format!(
+            "tap {} '{}' contains invalid characters",
+            kind, value
         )));
     }
     Ok(())
@@ -405,12 +478,26 @@ impl IndexSync {
         // Verify signature according to security policy
         self.verify_manifest_signature(&manifest)?;
 
+        // Refuse to downgrade an existing index: an attacker replaying an older
+        // (but still validly signed) manifest must not be able to roll the
+        // client back to known-vulnerable data.
+        if let Ok(existing) = Database::open(db_path.as_ref()) {
+            if let Ok(Some(local)) = existing.version() {
+                if version_is_older(&manifest.version, &local) {
+                    return Err(Error::InvalidIndex(format!(
+                        "refusing to downgrade index from {local} to {}",
+                        manifest.version
+                    )));
+                }
+            }
+        }
+
         // Download compressed formula index
         let url = format!("{}/formulas/index.db.zst", self.base_url);
         info!("Downloading formula index from {}", url);
 
         let response = self.client.get(&url).send().await?;
-        let compressed = response.bytes().await?;
+        let compressed = read_capped(response, MAX_COMPRESSED_INDEX_SIZE).await?;
 
         // Verify checksum
         let mut hasher = Sha256::new();
@@ -427,9 +514,9 @@ impl IndexSync {
 
         // Decompress
         debug!("Decompressing index ({} bytes)", compressed.len());
-        let mut decoder = zstd::Decoder::new(Cursor::new(compressed))?;
+        let decoder = zstd::Decoder::new(Cursor::new(compressed))?;
         let mut decompressed = Vec::new();
-        decoder.read_to_end(&mut decompressed)?;
+        decoder.take(MAX_DECOMPRESSED_INDEX_SIZE).read_to_end(&mut decompressed)?;
 
         // Write to temp file then rename (atomic)
         let db_path = db_path.as_ref();
@@ -469,7 +556,7 @@ impl IndexSync {
         info!("Downloading cask index from {}", url);
 
         let response = self.client.get(&url).send().await?;
-        let compressed = response.bytes().await?;
+        let compressed = read_capped(response, MAX_COMPRESSED_INDEX_SIZE).await?;
 
         // Verify checksum
         let mut hasher = Sha256::new();
@@ -482,9 +569,9 @@ impl IndexSync {
 
         // Decompress to temp file
         debug!("Decompressing cask index ({} bytes)", compressed.len());
-        let mut decoder = zstd::Decoder::new(Cursor::new(&*compressed))?;
+        let decoder = zstd::Decoder::new(Cursor::new(&*compressed))?;
         let mut decompressed = Vec::new();
-        decoder.read_to_end(&mut decompressed)?;
+        decoder.take(MAX_DECOMPRESSED_INDEX_SIZE).read_to_end(&mut decompressed)?;
 
         // Write to temp file
         let temp_path = db_path.as_ref().with_extension("casks.db.tmp");
@@ -567,12 +654,12 @@ impl IndexSync {
             return Err(Error::FormulaNotFound(name.to_string()));
         }
 
-        let compressed = response.bytes().await?;
+        let compressed = read_capped(response, MAX_COMPRESSED_INDEX_SIZE).await?;
 
         // Decompress
-        let mut decoder = zstd::Decoder::new(Cursor::new(compressed))?;
+        let decoder = zstd::Decoder::new(Cursor::new(compressed))?;
         let mut json_bytes = Vec::new();
-        decoder.read_to_end(&mut json_bytes)?;
+        decoder.take(MAX_DECOMPRESSED_INDEX_SIZE).read_to_end(&mut json_bytes)?;
 
         // Parse
         let formula: Formula = serde_json::from_slice(&json_bytes)?;
@@ -592,7 +679,7 @@ impl IndexSync {
             return Err(Error::FormulaNotFound(name.to_string()));
         }
 
-        let json_bytes = response.bytes().await?;
+        let json_bytes = read_capped(response, MAX_COMPRESSED_INDEX_SIZE).await?;
 
         // Parse Homebrew API format and convert to stout format
         let homebrew_formula: HomebrewFormula =
@@ -733,12 +820,12 @@ impl IndexSync {
             return Err(Error::CaskNotFound(token.to_string()));
         }
 
-        let compressed = response.bytes().await?;
+        let compressed = read_capped(response, MAX_COMPRESSED_INDEX_SIZE).await?;
 
         // Decompress
-        let mut decoder = zstd::Decoder::new(Cursor::new(compressed))?;
+        let decoder = zstd::Decoder::new(Cursor::new(compressed))?;
         let mut json_bytes = Vec::new();
-        decoder.read_to_end(&mut json_bytes)?;
+        decoder.take(MAX_DECOMPRESSED_INDEX_SIZE).read_to_end(&mut json_bytes)?;
 
         // Parse
         let cask: Cask = serde_json::from_slice(&json_bytes)?;
@@ -758,7 +845,7 @@ impl IndexSync {
             return Err(Error::CaskNotFound(token.to_string()));
         }
 
-        let json_bytes = response.bytes().await?;
+        let json_bytes = read_capped(response, MAX_COMPRESSED_INDEX_SIZE).await?;
 
         let cask: Cask = serde_json::from_slice(&json_bytes).map_err(|e| {
             warn!("Failed to parse Homebrew API response for {}: {}", token, e);
@@ -817,7 +904,9 @@ impl IndexSync {
         tap_repo: &str,
         name: &str,
     ) -> Result<Cask> {
-        // Validate cask name to prevent path traversal
+        // Validate all path components to prevent path traversal in the URL.
+        validate_tap_component("user", tap_user)?;
+        validate_tap_component("repo", tap_repo)?;
         validate_package_name(name)?;
 
         // Try different repository naming conventions and branches
@@ -860,6 +949,9 @@ impl IndexSync {
 
     /// Validate that a tap's GitHub repository exists.
     pub async fn validate_tap_repo(&self, tap_user: &str, tap_repo: &str) -> Result<()> {
+        validate_tap_component("user", tap_user)?;
+        validate_tap_component("repo", tap_repo)?;
+
         let url = format!("https://github.com/{}/homebrew-{}", tap_user, tap_repo);
 
         debug!("Validating tap repo at {}", url);
@@ -887,7 +979,9 @@ impl IndexSync {
         tap_repo: &str,
         name: &str,
     ) -> Result<Formula> {
-        // Validate package name to prevent path traversal
+        // Validate all path components to prevent path traversal in the URL.
+        validate_tap_component("user", tap_user)?;
+        validate_tap_component("repo", tap_repo)?;
         validate_package_name(name)?;
 
         // Try different repository naming conventions and branches
@@ -957,6 +1051,31 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
+    }
+
+    #[test]
+    fn validate_tap_components_rejects_traversal() {
+        for bad in ["..", "../..", "a/b", "a\\b", "", " ", "a?b", "a b"] {
+            assert!(
+                validate_tap_component("user", bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        for good in ["Homebrew", "user-name", "user_name", "user.name", "a1"] {
+            assert!(
+                validate_tap_component("user", good).is_ok(),
+                "expected {good:?} to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn version_is_older_detects_downgrades() {
+        assert!(version_is_older("2024.01.01", "2024.02.01"));
+        assert!(!version_is_older("2024.02.01", "2024.01.01"));
+        assert!(!version_is_older("2024.01.01", "2024.01.01"));
+        // Unfamiliar/opaque version schemes are never treated as older.
+        assert!(!version_is_older("abc", "def"));
     }
 
     #[test]

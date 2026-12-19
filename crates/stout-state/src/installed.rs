@@ -51,11 +51,58 @@ impl InstalledPackage {
     }
 }
 
-/// Collection of installed packages
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+/// Collection of installed packages.
+///
+/// Serialised to `installed.toml` in the flat, SPEC-documented layout where each
+/// package is a top-level table:
+///
+/// ```toml
+/// [wget]
+/// version = "1.24.5"
+/// ```
+///
+/// Older stout versions wrote a nested `[packages.wget]` layout; [`Load`]ing a
+/// file in that shape is still supported via the manual `Deserialize` impl
+/// below.
+#[derive(Debug, Default, Clone, Serialize)]
 pub struct InstalledPackages {
-    #[serde(default)]
+    #[serde(flatten)]
     pub packages: HashMap<String, InstalledPackage>,
+}
+
+impl<'de> Deserialize<'de> for InstalledPackages {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+
+        let value = toml::Value::deserialize(deserializer)?;
+        let table = match value {
+            toml::Value::Table(table) => table,
+            _ => return Err(D::Error::custom("installed.toml must be a table")),
+        };
+
+        // Legacy nested form: a single `packages` key holding the package map.
+        // Only treat it as legacy when every entry is itself a table, so a
+        // package literally named `packages` is still parsed correctly.
+        if table.len() == 1 {
+            if let Some(toml::Value::Table(inner)) = table.get("packages") {
+                if !inner.is_empty() && inner.values().all(toml::Value::is_table) {
+                    let packages = HashMap::<String, InstalledPackage>::deserialize(
+                        toml::Value::Table(inner.clone()),
+                    )
+                    .map_err(D::Error::custom)?;
+                    return Ok(InstalledPackages { packages });
+                }
+            }
+        }
+
+        let packages =
+            HashMap::<String, InstalledPackage>::deserialize(toml::Value::Table(table))
+                .map_err(D::Error::custom)?;
+        Ok(InstalledPackages { packages })
+    }
 }
 
 impl InstalledPackages {

@@ -26,7 +26,7 @@ pub struct Args {
     pub formulas: Vec<String>,
 
     /// Show what would be done without doing it
-    #[arg(long)]
+    #[arg(long, short = 'n')]
     pub dry_run: bool,
 
     /// Check HEAD packages for updates (does not upgrade, use reinstall)

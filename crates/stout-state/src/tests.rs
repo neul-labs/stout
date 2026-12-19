@@ -250,6 +250,32 @@ fn test_installed_packages_save_and_load() {
 }
 
 #[test]
+fn test_installed_packages_serialize_flat_spec_shape() {
+    let mut installed = InstalledPackages::default();
+    installed.add("wget", "1.24.5", 0, true);
+
+    let text = toml::to_string_pretty(&installed).unwrap();
+    assert!(text.contains("[wget]"), "expected flat SPEC layout, got:\n{text}");
+    assert!(
+        !text.contains("[packages"),
+        "nested packages map should not be emitted:\n{text}"
+    );
+
+    let round_trip: InstalledPackages = toml::from_str(&text).unwrap();
+    assert!(round_trip.is_installed("wget"));
+}
+
+#[test]
+fn test_installed_packages_reads_legacy_nested_shape() {
+    let legacy = "[packages.wget]\n\
+                  version = \"1.24.5\"\n\
+                  installed_at = \"2024-01-01T00:00:00Z\"\n";
+    let parsed: InstalledPackages = toml::from_str(legacy).unwrap();
+    assert!(parsed.is_installed("wget"));
+    assert_eq!(parsed.get("wget").unwrap().version, "1.24.5");
+}
+
+#[test]
 fn test_installed_packages_load_nonexistent_returns_empty() {
     let tmp = tempdir().unwrap();
     let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));

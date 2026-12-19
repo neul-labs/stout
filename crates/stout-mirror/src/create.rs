@@ -444,11 +444,28 @@ async fn download_to(client: &reqwest::Client, url: &str, dest: &Path) -> Result
     if !response.status().is_success() {
         return Err(Error::Network(response.error_for_status().unwrap_err()));
     }
+    if let Some(len) = response.content_length() {
+        check_download_size(len)?;
+    }
 
     let bytes = response.bytes().await?;
+    check_download_size(bytes.len() as u64)?;
     fsutil::write_atomic(dest, &bytes)?;
 
     Ok(bytes.len() as u64)
+}
+
+/// Maximum size of a single file downloaded while building a mirror (2 GiB).
+const MAX_DOWNLOAD_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Reject a download larger than [`MAX_DOWNLOAD_SIZE`].
+fn check_download_size(len: u64) -> Result<()> {
+    if len > MAX_DOWNLOAD_SIZE {
+        return Err(Error::Manifest(format!(
+            "download of {len} bytes exceeds the {MAX_DOWNLOAD_SIZE}-byte limit"
+        )));
+    }
+    Ok(())
 }
 
 /// Get first character of a string (for directory sharding).
@@ -473,6 +490,8 @@ impl SourceIndex {
 
         let client = reqwest::Client::builder()
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(3600))
             .build()?;
 
         Ok(Self {

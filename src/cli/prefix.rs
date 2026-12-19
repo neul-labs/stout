@@ -227,11 +227,17 @@ async fn run_remove(path: PathBuf, remove_packages: bool, force: bool) -> Result
             path.display()
         );
         std::fs::remove_dir_all(&path)?;
+        unregister_prefix(&path)?;
+        println!("{}", style("Prefix removed.").green());
+    } else {
+        // Only the registration was removed; the directory is left intact.
+        unregister_prefix(&path)?;
+        println!(
+            "{}",
+            style("Prefix unregistered (directory left in place; pass --packages to delete it).")
+                .yellow()
+        );
     }
-
-    unregister_prefix(&path)?;
-
-    println!("{}", style("Prefix removed.").green());
 
     Ok(())
 }

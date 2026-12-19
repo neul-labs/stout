@@ -345,10 +345,11 @@ pub async fn run(args: Args) -> Result<()> {
                 installed_version
             );
         }
-    }
 
-    // Save state
-    installed.save(&paths)?;
+        // Persist after each package so an error on a later package cannot
+        // discard the state of packages already reinstalled.
+        installed.save(&paths)?;
+    }
 
     Ok(())
 }

@@ -88,7 +88,7 @@ async fn list_services() -> Result<()> {
         let pkg = installed
             .get(name)
             .with_context(|| format!("package '{}' is in installed list but not found", name))?;
-        let install_path = paths.cellar.join(name).join(&pkg.version);
+        let install_path = paths.cellar.join(name).join(stout_state::version_string(&pkg.version, pkg.revision));
 
         // Look for service files
         let service_files = find_service_files(&install_path);
@@ -129,7 +129,7 @@ async fn start_service(name: &str) -> Result<()> {
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("Formula '{}' is not installed", name))?;
 
-    let install_path = paths.cellar.join(name).join(&pkg.version);
+    let install_path = paths.cellar.join(name).join(stout_state::version_string(&pkg.version, pkg.revision));
     let service_files = find_service_files(&install_path);
 
     if service_files.is_empty() {
@@ -178,7 +178,7 @@ async fn stop_service(name: &str) -> Result<()> {
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("Formula '{}' is not installed", name))?;
 
-    let install_path = paths.cellar.join(name).join(&pkg.version);
+    let install_path = paths.cellar.join(name).join(stout_state::version_string(&pkg.version, pkg.revision));
     let service_files = find_service_files(&install_path);
 
     if service_files.is_empty() {
@@ -232,7 +232,7 @@ async fn run_service(name: &str) -> Result<()> {
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("Formula '{}' is not installed", name))?;
 
-    let install_path = paths.cellar.join(name).join(&pkg.version);
+    let install_path = paths.cellar.join(name).join(stout_state::version_string(&pkg.version, pkg.revision));
     let service_files = find_service_files(&install_path);
 
     if service_files.is_empty() {
@@ -279,7 +279,7 @@ async fn info_service(name: &str) -> Result<()> {
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("Formula '{}' is not installed", name))?;
 
-    let install_path = paths.cellar.join(name).join(&pkg.version);
+    let install_path = paths.cellar.join(name).join(stout_state::version_string(&pkg.version, pkg.revision));
     let service_files = find_service_files(&install_path);
 
     crate::output::say(format!(

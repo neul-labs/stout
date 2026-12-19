@@ -36,7 +36,9 @@ pub fn verify_mirror_signature(raw: &str) -> Result<()> {
 }
 
 fn verify_signed_manifest(manifest: &stout_index::SignedManifest, source: &str) -> Result<()> {
-    let verifier = stout_index::SignatureVerifier::new()?;
+    // Use the default trusted key set, which enforces the 7-day freshness
+    // window so an old signature cannot be replayed indefinitely.
+    let verifier = stout_index::TrustedKeys::default().verifier()?;
     if verifier.verify_manifest(manifest)? {
         Ok(())
     } else {

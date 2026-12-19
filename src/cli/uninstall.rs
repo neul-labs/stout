@@ -18,7 +18,7 @@ pub struct Args {
     pub formulas: Vec<String>,
 
     /// Remove even if other packages depend on it, or remove untracked Cellar packages
-    #[arg(long)]
+    #[arg(long, short = 'f')]
     pub force: bool,
 
     /// Show what would be done without doing it
@@ -126,10 +126,13 @@ pub async fn run(args: Args) -> Result<()> {
         } else {
             bail!("{} is not installed", name);
         }
-    }
 
-    if !args.dry_run {
-        installed.save(&paths)?;
+        // Persist after each package so a later failure (or an early bail on a
+        // missing package) can never leave already-removed packages still
+        // listed in installed.toml.
+        if !args.dry_run {
+            installed.save(&paths)?;
+        }
     }
 
     Ok(())

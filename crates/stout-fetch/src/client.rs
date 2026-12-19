@@ -52,6 +52,10 @@ impl DownloadClient {
     pub fn new(cache: DownloadCache, max_concurrent: usize) -> Result<Self> {
         let client = Client::builder()
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
+            // Bound connection setup and the overall request so a stalled
+            // server cannot hang a download indefinitely.
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(3600))
             .build()
             .map_err(Error::Http)?;
 

@@ -133,7 +133,8 @@ pub async fn run(args: Args) -> Result<()> {
         "\n{}",
         style("Run 'stout search <query>' to find packages").dim()
     );
-    std::process::exit(1);
+    // Package not found is documented as exit code 3.
+    std::process::exit(3);
 }
 
 async fn show_formula_info(
