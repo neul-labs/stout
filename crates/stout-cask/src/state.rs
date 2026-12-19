@@ -16,6 +16,10 @@ pub struct InstalledCask {
     pub auto_updates: bool,
     #[serde(default)]
     pub artifacts: Vec<InstalledArtifact>,
+    /// `pkgutil` receipt ids registered by a PKG installer. Recorded at install
+    /// time so uninstall can forget them even without the cask definition.
+    #[serde(default)]
+    pub pkg_receipts: Vec<String>,
 }
 
 /// Sentinel stored when an imported cask's version could not be determined.
@@ -34,6 +38,7 @@ impl InstalledCask {
             artifact_path: PathBuf::new(),
             auto_updates: false,
             artifacts: Vec::new(),
+            pkg_receipts: Vec::new(),
         }
     }
 }
@@ -136,6 +141,7 @@ impl InstalledCasks {
                 },
                 auto_updates: false,
                 artifacts: Vec::new(),
+                pkg_receipts: Vec::new(),
             });
 
             if migrate_from_cache && !version.is_empty() {
@@ -369,6 +375,7 @@ mod tests {
                 installed_path: PathBuf::from(artifact),
                 preexisting: false,
             }],
+            pkg_receipts: Vec::new(),
         }
     }
 

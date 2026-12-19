@@ -7,7 +7,6 @@ use console::style;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
-
 // 5-minute timeout per cask install (covers large app bundles like Handbrake/Raycast)
 pub(crate) const CASK_INSTALL_TIMEOUT_SECS: u64 = 300;
 
@@ -18,19 +17,36 @@ pub(crate) enum CaskInstallOutcome {
     Failed(stout_cask::Error),
 }
 
-/// Install one resolved cask with the standard timeout.
-///
-/// Both `install` and `upgrade` resolve casks the same way and then run them
-/// sequentially (terminal access for sudo, DMG mounting, ...), so the timeout
-/// and error classification live here rather than in each command.
-pub(crate) async fn install_one_cask(
-    cask: &stout_index::Cask,
+/// A resolved cask whose artifact has been downloaded and verified.
+pub(crate) struct CaskInstallItem {
+    pub token: String,
+    pub prepared: Option<stout_cask::PreparedCaskInstall>,
+    pub error: Option<anyhow::Error>,
+}
+
+/// Progress reported while a batch of casks is installed.
+pub(crate) enum CaskBatchEvent<'a> {
+    /// An install actually started. Casks can start in a different order than
+    /// they were requested once earlier ones finish.
+    Started {
+        token: &'a str,
+        artifact_type: stout_cask::ArtifactType,
+    },
+    /// An install finished.
+    Finished {
+        token: &'a str,
+        outcome: &'a CaskInstallOutcome,
+    },
+}
+
+/// Install one prepared cask under the standard timeout.
+async fn install_prepared_timed(
+    prepared: stout_cask::PreparedCaskInstall,
     paths: &Paths,
-    options: &stout_cask::CaskInstallOptions,
 ) -> CaskInstallOutcome {
     match tokio::time::timeout(
         std::time::Duration::from_secs(CASK_INSTALL_TIMEOUT_SECS),
-        stout_cask::install_cask(cask, paths, options),
+        stout_cask::install_prepared_cask(prepared, paths),
     )
     .await
     {
@@ -38,6 +54,19 @@ pub(crate) async fn install_one_cask(
         Ok(Ok(path)) => CaskInstallOutcome::Installed(path),
         Ok(Err(e)) => CaskInstallOutcome::Failed(e),
     }
+}
+
+/// Concurrency used for cask artifact installs.
+pub(crate) fn cask_concurrency(config: &Config, jobs: Option<usize>) -> usize {
+    jobs.filter(|jobs| *jobs > 0)
+        .unwrap_or_else(|| config.install.parallel_installs.max(1) as usize)
+        .max(1)
+}
+
+/// Concurrency used for cask artifact transfers, which follow the same knob as
+/// bottle downloads.
+pub(crate) fn cask_download_concurrency(config: &Config) -> usize {
+    config.install.parallel_downloads.max(1) as usize
 }
 use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
 use stout_index::{Database, Formula, FormulaInfo, IndexSync};
@@ -73,7 +102,7 @@ pub struct Args {
     #[arg(long)]
     pub keep_bottles: bool,
 
-    /// Number of parallel jobs for source builds
+    /// Number of parallel jobs for source builds and cask downloads/installs
     #[arg(long, short = 'j')]
     pub jobs: Option<usize>,
 
@@ -1390,10 +1419,8 @@ async fn install_casks(
         if casks.len() == 1 { "cask" } else { "casks" }
     );
 
-    // Phase 1: resolve cask metadata. The actual transfer happens inside
-    // `install_cask`, which downloads the artifact and records every path it
-    // created (app bundle, binaries, ... plus zap targets), so only resolve the
-    // casks up front and skip a redundant transfer here.
+    // Phase 1: resolve cask metadata. The actual transfer happens in phase 2,
+    // so only resolve the casks up front and skip a redundant transfer here.
     let downloads = resolve_casks(casks, db, config, paths).await;
 
     if args.dry_run {
@@ -1427,84 +1454,102 @@ async fn install_casks(
         return Ok(0);
     }
 
-    // Phase 2: Install all casks sequentially (terminal access for sudo, etc.).
-    // `install_cask` owns the cask state file: it serialises writers with a
-    // `StateLock`, writes atomically, and records the full artifact list so that
-    // uninstall and `--zap` can later remove everything that was installed.
-    let mut installed_count: usize = 0;
-    let mut errors: Vec<(String, anyhow::Error)> = Vec::new();
+    let install_options = stout_cask::CaskInstallOptions {
+        force: args.force,
+        no_verify: args.no_verify,
+        appdir: args.appdir.as_deref().map(std::path::PathBuf::from),
+        dry_run: false,
+    };
+    let concurrency = cask_concurrency(config, args.jobs);
 
-    for dl in downloads {
-        let CaskDownload {
-            token,
-            cask,
-            artifact_type,
-            error,
-            ..
-        } = dl;
-
-        if let Some(e) = error {
-            crate::outln!(
-                "  {} {} - {}",
-                style("✗").red(),
-                style(&token).yellow(),
-                style(&e).dim()
-            );
-            errors.push((token, e));
-            continue;
-        }
-
-        let cask = match cask {
-            Some(c) => c,
-            None => continue,
-        };
-
+    // Phase 2: download and verify every artifact concurrently.
+    let to_download = downloads.iter().filter(|dl| dl.error.is_none()).count();
+    if to_download > 0 {
         crate::outln!(
-            "  {} {} {}",
-            style("→").cyan(),
-            style(&token).yellow(),
-            style(format!("({})", artifact_type.extension())).dim(),
+            "\n{} {} cask artifact{}...",
+            style("Downloading").cyan(),
+            to_download,
+            if to_download == 1 { "" } else { "s" }
         );
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
-        let _ = std::io::stderr().flush();
+    }
+    let prepared = prepare_casks(
+        downloads,
+        paths,
+        &install_options,
+        cask_download_concurrency(config),
+    )
+    .await;
 
-        let install_options = stout_cask::CaskInstallOptions {
-            force: args.force,
-            no_verify: args.no_verify,
-            appdir: args.appdir.as_deref().map(std::path::PathBuf::from),
-            dry_run: false,
-        };
-
-        match install_one_cask(&cask, paths, &install_options).await {
-            CaskInstallOutcome::TimedOut => {
+    let mut errors: Vec<(String, anyhow::Error)> = Vec::new();
+    let mut ready = Vec::new();
+    for item in prepared {
+        match item.prepared {
+            Some(prepared) => ready.push(prepared),
+            None => {
+                let e = item
+                    .error
+                    .unwrap_or_else(|| anyhow::anyhow!("cask preparation failed"));
                 crate::outln!(
                     "  {} {} - {}",
                     style("✗").red(),
-                    style(&token).yellow(),
-                    style(format!(
-                        "install timed out after {}s",
-                        CASK_INSTALL_TIMEOUT_SECS
-                    ))
-                    .dim()
-                );
-                errors.push((
-                    token,
-                    anyhow::anyhow!("install timed out after {}s", CASK_INSTALL_TIMEOUT_SECS),
-                ));
-            }
-            CaskInstallOutcome::Installed(_install_path) => {
-                installed_count += 1;
-                crate::outln!("  {} {}", style("✓").green(), token);
-            }
-            CaskInstallOutcome::Failed(e) => {
-                crate::outln!(
-                    "  {} {} - {}",
-                    style("✗").red(),
-                    style(&token).yellow(),
+                    style(&item.token).yellow(),
                     style(&e).dim()
                 );
-                errors.push((token, anyhow::Error::new(e).context("install failed")));
+                errors.push((item.token, e));
+            }
+        }
+    }
+
+    // Phase 3: install the artifacts concurrently. `install_prepared_cask`
+    // owns the cask state file: it serialises writers with a `StateLock`,
+    // writes atomically, and records the full artifact list so that uninstall
+    // and `--zap` can later remove everything that was installed.
+    let outcomes = install_casks_concurrently(ready, paths, concurrency, |event| match event {
+        CaskBatchEvent::Started {
+            token,
+            artifact_type,
+        } => {
+            crate::outln!(
+                "  {} {} {}",
+                style("→").cyan(),
+                style(token).yellow(),
+                style(format!("({})", artifact_type.extension())).dim(),
+            );
+        }
+        CaskBatchEvent::Finished { token, outcome } => match outcome {
+            CaskInstallOutcome::Installed(_) => {
+                crate::outln!("  {} {}", style("✓").green(), token);
+            }
+            CaskInstallOutcome::TimedOut => crate::outln!(
+                "  {} {} - {}",
+                style("✗").red(),
+                style(token).yellow(),
+                style(format!(
+                    "install timed out after {}s",
+                    CASK_INSTALL_TIMEOUT_SECS
+                ))
+                .dim()
+            ),
+            CaskInstallOutcome::Failed(e) => crate::outln!(
+                "  {} {} - {}",
+                style("✗").red(),
+                style(token).yellow(),
+                style(&e).dim()
+            ),
+        },
+    })
+    .await;
+
+    let mut installed_count = 0usize;
+    for (token, outcome) in outcomes {
+        match outcome {
+            CaskInstallOutcome::Installed(_) => installed_count += 1,
+            CaskInstallOutcome::TimedOut => errors.push((
+                token,
+                anyhow::anyhow!("install timed out after {}s", CASK_INSTALL_TIMEOUT_SECS),
+            )),
+            CaskInstallOutcome::Failed(e) => {
+                errors.push((token, anyhow::Error::new(e).context("install failed")))
             }
         }
     }
@@ -1525,7 +1570,6 @@ async fn install_casks(
 pub(crate) struct CaskDownload {
     pub token: String,
     pub cask: Option<stout_index::Cask>,
-    pub artifact_type: stout_cask::ArtifactType,
     pub error: Option<anyhow::Error>,
 }
 
@@ -1535,7 +1579,6 @@ impl CaskDownload {
         Self {
             token,
             cask: None,
-            artifact_type: stout_cask::ArtifactType::Dmg,
             error: Some(error),
         }
     }
@@ -1554,7 +1597,6 @@ pub(crate) async fn resolve_casks(
 ) -> Vec<CaskDownload> {
     use futures_util::stream::{FuturesUnordered, StreamExt};
     use std::sync::Arc;
-    use stout_cask;
 
     let index_base_url = config.index.base_url.clone();
     let security_policy = config.security.to_security_policy();
@@ -1651,24 +1693,18 @@ pub(crate) async fn resolve_casks(
                     }
                 };
 
-                let url = match cask.download_url() {
-                    Some(u) => u.to_string(),
-                    None => {
-                        return (
-                            idx,
-                            CaskDownload::failure(token, anyhow::anyhow!("no download URL")),
-                        )
-                    }
-                };
-
-                let artifact_type = stout_cask::detect_artifact_type_from_cask(&cask, &url);
+                if cask.download_url().is_none() {
+                    return (
+                        idx,
+                        CaskDownload::failure(token, anyhow::anyhow!("no download URL")),
+                    );
+                }
 
                 (
                     idx,
                     CaskDownload {
                         token,
                         cask: Some(cask),
-                        artifact_type,
                         error: None,
                     },
                 )
@@ -1691,4 +1727,424 @@ pub(crate) async fn resolve_casks(
     }
 
     results
+}
+
+/// Download and verify the artifact for every resolved cask, preserving the
+/// original order of `downloads`.
+///
+/// Transfers run concurrently (bounded by `concurrency`); nothing is installed
+/// here. Failures are returned per cask so one bad cask does not abort the
+/// batch.
+pub(crate) async fn prepare_casks(
+    downloads: Vec<CaskDownload>,
+    paths: &Paths,
+    options: &stout_cask::CaskInstallOptions,
+    concurrency: usize,
+) -> Vec<CaskInstallItem> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
+    // One reporter for the whole batch: concurrent transfers drawn by separate
+    // reporter groups would fight over the terminal.
+    let progress = stout_fetch::ProgressReporter::new();
+    let mut results: Vec<Option<CaskInstallItem>> = (0..downloads.len()).map(|_| None).collect();
+
+    let mut futures: FuturesUnordered<_> = downloads
+        .into_iter()
+        .enumerate()
+        .map(|(idx, dl)| {
+            let semaphore = Arc::clone(&semaphore);
+            let options = options.clone();
+            let progress = &progress;
+
+            async move {
+                let CaskDownload {
+                    token, cask, error, ..
+                } = dl;
+
+                if let Some(error) = error {
+                    return (
+                        idx,
+                        CaskInstallItem {
+                            token,
+                            prepared: None,
+                            error: Some(error),
+                        },
+                    );
+                }
+
+                let Some(cask) = cask else {
+                    return (
+                        idx,
+                        CaskInstallItem {
+                            token,
+                            prepared: None,
+                            error: Some(anyhow::anyhow!("cask metadata missing")),
+                        },
+                    );
+                };
+
+                let _permit = match semaphore.acquire().await {
+                    Ok(permit) => permit,
+                    Err(e) => {
+                        return (
+                            idx,
+                            CaskInstallItem {
+                                token,
+                                prepared: None,
+                                error: Some(anyhow::anyhow!("cask download cancelled: {}", e)),
+                            },
+                        )
+                    }
+                };
+
+                match stout_cask::prepare_cask_install_with_progress(
+                    &cask,
+                    paths,
+                    &options,
+                    Some(progress),
+                )
+                .await
+                {
+                    Ok(prepared) => (
+                        idx,
+                        CaskInstallItem {
+                            token,
+                            prepared: Some(prepared),
+                            error: None,
+                        },
+                    ),
+                    Err(e) => (
+                        idx,
+                        CaskInstallItem {
+                            token,
+                            prepared: None,
+                            error: Some(anyhow::Error::new(e)),
+                        },
+                    ),
+                }
+            }
+        })
+        .collect();
+
+    while let Some((idx, item)) = futures.next().await {
+        results[idx] = Some(item);
+    }
+
+    results
+        .into_iter()
+        .map(|item| item.expect("every cask preparation records a result"))
+        .collect()
+}
+
+/// Flush the "starting" line before an install that may prompt on the
+/// terminal (PKG sudo prompt, DMG license agreement).
+fn flush_progress() {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+}
+
+/// Install prepared casks concurrently, returning results in input order.
+///
+/// Two safeguards keep concurrent installs from corrupting each other:
+/// - installs whose expected destination paths overlap never run at the same
+///   time (two casks providing the same `.app` or binary);
+/// - installs that need the terminal (PKG sudo prompts, SLA-licensed DMGs) run
+///   one at a time, after the concurrent batch, because two prompts cannot
+///   share a terminal.
+pub(crate) async fn install_casks_concurrently<F>(
+    items: Vec<stout_cask::PreparedCaskInstall>,
+    paths: &Paths,
+    concurrency: usize,
+    mut on_event: F,
+) -> Vec<(String, CaskInstallOutcome)>
+where
+    F: for<'a> FnMut(CaskBatchEvent<'a>),
+{
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+
+    let concurrency = concurrency.max(1);
+    let tokens: Vec<String> = items.iter().map(|item| item.token().to_string()).collect();
+    let artifact_types: Vec<stout_cask::ArtifactType> =
+        items.iter().map(|item| item.artifact_type).collect();
+    let destinations: Vec<HashSet<std::path::PathBuf>> = items
+        .iter()
+        .map(|item| item.destinations().iter().cloned().collect())
+        .collect();
+    let requires_terminal: Vec<bool> = items.iter().map(|item| item.requires_terminal()).collect();
+
+    let mut slots: Vec<Option<stout_cask::PreparedCaskInstall>> =
+        items.into_iter().map(Some).collect();
+    let mut outcomes: Vec<Option<CaskInstallOutcome>> = (0..slots.len()).map(|_| None).collect();
+
+    let mut queued: std::collections::VecDeque<usize> = (0..slots.len())
+        .filter(|&idx| !requires_terminal[idx])
+        .collect();
+    let serial: Vec<usize> = (0..slots.len())
+        .filter(|&idx| requires_terminal[idx])
+        .collect();
+
+    let mut running = FuturesUnordered::new();
+    let mut active: Vec<usize> = Vec::new();
+
+    while !queued.is_empty() || !running.is_empty() {
+        // Start as many queued installs as the limit and destination
+        // conflicts allow.
+        let mut i = 0;
+        while running.len() < concurrency && i < queued.len() {
+            let idx = queued[i];
+            let conflict = active
+                .iter()
+                .any(|&other| !destinations[other].is_disjoint(&destinations[idx]));
+            if conflict {
+                i += 1;
+                continue;
+            }
+            queued.remove(i);
+            active.push(idx);
+            on_event(CaskBatchEvent::Started {
+                token: &tokens[idx],
+                artifact_type: artifact_types[idx],
+            });
+            flush_progress();
+            let item = slots[idx].take().expect("queued install is still pending");
+            running.push(async move { (idx, install_prepared_timed(item, paths).await) });
+        }
+
+        match running.next().await {
+            Some((idx, outcome)) => {
+                active.retain(|&other| other != idx);
+                on_event(CaskBatchEvent::Finished {
+                    token: &tokens[idx],
+                    outcome: &outcome,
+                });
+                outcomes[idx] = Some(outcome);
+            }
+            // The start loop above always makes progress while the queue is
+            // non-empty, so an empty `running` means everything is done.
+            None => break,
+        }
+    }
+
+    for idx in serial {
+        on_event(CaskBatchEvent::Started {
+            token: &tokens[idx],
+            artifact_type: artifact_types[idx],
+        });
+        flush_progress();
+        let item = slots[idx].take().expect("serial install is still pending");
+        let outcome = install_prepared_timed(item, paths).await;
+        on_event(CaskBatchEvent::Finished {
+            token: &tokens[idx],
+            outcome: &outcome,
+        });
+        outcomes[idx] = Some(outcome);
+    }
+
+    tokens
+        .into_iter()
+        .zip(outcomes)
+        .map(|(token, outcome)| (token, outcome.expect("every install records an outcome")))
+        .collect()
+}
+
+#[cfg(test)]
+mod cask_tests {
+    use super::*;
+    use stout_index::{Cask, CaskArtifact, CaskDependsOn, CaskSha256};
+
+    fn cask(token: &str, app: &str) -> Cask {
+        Cask {
+            token: token.to_string(),
+            name: vec![app.to_string()],
+            version: "1.0".to_string(),
+            desc: None,
+            homepage: None,
+            tap: String::new(),
+            url: Some(format!("https://example.invalid/{app}.dmg")),
+            sha256: CaskSha256::default(),
+            artifacts: vec![CaskArtifact {
+                artifact_type: "app".to_string(),
+                source: Some(format!("{app}.app")),
+                stanza: None,
+            }],
+            depends_on: CaskDependsOn::default(),
+            caveats: None,
+            auto_updates: false,
+            deprecated: false,
+            disabled: false,
+            container: None,
+            url_specs: HashMap::new(),
+        }
+    }
+
+    /// A prepared item whose install is a no-op (dry run) but whose
+    /// destinations and terminal requirement are what the scheduler sees.
+    fn prepared(
+        token: &str,
+        app: &str,
+        destinations: Vec<std::path::PathBuf>,
+        requires_terminal: bool,
+    ) -> stout_cask::PreparedCaskInstall {
+        stout_cask::PreparedCaskInstall {
+            cask: cask(token, app),
+            options: stout_cask::CaskInstallOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            artifact_path: std::path::PathBuf::from("/Applications"),
+            artifact_type: stout_cask::ArtifactType::Dmg,
+            destinations,
+            requires_terminal,
+        }
+    }
+
+    fn record(events: &mut Vec<String>) -> impl for<'a> FnMut(CaskBatchEvent<'a>) + '_ {
+        move |event| match event {
+            CaskBatchEvent::Started { token, .. } => events.push(format!("start:{token}")),
+            CaskBatchEvent::Finished { token, .. } => events.push(format!("finish:{token}")),
+        }
+    }
+
+    fn paths(tmp: &tempfile::TempDir) -> Paths {
+        Paths::new(tmp.path().join("stout"), tmp.path().join("prefix"))
+    }
+
+    #[tokio::test]
+    async fn casks_install_concurrently_and_keep_input_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        let items = vec![
+            prepared(
+                "a",
+                "A",
+                vec![std::path::PathBuf::from("/Applications/A.app")],
+                false,
+            ),
+            prepared(
+                "b",
+                "B",
+                vec![std::path::PathBuf::from("/Applications/B.app")],
+                false,
+            ),
+            prepared(
+                "c",
+                "C",
+                vec![std::path::PathBuf::from("/Applications/C.app")],
+                false,
+            ),
+        ];
+
+        let mut events = Vec::new();
+        let outcomes = install_casks_concurrently(items, &paths, 3, record(&mut events)).await;
+
+        // Results stay in input order regardless of completion order.
+        let tokens: Vec<&str> = outcomes.iter().map(|(token, _)| token.as_str()).collect();
+        assert_eq!(tokens, vec!["a", "b", "c"]);
+        assert!(outcomes
+            .iter()
+            .all(|(_, outcome)| matches!(outcome, CaskInstallOutcome::Installed(_))));
+
+        // Every cask started before any of them finished.
+        assert!(events[0].starts_with("start:"));
+        assert!(events[1].starts_with("start:"));
+        assert!(events[2].starts_with("start:"));
+    }
+
+    #[tokio::test]
+    async fn conflicting_destinations_never_install_concurrently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        let shared = vec![std::path::PathBuf::from("/Applications/Same.app")];
+        let items = vec![
+            prepared("a", "Same", shared.clone(), false),
+            prepared("b", "Same", shared, false),
+        ];
+
+        let mut events = Vec::new();
+        let outcomes = install_casks_concurrently(items, &paths, 2, record(&mut events)).await;
+
+        assert_eq!(events, vec!["start:a", "finish:a", "start:b", "finish:b"]);
+        assert_eq!(outcomes.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn terminal_installs_run_alone_after_the_batch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        let items = vec![
+            prepared(
+                "a",
+                "A",
+                vec![std::path::PathBuf::from("/Applications/A.app")],
+                false,
+            ),
+            prepared(
+                "b",
+                "B",
+                vec![std::path::PathBuf::from("/Applications/B.app")],
+                true,
+            ),
+            prepared(
+                "c",
+                "C",
+                vec![std::path::PathBuf::from("/Applications/C.app")],
+                false,
+            ),
+        ];
+
+        let mut events = Vec::new();
+        let outcomes = install_casks_concurrently(items, &paths, 3, record(&mut events)).await;
+
+        assert_eq!(outcomes.len(), 3);
+        // The terminal install starts last, after the concurrent batch is done.
+        assert_eq!(events.last().map(String::as_str), Some("finish:b"));
+        let started: Vec<&String> = events
+            .iter()
+            .filter(|event| event.starts_with("start:"))
+            .collect();
+        assert_eq!(started.last().map(|event| event.as_str()), Some("start:b"));
+        let first_b_start = events.iter().position(|event| event == "start:b").unwrap();
+        assert!(events[..first_b_start]
+            .iter()
+            .all(|event| event != "start:b"));
+        assert_eq!(
+            events[..first_b_start]
+                .iter()
+                .filter(|event| event.starts_with("finish:"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_casks_preserves_order_and_reports_resolution_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        let options = stout_cask::CaskInstallOptions {
+            dry_run: true,
+            ..Default::default()
+        };
+        let downloads = vec![
+            CaskDownload {
+                token: "ok".to_string(),
+                cask: Some(cask("ok", "Ok")),
+                error: None,
+            },
+            CaskDownload::failure("broken".to_string(), anyhow::anyhow!("resolution failed")),
+        ];
+
+        let prepared = prepare_casks(downloads, &paths, &options, 2).await;
+
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(prepared[0].token, "ok");
+        assert!(prepared[0].prepared.is_some());
+        assert_eq!(prepared[1].token, "broken");
+        assert!(prepared[1].prepared.is_none());
+        assert!(prepared[1]
+            .error
+            .as_ref()
+            .is_some_and(|error| error.to_string().contains("resolution failed")));
+    }
 }

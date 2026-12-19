@@ -106,6 +106,23 @@ pub(crate) fn quoted_list(line: &str) -> Vec<String> {
     result
 }
 
+/// Extract every double-quoted string in `text` (escape-aware).
+pub(crate) fn quoted_strings(text: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        match closing_quote_index(after) {
+            Some(end) => {
+                result.push(after[..end].to_string());
+                rest = &after[end + 1..];
+            }
+            None => break,
+        }
+    }
+    result
+}
+
 /// Remove content inside `do ... end` blocks and `def ... end` methods
 /// to avoid matching fields inside install/test/etc. methods.
 pub(crate) fn strip_block_bodies(content: &str) -> String {
@@ -329,10 +346,7 @@ mod tests {
             extract_quoted(line, "desc").as_deref(),
             Some(r#"Use \"x\" now"#)
         );
-        assert_eq!(
-            first_quoted(line).as_deref(),
-            Some(r#"Use \"x\" now"#)
-        );
+        assert_eq!(first_quoted(line).as_deref(), Some(r#"Use \"x\" now"#));
         assert_eq!(
             quoted_after_key(r#"head "u", branch: "a\"b""#, "branch").as_deref(),
             Some(r#"a\"b"#)
@@ -342,9 +356,6 @@ mod tests {
     #[test]
     fn quoted_helpers_honor_escaped_backslashes() {
         // `\\` is an escaped backslash, so the following quote closes.
-        assert_eq!(
-            first_quoted(r#""a\\""#).as_deref(),
-            Some("a\\\\")
-        );
+        assert_eq!(first_quoted(r#""a\\""#).as_deref(), Some("a\\\\"));
     }
 }

@@ -39,21 +39,10 @@ pub struct Formula {
     #[serde(default)]
     pub dependencies: Dependencies,
 
-    #[serde(default)]
-    pub aliases: Vec<String>,
-
-    #[serde(default)]
-    pub conflicts_with: Vec<String>,
-
     pub caveats: Option<String>,
 
     #[serde(default)]
     pub flags: FormulaFlags,
-
-    pub service: Option<serde_json::Value>,
-
-    #[serde(default)]
-    pub meta: FormulaMeta,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -188,19 +177,9 @@ pub struct Dependent {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FormulaFlags {
     #[serde(default)]
-    pub keg_only: bool,
-    #[serde(default)]
     pub deprecated: bool,
     #[serde(default)]
     pub disabled: bool,
-    #[serde(default)]
-    pub has_post_install: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct FormulaMeta {
-    pub ruby_source_path: Option<String>,
-    pub tap_git_head: Option<String>,
 }
 
 impl Formula {
@@ -291,20 +270,11 @@ pub struct HomebrewFormula {
     pub recommended_dependencies: Vec<String>,
     #[serde(default)]
     pub optional_dependencies: Vec<String>,
-    #[serde(default)]
-    pub aliases: Vec<String>,
-    #[serde(default)]
-    pub conflicts_with: Vec<String>,
     pub caveats: Option<String>,
     #[serde(default)]
     pub deprecated: bool,
     #[serde(default)]
     pub disabled: bool,
-    #[serde(default)]
-    pub keg_only: bool,
-    #[serde(default)]
-    pub post_install_defined: bool,
-    pub service: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -406,17 +376,11 @@ impl From<HomebrewFormula> for Formula {
                 optional: hb.optional_dependencies,
                 recommended: hb.recommended_dependencies,
             },
-            aliases: hb.aliases,
-            conflicts_with: hb.conflicts_with,
             caveats: hb.caveats,
             flags: FormulaFlags {
-                keg_only: hb.keg_only,
                 deprecated: hb.deprecated,
                 disabled: hb.disabled,
-                has_post_install: hb.post_install_defined,
             },
-            service: hb.service,
-            meta: FormulaMeta::default(),
         }
     }
 }

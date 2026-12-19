@@ -156,6 +156,9 @@ dirs.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [profile.release]
 lto = true
 codegen-units = 1

@@ -666,7 +666,9 @@ with the `--cask` flag:
 | Upgrade | `stout upgrade --cask [cask]...` |
 
 `stout uninstall --cask --zap <cask>` also removes associated preferences and
-caches.
+caches. A cask's `uninstall` stanza is honored as well: `delete`/`trash` paths
+are removed, `pkgutil` receipts are forgotten, and `launchctl` services are
+unloaded (see [Casks](casks.md#uninstall)).
 
 ---
 
@@ -702,6 +704,11 @@ stout bundle dump > Brewfile
 # Check status
 stout bundle check
 ```
+
+Only tap, formula, cask, `mas`, `whalebrew`, and `vscode` names are honored.
+Other Brewfile DSL options (for example `link:`, `args:`, `restart_service:`,
+or `cask_args` values) are parsed and ignored; `stout` does not silently
+pretend to support them.
 
 ---
 

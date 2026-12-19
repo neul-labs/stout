@@ -3,9 +3,9 @@
 //! (`ruby_formula`) — a simple parser that handles the common subset of
 //! Homebrew's Ruby DSL without fully evaluating it.
 
-use crate::cask::{Cask, CaskArtifact, CaskDependsOn, CaskSha256, UrlSpec};
+use crate::cask::{Cask, CaskArtifact, CaskDependsOn, CaskSha256, MacOsRequirement, UrlSpec};
 use crate::error::{Error, Result};
-use crate::ruby::{extract_quoted, quoted_after_key, quoted_list};
+use crate::ruby::{extract_quoted, quoted_after_key, quoted_list, quoted_strings};
 use crate::ruby::{find_matching_end, strip_block_bodies};
 use std::collections::{HashMap, HashSet};
 
@@ -49,7 +49,7 @@ pub fn parse_ruby_cask(content: &str, tap: &str, token: &str) -> Result<Cask> {
     let url = extract_cask_url(&eff, &version, &arch_value, token);
     let sha256 = extract_cask_sha256(&eff, current_arch)?;
 
-    let artifacts = extract_artifacts(&eff)?;
+    let artifacts = extract_artifacts(&eff, &version, token)?;
     let depends_on = extract_depends_on(&eff);
 
     Ok(Cask {
@@ -150,6 +150,8 @@ fn is_statement_start(trimmed: &str) -> bool {
         "installer",
         "uninstall",
         "zap",
+        "appcast",
+        "livecheck",
         "caveats",
         "on_arm",
         "on_intel",
@@ -164,7 +166,22 @@ fn is_statement_start(trimmed: &str) -> bool {
     if looks_like_assignment(trimmed) {
         return true;
     }
-    KEYWORDS.iter().any(|k| trimmed.starts_with(k))
+    KEYWORDS.iter().any(|k| starts_with_keyword(trimmed, k))
+}
+
+/// True when `line` starts with the cask DSL keyword `key` as a whole word.
+///
+/// Prefix matching alone merged value keys into the wrong statement: the
+/// `pkgutil:` key of an `uninstall` hash starts with `pkg`, so the rest of the
+/// stanza was treated as a new statement.
+fn starts_with_keyword(line: &str, key: &str) -> bool {
+    let Some(rest) = line.strip_prefix(key) else {
+        return false;
+    };
+    match rest.chars().next() {
+        None => true,
+        Some(c) => c.is_whitespace() || matches!(c, ':' | '(' | '"' | '\''),
+    }
 }
 
 /// Whether a line looks like `<identifier> = "value"` / `<identifier>='value'`.
@@ -323,15 +340,20 @@ fn extract_names(content: &str) -> Vec<String> {
     names
 }
 
-/// Extract installable artifacts: `app`, `binary`, `pkg`, `artifact`, etc.
-fn extract_artifacts(content: &str) -> Result<Vec<CaskArtifact>> {
+/// Extract installable artifacts: `app`, `binary`, `pkg`, `artifact`, ... and
+/// the `uninstall` stanza.
+fn extract_artifacts(content: &str, version: &str, token: &str) -> Result<Vec<CaskArtifact>> {
     let mut artifacts = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') {
             continue;
         }
-        if trimmed.starts_with("app ") {
+        if starts_with_keyword(trimmed, "uninstall") {
+            if let Some(artifact) = extract_uninstall_stanza(trimmed, version, token) {
+                artifacts.push(artifact);
+            }
+        } else if trimmed.starts_with("app ") {
             if let Some(source) = extract_quoted(trimmed, "app") {
                 artifacts.push(CaskArtifact {
                     artifact_type: "app".to_string(),
@@ -423,6 +445,160 @@ fn extract_artifacts(content: &str) -> Result<Vec<CaskArtifact>> {
         }
     }
     Ok(artifacts)
+}
+
+/// Keys a cask `uninstall` stanza can carry.
+const UNINSTALL_DIRECTIVES: &[&str] = &[
+    "delete",
+    "trash",
+    "rmdir",
+    "pkgutil",
+    "launchctl",
+    "quit",
+    "signal",
+    "script",
+];
+
+/// Parse an `uninstall` statement into a normalized artifact.
+///
+/// The stanza is a Ruby hash spread over continuation lines, which
+/// [`join_continuations`] collapses into one line first. Only the keys stout
+/// can act on are kept; `script`/`signal` are passed through so uninstall can
+/// report them rather than silently ignoring them.
+fn extract_uninstall_stanza(line: &str, version: &str, token: &str) -> Option<CaskArtifact> {
+    let rest = line.trim().strip_prefix("uninstall")?.trim();
+    let mut object = serde_json::Map::new();
+
+    for (key, value) in split_ruby_pairs(rest, UNINSTALL_DIRECTIVES) {
+        let values: Vec<serde_json::Value> = quoted_strings(value)
+            .into_iter()
+            .map(|s| serde_json::Value::String(interpolate(&s, version, token)))
+            .collect();
+        match values.len() {
+            0 => continue,
+            1 => {
+                object.insert(
+                    key.to_string(),
+                    values.into_iter().next().expect("one value"),
+                );
+            }
+            _ => {
+                object.insert(key.to_string(), serde_json::Value::Array(values));
+            }
+        }
+    }
+
+    if object.is_empty() {
+        return None;
+    }
+    Some(CaskArtifact {
+        artifact_type: "uninstall".to_string(),
+        source: None,
+        stanza: Some(vec![serde_json::Value::Object(object)]),
+    })
+}
+
+/// Replace the interpolations the parser can resolve statically.
+fn interpolate(value: &str, version: &str, token: &str) -> String {
+    value
+        .replace("#{version}", version)
+        .replace("#{token}", token)
+}
+
+/// Split a Ruby hash literal into `(key, value text)` pairs.
+///
+/// Only the listed keys are recognized, and only at bracket depth zero outside
+/// quotes, so a `delete:` inside a `script:` string is never mistaken for a
+/// directive.
+fn split_ruby_pairs<'a>(text: &'a str, keys: &[&'static str]) -> Vec<(&'static str, &'a str)> {
+    let bytes = text.as_bytes();
+    let mut starts: Vec<(usize, &'static str, usize)> = Vec::new();
+    let mut i = 0;
+    let mut depth = 0i32;
+    let mut in_double = false;
+    let mut in_single = false;
+
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_double {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'[' | b'{' | b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' | b'}' | b')' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => {
+                let at_word_boundary = i == 0 || !is_word_byte(bytes[i - 1]);
+                if depth == 0 && at_word_boundary {
+                    if let Some(key) = keys.iter().find(|key| {
+                        bytes[i..].starts_with(key.as_bytes())
+                            && bytes
+                                .get(i + key.len())
+                                .map(|b| !is_word_byte(*b))
+                                .unwrap_or(true)
+                    }) {
+                        let mut j = i + key.len();
+                        while j < bytes.len() && (bytes[j] == b' ' || bytes[j] == b'\t') {
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b':') {
+                            starts.push((i, *key, j + 1));
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let mut pairs = Vec::new();
+    for (index, (_start, key, value_start)) in starts.iter().enumerate() {
+        let end = starts
+            .get(index + 1)
+            .map(|(next_start, _, _)| *next_start)
+            .unwrap_or(text.len());
+        let value = text[*value_start..end].trim_matches(|c: char| c.is_whitespace() || c == ',');
+        pairs.push((*key, value));
+    }
+    pairs
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
 /// Extract `target:` value from an artifact line. Handles quoted strings and
@@ -680,10 +856,12 @@ fn resolve_cask_variable_inner(
     outcome
 }
 
-/// Extract `depends_on formula:` / `depends_on cask:` dependencies.
+/// Extract `depends_on formula:` / `depends_on cask:` / `depends_on macos:`
+/// dependencies.
 fn extract_depends_on(content: &str) -> CaskDependsOn {
     let mut formula = Vec::new();
     let mut cask = Vec::new();
+    let mut macos = None;
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || !trimmed.starts_with("depends_on") {
@@ -693,13 +871,65 @@ fn extract_depends_on(content: &str) -> CaskDependsOn {
             formula.extend(quoted_list(trimmed));
         } else if trimmed.starts_with("depends_on cask") {
             cask.extend(quoted_list(trimmed));
+        } else if trimmed.starts_with("depends_on macos") {
+            let rest = trimmed.strip_prefix("depends_on macos").unwrap_or_default();
+            macos = parse_macos_requirement(rest);
         }
     }
     CaskDependsOn {
         formula,
         cask,
-        macos: None,
+        macos,
     }
+}
+
+/// Parse the value of a `depends_on macos:` stanza.
+///
+/// Accepts the forms Homebrew casks use: `:big_sur`, `[:catalina, :big_sur]`,
+/// `">= :sonoma"`, and version numbers such as `">= 12"`.
+fn parse_macos_requirement(rest: &str) -> Option<MacOsRequirement> {
+    let rest = rest.trim();
+    // `depends_on macos` without a value (or the bare `depends_on :macos`)
+    // only asserts that the cask is macOS-only.
+    let value = rest.strip_prefix(':')?.trim();
+    parse_macos_value(value)
+}
+
+fn parse_macos_value(value: &str) -> Option<MacOsRequirement> {
+    let value = value.trim();
+
+    if let Some(inner) = value.strip_prefix('[') {
+        let inner = inner.split(']').next().unwrap_or_default();
+        let versions: Vec<String> = inner
+            .split(',')
+            .map(|v| v.trim().trim_start_matches(':').trim_matches('"').trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .collect();
+        return (!versions.is_empty()).then_some(MacOsRequirement::Versions(versions));
+    }
+
+    // A quoted comparison such as ">= :sonoma".
+    let value = if let Some(quoted) = value.strip_prefix('"') {
+        quoted.split('"').next().unwrap_or_default().trim()
+    } else {
+        value
+    };
+
+    for op in [">=", "<=", "==", "!=", ">", "<"] {
+        if let Some(version) = value.strip_prefix(op) {
+            let version = version.trim().trim_start_matches(':').trim();
+            if !version.is_empty() {
+                return Some(MacOsRequirement::Comparison {
+                    op: op.to_string(),
+                    version: version.to_string(),
+                });
+            }
+        }
+    }
+
+    let version = value.trim_start_matches(':').trim();
+    (!version.is_empty()).then(|| MacOsRequirement::Version(version.to_string()))
 }
 
 /// Extract the `auto_updates` flag.
@@ -785,6 +1015,47 @@ end
             cask.artifacts[1].source.as_deref(),
             Some("Orca.app/Contents/Resources/bin/orca")
         );
+
+        assert!(matches!(
+            cask.depends_on.macos,
+            Some(MacOsRequirement::Version(ref version)) if version == "big_sur"
+        ));
+    }
+
+    #[test]
+    fn test_parse_depends_on_macos_forms() {
+        let list = r#"
+cask "list" do
+  version "1.0"
+  sha256 :no_check
+  url "https://example.com/app.dmg"
+  depends_on macos: [:catalina, :big_sur]
+  app "App.app"
+end
+"#;
+        let cask = parse_ruby_cask(list, "user/tap", "list").unwrap();
+        assert!(matches!(
+            cask.depends_on.macos,
+            Some(MacOsRequirement::Versions(ref versions))
+                if versions.iter().map(String::as_str).collect::<Vec<_>>()
+                    == ["catalina", "big_sur"]
+        ));
+
+        let comparison = r#"
+cask "comparison" do
+  version "1.0"
+  sha256 :no_check
+  url "https://example.com/app.dmg"
+  depends_on macos: ">= :sonoma"
+  app "App.app"
+end
+"#;
+        let cask = parse_ruby_cask(comparison, "user/tap", "comparison").unwrap();
+        assert!(matches!(
+            cask.depends_on.macos,
+            Some(MacOsRequirement::Comparison { ref op, ref version })
+                if op == ">=" && version == "sonoma"
+        ));
     }
 
     #[test]

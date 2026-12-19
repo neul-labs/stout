@@ -105,7 +105,6 @@ pub struct CaskArtifact {
 pub struct ContainerSpec {
     #[serde(rename = "type")]
     pub container_type: Option<String>,
-    pub nested: Option<String>,
 }
 
 /// URL specification for architecture-specific downloads
@@ -136,6 +135,97 @@ pub enum MacOsRequirement {
     Versions(Vec<String>),
     Comparison { op: String, version: String },
     ComparisonList(std::collections::HashMap<String, Vec<String>>),
+}
+
+impl MacOsRequirement {
+    /// Whether this requirement places no version constraint at all.
+    ///
+    /// Homebrew emits `depends_on macos: {}` for casks that are simply
+    /// macOS-only; that must not be treated as an unsatisfiable requirement.
+    pub fn is_unconstrained(&self) -> bool {
+        match self {
+            Self::Version(v) => v.trim().is_empty(),
+            Self::Versions(v) => v.iter().all(|s| s.trim().is_empty()),
+            Self::Comparison { op, version } => op.trim().is_empty() || version.trim().is_empty(),
+            Self::ComparisonList(map) => map
+                .iter()
+                .all(|(op, versions)| op.trim().is_empty() || versions.is_empty()),
+        }
+    }
+
+    /// Whether a machine running `current` satisfies this requirement.
+    ///
+    /// Mirrors Homebrew's Cask DSL semantics: a bare version/codename is a
+    /// minimum, a list is an exact set of supported versions, and comparison
+    /// operators are evaluated against the current version.
+    pub fn satisfied_by(&self, current: (u32, u32)) -> bool {
+        use stout_util::parse_macos_version;
+
+        let current = comparable_macos_version(current);
+
+        match self {
+            Self::Version(v) => parse_macos_version(v).is_none_or(|min| current >= min),
+            Self::Versions(list) => {
+                let versions: Vec<_> = list.iter().filter_map(|v| parse_macos_version(v)).collect();
+                versions.is_empty() || versions.contains(&current)
+            }
+            Self::Comparison { op, version } => {
+                parse_macos_version(version).is_none_or(|v| compare_macos(current, v, op))
+            }
+            Self::ComparisonList(map) => map.iter().all(|(op, versions)| {
+                let versions: Vec<_> = versions
+                    .iter()
+                    .filter_map(|v| parse_macos_version(v))
+                    .collect();
+                versions.is_empty() || versions.iter().any(|v| compare_macos(current, *v, op))
+            }),
+        }
+    }
+}
+
+/// Normalise a macOS version for requirement comparisons.
+///
+/// Homebrew compares requirements against `MacOS.version`, which strips the
+/// minor/patch components from Big Sur (11) onward. A cask listing
+/// `:golden_gate` therefore matches any 27.x machine, not just 27.0. Keep the
+/// minor for 10.x, where it is part of the release (10.15 is Catalina).
+fn comparable_macos_version(current: (u32, u32)) -> (u32, u32) {
+    if current.0 >= 11 {
+        (current.0, 0)
+    } else {
+        current
+    }
+}
+
+fn compare_macos(current: (u32, u32), required: (u32, u32), op: &str) -> bool {
+    match op.trim() {
+        ">=" => current >= required,
+        ">" => current > required,
+        "<=" => current <= required,
+        "<" => current < required,
+        "==" | "=" => current == required,
+        "!=" => current != required,
+        // Unknown operators are treated as unsatisfied rather than silently
+        // allowing an install the cask author did not permit.
+        _ => false,
+    }
+}
+
+impl std::fmt::Display for MacOsRequirement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Version(v) => write!(f, ">= {v}"),
+            Self::Versions(v) => write!(f, "one of {}", v.join(", ")),
+            Self::Comparison { op, version } => write!(f, "{op} {version}"),
+            Self::ComparisonList(map) => {
+                let parts: Vec<String> = map
+                    .iter()
+                    .map(|(op, versions)| format!("{op} {}", versions.join(" or ")))
+                    .collect();
+                write!(f, "{}", parts.join(", "))
+            }
+        }
+    }
 }
 
 impl Cask {

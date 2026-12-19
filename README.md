@@ -378,6 +378,7 @@ update_interval = 1800  # 30 minutes
 cellar = "/opt/homebrew/Cellar"
 prefix = "/opt/homebrew"
 parallel_downloads = 4
+parallel_installs = 4
 
 [cache]
 max_size = "2GB"

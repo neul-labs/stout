@@ -345,7 +345,11 @@ async fn uninstall_cask(
             // cask installed by Homebrew), resolve the definition so we can
             // derive the artifact paths, as `brew uninstall --cask` does.
             let needs_definition = cask.artifacts.iter().all(|a| a.artifact_type == "zap")
-                || (zap && !cask.artifacts.iter().any(|a| a.artifact_type == "zap"));
+                || (zap && !cask.artifacts.iter().any(|a| a.artifact_type == "zap"))
+                // A PKG install records the app bundle it produced, but the
+                // rest of its payload (daemons, receipt ids) only exists in
+                // the cask's `uninstall` stanza.
+                || !cask.pkg_receipts.is_empty();
             let definition = if needs_definition {
                 resolve_cask_definition(name, db, config, paths).await
             } else {
@@ -360,13 +364,20 @@ async fn uninstall_cask(
                 );
             }
             if let Some(definition) = &definition {
-                if definition
+                // A PKG writes paths far beyond the app bundle. The cask's
+                // `uninstall` stanza is what tells us which ones; without it,
+                // the payload genuinely cannot be derived.
+                let has_pkg = definition
                     .artifacts
                     .iter()
-                    .any(|a| a.artifact_type == "pkg")
-                {
+                    .any(|a| a.artifact_type == "pkg");
+                let has_uninstall_stanza = definition
+                    .artifacts
+                    .iter()
+                    .any(|a| a.artifact_type == "uninstall");
+                if has_pkg && !has_uninstall_stanza {
                     crate::errln!(
-                        "{} {} installs a PKG; its payload cannot be derived and may need to be removed manually",
+                        "{} {} installs a PKG with no uninstall stanza; some files may need to be removed manually",
                         style("warning:").yellow().bold(),
                         name
                     );
@@ -397,15 +408,63 @@ async fn uninstall_cask(
                 style(format!("Uninstalling {} {}", name, cask.version)).cyan()
             );
 
-            stout_cask::uninstall_cask(name, paths, zap, definition.as_ref()).await?;
+            let report = stout_cask::uninstall_cask(name, paths, zap, definition.as_ref()).await?;
 
-            crate::outln!("  {} {} {}", style("✓").green(), name, cask.version);
+            report_uninstall(name, &cask.version, &report)?;
         }
         None => {
             bail!("cask {} is not installed", name);
         }
     }
 
+    Ok(())
+}
+
+/// Print what an uninstall did and fail when it could remove nothing.
+///
+/// A cask used to be reported as uninstalled even when every recorded path was
+/// refused, leaving the application installed while stout forgot about it.
+fn report_uninstall(name: &str, version: &str, report: &stout_cask::UninstallReport) -> Result<()> {
+    let warning = style("warning:").yellow().bold();
+    for (path, reason) in &report.left_behind {
+        crate::errln!("{} left {} in place: {}", warning, path.display(), reason);
+    }
+    for (entry, reason) in &report.skipped {
+        crate::errln!(
+            "{} skipped uninstall directive '{}': {}",
+            warning,
+            entry,
+            reason
+        );
+    }
+    for (receipt, reason) in &report.failed_receipts {
+        crate::errln!(
+            "{} could not forget PKG receipt {}: {}",
+            warning,
+            receipt,
+            reason
+        );
+    }
+
+    let leftover = report.left_behind.len() + report.skipped.len() + report.failed_receipts.len();
+    if report.did_nothing() && leftover > 0 {
+        bail!(
+            "{} was removed from stout's state, but no files could be removed",
+            name
+        );
+    }
+
+    if leftover > 0 {
+        crate::outln!(
+            "  {} {} {} ({} item(s) left in place)",
+            style("!").yellow().bold(),
+            name,
+            version,
+            leftover
+        );
+    } else {
+        crate::outln!("  {} {} {}", style("✓").green(), name, version);
+    }
     Ok(())
 }
 

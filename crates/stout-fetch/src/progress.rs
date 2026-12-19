@@ -41,19 +41,6 @@ impl ProgressReporter {
         pb.enable_steady_tick(std::time::Duration::from_millis(80));
         DownloadProgress { pb }
     }
-
-    /// Create a summary progress bar
-    pub fn new_summary(&self, total: u64, message: &str) -> DownloadProgress {
-        let pb = self.multi.add(ProgressBar::new(total));
-        pb.set_style(
-            ProgressStyle::default_bar()
-                .template("  {msg}\n  [{bar:40.cyan/dim}] {pos}/{len}")
-                .unwrap()
-                .progress_chars("━━╸━"),
-        );
-        pb.set_message(message.to_string());
-        DownloadProgress { pb }
-    }
 }
 
 impl Default for ProgressReporter {

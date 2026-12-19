@@ -35,60 +35,28 @@ pub struct Brewfile {
 }
 
 /// Tap entry (custom repository)
+///
+/// Brewfile DSL options stout does not implement (for example
+/// `force_auto_update`) are accepted by the parsers and ignored rather than
+/// stored, so `bundle list --json` does not advertise support that does not
+/// exist.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct TapEntry {
     pub name: String,
     #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
-    pub force_auto_update: Option<bool>,
 }
 
 /// Brew entry (formula)
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct BrewEntry {
     pub name: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub link: Option<bool>,
-    #[serde(default)]
-    pub conflicts_with: Vec<String>,
-    #[serde(default)]
-    pub restart_service: Option<RestartService>,
-    #[serde(default)]
-    pub start_service: Option<bool>,
-}
-
-/// Restart service option
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum RestartService {
-    Bool(bool),
-    Symbol(String), // :changed, :immediately
 }
 
 /// Cask entry (application)
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct CaskEntry {
     pub name: String,
-    #[serde(default)]
-    pub args: CaskArgs,
-    #[serde(default)]
-    pub greedy: bool,
-}
-
-/// Cask installation arguments
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct CaskArgs {
-    #[serde(default)]
-    pub appdir: Option<String>,
-    #[serde(default)]
-    pub force: bool,
-    #[serde(default)]
-    pub require_sha: bool,
-    #[serde(default)]
-    pub no_quarantine: bool,
 }
 
 /// Mac App Store entry
@@ -169,28 +137,18 @@ $e = {
   vscode: []
 }
 
-def tap(name, url: nil, force_auto_update: nil)
+def tap(name, url: nil, **_)
   entry = { name: name }
   entry[:url] = url if url
-  entry[:force_auto_update] = force_auto_update unless force_auto_update.nil?
   $e[:taps] << entry
 end
 
-def brew(name, args: [], link: nil, conflicts_with: [], restart_service: nil, start_service: nil)
-  entry = { name: name }
-  entry[:args] = args unless args.empty?
-  entry[:link] = link unless link.nil?
-  entry[:conflicts_with] = conflicts_with unless conflicts_with.empty?
-  entry[:restart_service] = restart_service.to_s if restart_service
-  entry[:start_service] = start_service unless start_service.nil?
-  $e[:brews] << entry
+def brew(name, **_)
+  $e[:brews] << { name: name }
 end
 
-def cask(name, args: {}, greedy: false)
-  entry = { name: name }
-  entry[:args] = args unless args.empty?
-  entry[:greedy] = greedy if greedy
-  $e[:casks] << entry
+def cask(name, **_)
+  $e[:casks] << { name: name }
 end
 
 def mas(name, id:)
@@ -264,10 +222,7 @@ end
             // Parse brew entries
             if let Some(rest) = line.strip_prefix("brew ") {
                 if let Some(name) = extract_quoted_string(rest) {
-                    brewfile.brews.push(BrewEntry {
-                        name,
-                        ..Default::default()
-                    });
+                    brewfile.brews.push(BrewEntry { name });
                 }
                 continue;
             }
@@ -275,10 +230,7 @@ end
             // Parse cask entries
             if let Some(rest) = line.strip_prefix("cask ") {
                 if let Some(name) = extract_quoted_string(rest) {
-                    brewfile.casks.push(CaskEntry {
-                        name,
-                        ..Default::default()
-                    });
+                    brewfile.casks.push(CaskEntry { name });
                 }
                 continue;
             }

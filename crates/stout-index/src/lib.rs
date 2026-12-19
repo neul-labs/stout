@@ -22,11 +22,10 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
-pub use cask::{Cask, CaskArtifact, CaskDependsOn, CaskInfo, CaskSha256};
+pub use cask::{Cask, CaskArtifact, CaskDependsOn, CaskInfo, CaskSha256, MacOsRequirement};
 pub use db::Database;
 pub use error::{Error, Result};
 pub use formula::{Bottle, Dependency, DependencyType, Dependent, Formula, FormulaInfo};
-pub use query::Query;
 pub use ruby_cask::parse_ruby_cask;
 pub use ruby_formula::parse_ruby_formula;
 pub use signature::{

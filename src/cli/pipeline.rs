@@ -72,7 +72,10 @@ pub async fn fetch_indexed_formulas(
     let mut expected = Vec::with_capacity(names.len());
     for name in names {
         // Propagate index read errors rather than treating them as unhashed.
-        expected.push((name.clone(), db.get_formula(name)?.and_then(|info| info.json_hash)));
+        expected.push((
+            name.clone(),
+            db.get_formula(name)?.and_then(|info| info.json_hash),
+        ));
     }
 
     let concurrency = concurrency.max(1);

@@ -6,9 +6,9 @@ use clap::Args as ClapArgs;
 use console::style;
 use std::io::Write;
 #[cfg(target_os = "macos")]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use stout_index::Database;
-use stout_install::cellar::scan_cellar;
+use stout_install::cellar::{scan_cellar, CellarPackage};
 use stout_install::{relocate_bottle, scan_unrelocated_files};
 use stout_state::{Config, InstalledPackages, Paths};
 
@@ -39,59 +39,95 @@ pub async fn fix_upgrade_issues(
     paths: &Paths,
     should_fix: bool,
 ) -> Result<UpgradeFixResults> {
+    let cellar_packages = scan_cellar(&paths.cellar)?;
+    fix_upgrade_issues_with_cellar(packages, &cellar_packages, paths, should_fix).await
+}
+
+/// [`fix_upgrade_issues`] with a pre-scanned Cellar, so callers that already
+/// hold the package list (for example `doctor`) do not walk it twice.
+pub async fn fix_upgrade_issues_with_cellar(
+    packages: Vec<String>,
+    cellar_packages: &[CellarPackage],
+    paths: &Paths,
+    should_fix: bool,
+) -> Result<UpgradeFixResults> {
+    use rayon::prelude::*;
+
     let mut results = UpgradeFixResults::default();
 
-    let cellar_packages = scan_cellar(&paths.cellar)?;
-
-    // Determine which packages to check
-    let target_packages: Vec<_> = if packages.is_empty() {
-        // Check all packages if none specified
-        cellar_packages.iter().map(|p| p.name.clone()).collect()
+    // Resolve the requested names once: the previous nested `find` made this
+    // O(packages × cellar) and it ran again for every check below.
+    let by_name: std::collections::HashMap<&str, &CellarPackage> = cellar_packages
+        .iter()
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+    let targets: Vec<&CellarPackage> = if packages.is_empty() {
+        cellar_packages.iter().collect()
     } else {
         packages
+            .iter()
+            .filter_map(|name| by_name.get(name.as_str()).copied())
+            .collect()
     };
 
-    // Check/fix unresolved placeholders
-    for pkg_name in &target_packages {
-        if let Some(pkg) = cellar_packages.iter().find(|p| &p.name == pkg_name) {
+    // Check/fix unresolved placeholders. Kegs are independent, so process them
+    // concurrently instead of one at a time; both helpers also parallelize
+    // within a keg, and rayon shares the same pool for the nested work.
+    let placeholder_counts: Vec<usize> = targets
+        .par_iter()
+        .map(|pkg| {
             if should_fix {
-                if let Ok(count) = relocate_bottle(&pkg.path, &paths.prefix) {
-                    results.placeholders_fixed += count;
-                }
+                relocate_bottle(&pkg.path, &paths.prefix).unwrap_or(0)
             } else {
-                // When not fixing, scan for unresolved placeholders without modifying them
-                if let Ok(unrelocated) = scan_unrelocated_files(&pkg.path) {
-                    results.placeholders_fixed += unrelocated.len();
-                }
+                // When not fixing, scan for unresolved placeholders without
+                // modifying them.
+                scan_unrelocated_files(&pkg.path).map_or(0, |unrelocated| unrelocated.len())
             }
-        }
-    }
+        })
+        .collect();
+    results.placeholders_fixed = placeholder_counts.iter().sum();
 
     // Check/fix code signatures on macOS and reinstall if necessary
     #[cfg(target_os = "macos")]
     {
-        let mut packages_to_reinstall = Vec::new();
+        // Signature state for one keg, gathered in parallel.
+        struct SignatureCheck {
+            fixed: usize,
+            broken: Option<(String, usize)>,
+            needs_reinstall: bool,
+        }
 
-        for pkg_name in &target_packages {
-            if let Some(pkg) = cellar_packages.iter().find(|p| &p.name == pkg_name) {
+        let checks: Vec<SignatureCheck> = targets
+            .par_iter()
+            .map(|pkg| {
                 if should_fix {
                     let (fixed, still_broken) = check_and_fix_signatures(&pkg.path);
-                    results.signatures_fixed += fixed;
-                    if !still_broken.is_empty() {
-                        results
-                            .packages_with_broken_sigs
-                            .push((pkg_name.clone(), still_broken.len()));
-                        packages_to_reinstall.push(pkg_name.clone());
+                    let needs_reinstall = !still_broken.is_empty();
+                    SignatureCheck {
+                        fixed,
+                        broken: needs_reinstall.then(|| (pkg.name.clone(), still_broken.len())),
+                        needs_reinstall,
                     }
                 } else {
                     // When not fixing, only scan for broken signatures
-                    let broken = find_broken_signatures(&pkg.path);
-                    if !broken.is_empty() {
-                        results
-                            .packages_with_broken_sigs
-                            .push((pkg_name.clone(), broken.len()));
+                    let broken_count = find_broken_signatures(&pkg.path).len();
+                    SignatureCheck {
+                        fixed: 0,
+                        broken: (broken_count > 0).then(|| (pkg.name.clone(), broken_count)),
+                        needs_reinstall: false,
                     }
                 }
+            })
+            .collect();
+
+        let mut packages_to_reinstall = Vec::new();
+        for check in checks {
+            results.signatures_fixed += check.fixed;
+            if let Some(entry) = check.broken {
+                if check.needs_reinstall {
+                    packages_to_reinstall.push(entry.0.clone());
+                }
+                results.packages_with_broken_sigs.push(entry);
             }
         }
 
@@ -142,8 +178,13 @@ fn walk_macho_files(pkg_path: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// Find all files with invalid code signatures in a package directory.
 #[cfg(target_os = "macos")]
 fn find_broken_signatures(pkg_path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    use rayon::prelude::*;
+
+    // `verify_codesign` shells out to `codesign` (~40ms per call), so a keg
+    // with thousands of Mach-O files is dominated by these spawns. Check files
+    // concurrently; rayon spreads them across the pool.
     walk_macho_files(pkg_path)
-        .into_iter()
+        .into_par_iter()
         .filter(|path| !verify_codesign(path))
         .collect()
 }
@@ -152,13 +193,22 @@ fn find_broken_signatures(pkg_path: &std::path::Path) -> Vec<std::path::PathBuf>
 /// Returns (fixed_count, still_broken_files)
 #[cfg(target_os = "macos")]
 fn check_and_fix_signatures(pkg_path: &std::path::Path) -> (usize, Vec<std::path::PathBuf>) {
+    use rayon::prelude::*;
+
     let broken = find_broken_signatures(pkg_path);
 
     let mut fixed = 0usize;
     let mut still_broken = Vec::new();
 
-    for file in broken {
-        if resign_file(&file) {
+    for (file, resigned) in broken
+        .into_par_iter()
+        .map(|file| {
+            let resigned = resign_file(&file);
+            (file, resigned)
+        })
+        .collect::<Vec<_>>()
+    {
+        if resigned {
             fixed += 1;
         } else {
             still_broken.push(file);
@@ -514,8 +564,16 @@ pub async fn run(args: Args) -> Result<()> {
         crate::outln!("{}", style("skipped (no Cellar)").dim());
     } else {
         crate::outln!();
-        // Use fix_upgrade_issues with should_fix flag to control behavior
-        match fix_upgrade_issues(vec![], &paths, args.fix).await {
+        // Use fix_upgrade_issues_with_cellar with should_fix flag to control
+        // behavior, reusing the Cellar scan done above.
+        match fix_upgrade_issues_with_cellar(
+            vec![],
+            cellar_packages.as_deref().unwrap_or(&[]),
+            &paths,
+            args.fix,
+        )
+        .await
+        {
             Ok(results) => {
                 if args.fix {
                     // Report what was fixed
@@ -579,7 +637,12 @@ pub async fn run(args: Args) -> Result<()> {
                                 total_sigs
                             );
                             for (name, count) in &results.packages_with_broken_sigs {
-                                crate::outln!("      {} {} ({} files)", style("•").dim(), name, count);
+                                crate::outln!(
+                                    "      {} {} ({} files)",
+                                    style("•").dim(),
+                                    name,
+                                    count
+                                );
                             }
                             issues += 1;
                         }
@@ -640,46 +703,98 @@ pub async fn run(args: Args) -> Result<()> {
                 crate::outln!("{}", style("✓").green());
             } else if args.fix {
                 crate::outln!();
-                // Derive unique missing dependency package names from the opt/Cellar paths
-                let mut seen_pkgs = std::collections::HashSet::new();
-                let mut missing_pkgs: Vec<String> = Vec::new();
+                // Group the missing dylibs by the package that should provide
+                // them, preserving a stable order for output.
+                let mut missing_by_pkg: std::collections::BTreeMap<String, Vec<String>> =
+                    std::collections::BTreeMap::new();
                 for (_, dylibs) in &affected {
                     for dylib in dylibs {
                         if let Some(pkg) = package_from_dylib_path(dylib, &paths.prefix) {
-                            if seen_pkgs.insert(pkg.clone()) {
-                                missing_pkgs.push(pkg);
-                            }
+                            missing_by_pkg.entry(pkg).or_default().push(dylib.clone());
                         }
                     }
                 }
-                if missing_pkgs.is_empty() {
-                    crate::outln!(
-                        "    {} could not determine packages to install",
-                        style("✗").red()
-                    );
-                    issues += 1;
-                } else {
+
+                // Packages already in the Cellar usually just lost their
+                // `opt` symlink (for example an interrupted link step). Repair
+                // the symlink instead of asking `install` for a package it
+                // will skip as "already installed".
+                let mut to_install = Vec::new();
+                let mut repaired = Vec::new();
+                for (pkg, dylibs) in &missing_by_pkg {
+                    if repair_opt_link(pkg, dylibs, &paths.prefix, cellar_packages) {
+                        repaired.push(pkg.clone());
+                    } else {
+                        to_install.push(pkg.clone());
+                    }
+                }
+                for pkg in &repaired {
+                    crate::outln!("    {} Repaired opt link for {}", style("✓").green(), pkg);
+                }
+
+                if !to_install.is_empty() {
                     crate::outln!(
                         "    {} Installing {} missing {}...",
                         style("→").cyan(),
-                        missing_pkgs.len(),
-                        if missing_pkgs.len() == 1 {
+                        to_install.len(),
+                        if to_install.len() == 1 {
                             "dependency"
                         } else {
                             "dependencies"
                         }
                     );
-                    for pkg in &missing_pkgs {
+                    for pkg in &to_install {
                         crate::outln!("      {} {}", style("•").dim(), pkg);
                     }
                     let install_args = crate::cli::install::Args {
-                        formulas: missing_pkgs,
+                        formulas: to_install.clone(),
                         ..Default::default()
                     };
                     if let Err(e) = crate::cli::install::run(install_args).await {
                         crate::outln!("    {} Install failed: {}", style("✗").red(), e);
                         issues += 1;
                     }
+                }
+
+                // Verify against the filesystem: installing an already-present
+                // package does not necessarily fix a stale soname reference.
+                let still_missing: Vec<&String> = affected
+                    .iter()
+                    .flat_map(|(_, dylibs)| dylibs.iter())
+                    .filter(|dylib| !Path::new(dylib.as_str()).exists())
+                    .collect();
+
+                if still_missing.is_empty() {
+                    if repaired.is_empty() && to_install.is_empty() {
+                        crate::outln!(
+                            "    {} could not determine packages to install",
+                            style("✗").red()
+                        );
+                        issues += 1;
+                    }
+                } else {
+                    crate::outln!(
+                        "    {} {} dylib(s) still missing after repair",
+                        style("⚠").yellow(),
+                        still_missing.len()
+                    );
+                    for dylib in &still_missing {
+                        crate::outln!("      {} {}", style("•").dim(), dylib);
+                    }
+                    let dependents: Vec<&str> = affected
+                        .iter()
+                        .filter(|(_, dylibs)| dylibs.iter().any(|d| still_missing.contains(&d)))
+                        .map(|(name, _)| name.as_str())
+                        .collect();
+                    crate::outln!(
+                        "    {}",
+                        style(format!(
+                            "Reinstall the affected package(s) with 'stout reinstall {}' (the dependency soname may have changed)",
+                            dependents.join(" ")
+                        ))
+                        .dim()
+                    );
+                    issues += 1;
                 }
             } else {
                 let total_missing: usize = affected.iter().map(|(_, m)| m.len()).sum();
@@ -850,6 +965,104 @@ fn package_from_dylib_path(dylib_path: &str, prefix: &std::path::Path) -> Option
     None
 }
 
+/// Return the path of `dylib_path` below `<prefix>/opt/<pkg>/`.
+///
+/// Used to check whether an already-installed keg can satisfy a missing dylib
+/// before attempting an install.
+#[cfg(target_os = "macos")]
+fn opt_relative_path(dylib_path: &str, prefix: &Path, pkg: &str) -> Option<PathBuf> {
+    let needle = format!("{}/opt/{}/", prefix.to_string_lossy(), pkg);
+    dylib_path.strip_prefix(needle.as_str()).map(PathBuf::from)
+}
+
+/// Repair `<prefix>/opt/<pkg>` when every missing dylib can be satisfied by a
+/// keg already in the Cellar.
+///
+/// This handles packages that are installed but whose `opt` symlink was lost
+/// (for example after an interrupted link step), and aliases whose keg lives
+/// under a different Cellar name (for example `ruby@4.0` → `Cellar/ruby`).
+/// Returns `true` when all the dylibs now resolve through the link.
+#[cfg(target_os = "macos")]
+fn repair_opt_link(
+    pkg: &str,
+    dylibs: &[String],
+    prefix: &Path,
+    cellar_packages: &[CellarPackage],
+) -> bool {
+    use std::os::unix::fs::symlink;
+
+    if !stout_state::is_safe_component(pkg) {
+        return false;
+    }
+
+    // Prefer the keg whose Cellar name matches the requested package; otherwise
+    // accept any keg that contains all the referenced files.
+    let mut fallback: Option<&CellarPackage> = None;
+    let mut matched: Option<&CellarPackage> = None;
+    for candidate in cellar_packages {
+        let satisfies = dylibs.iter().all(|dylib| {
+            opt_relative_path(dylib, prefix, pkg)
+                .map(|rel| candidate.path.join(rel).exists())
+                .unwrap_or(false)
+        });
+        if !satisfies {
+            continue;
+        }
+        if candidate.name == pkg {
+            matched = Some(candidate);
+            break;
+        }
+        if fallback.is_none() {
+            fallback = Some(candidate);
+        }
+    }
+    let Some(keg) = matched.or(fallback) else {
+        return false;
+    };
+
+    let opt_dir = prefix.join("opt");
+    let opt_link = opt_dir.join(pkg);
+    let relative = match keg.path.strip_prefix(prefix) {
+        Ok(rel) => Path::new("..").join(rel),
+        Err(_) => keg.path.clone(),
+    };
+
+    match std::fs::read_link(&opt_link) {
+        Ok(existing) => {
+            let resolved = opt_dir.join(&existing);
+            let points_to_keg = match (resolved.canonicalize(), keg.path.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => resolved == keg.path,
+            };
+            if points_to_keg {
+                return true;
+            }
+            // Only repoint a link owned by the same Cellar package (a stale
+            // version). A link owned by another package is a conflict.
+            let same_package = resolved.parent().and_then(|p| p.file_name())
+                == keg.path.parent().and_then(|p| p.file_name());
+            if !same_package || std::fs::remove_file(&opt_link).is_err() {
+                return false;
+            }
+        }
+        Err(_) => match std::fs::symlink_metadata(&opt_link) {
+            // A broken symlink can be replaced; a regular file must not be.
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if std::fs::remove_file(&opt_link).is_err() {
+                    return false;
+                }
+            }
+            Ok(_) => return false,
+            Err(_) => {}
+        },
+    }
+
+    if std::fs::create_dir_all(&opt_dir).is_err() {
+        return false;
+    }
+    symlink(&relative, &opt_link).is_ok() && opt_link.exists()
+}
+
 #[cfg(target_os = "macos")]
 fn resign_file(path: &Path) -> bool {
     std::process::Command::new("codesign")
@@ -861,4 +1074,75 @@ fn resign_file(path: &Path) -> bool {
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod opt_link_tests {
+    use super::*;
+
+    fn package(name: &str, version: &str, path: PathBuf) -> CellarPackage {
+        CellarPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            path,
+            receipt: None,
+        }
+    }
+
+    #[test]
+    fn repairs_missing_opt_link_for_installed_keg() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path();
+        let keg = prefix.join("Cellar/brotli/1.2.1");
+        std::fs::create_dir_all(keg.join("lib")).unwrap();
+        std::fs::write(keg.join("lib/libbrotli.1.dylib"), b"").unwrap();
+
+        let dylib = format!("{}/opt/brotli/lib/libbrotli.1.dylib", prefix.display());
+        let packages = vec![package("brotli", "1.2.1", keg.clone())];
+
+        assert!(repair_opt_link(
+            "brotli",
+            std::slice::from_ref(&dylib),
+            prefix,
+            &packages
+        ));
+        assert!(Path::new(&dylib).exists());
+        assert_eq!(
+            std::fs::read_link(prefix.join("opt/brotli")).unwrap(),
+            Path::new("../Cellar/brotli/1.2.1")
+        );
+    }
+
+    #[test]
+    fn repairs_opt_link_through_formula_alias() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path();
+        let keg = prefix.join("Cellar/ruby/4.0.9");
+        std::fs::create_dir_all(keg.join("lib")).unwrap();
+        std::fs::write(keg.join("lib/libruby.4.0.dylib"), b"").unwrap();
+
+        let dylib = format!("{}/opt/ruby@4.0/lib/libruby.4.0.dylib", prefix.display());
+        let packages = vec![package("ruby", "4.0.9", keg.clone())];
+
+        assert!(repair_opt_link(
+            "ruby@4.0",
+            std::slice::from_ref(&dylib),
+            prefix,
+            &packages
+        ));
+        assert!(Path::new(&dylib).exists());
+    }
+
+    #[test]
+    fn does_not_claim_repair_when_keg_lacks_the_dylib() {
+        let tmp = tempfile::tempdir().unwrap();
+        let prefix = tmp.path();
+        let keg = prefix.join("Cellar/brotli/1.2.1");
+        std::fs::create_dir_all(keg.join("lib")).unwrap();
+
+        let dylib = format!("{}/opt/brotli/lib/libbrotli.1.dylib", prefix.display());
+        let packages = vec![package("brotli", "1.2.1", keg)];
+
+        assert!(!repair_opt_link("brotli", &[dylib], prefix, &packages));
+    }
 }

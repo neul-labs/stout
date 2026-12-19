@@ -2,7 +2,7 @@
 
 use crate::download::ArtifactType;
 use crate::error::{Error, Result};
-use crate::install::CaskInstallOptions;
+use crate::install::{ArtifactInstall, CaskInstallOptions};
 use crate::state::InstalledArtifact;
 use crate::{validate_archive_members, validate_token, verify_extracted_tree};
 use std::os::unix::fs::PermissionsExt;
@@ -11,28 +11,20 @@ use std::process::Command;
 use stout_index::Cask;
 use tracing::{debug, info, warn};
 
-/// Install artifact on Linux
-pub async fn install_artifact(
-    cask: &Cask,
-    artifact_path: &Path,
-    artifact_type: ArtifactType,
-    options: &CaskInstallOptions,
-) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
-    // Delegate to sync version
-    install_artifact_sync(cask, artifact_path, artifact_type, options)
-}
-
 /// Synchronous version for use with spawn_blocking
 pub fn install_artifact_sync(
     cask: &Cask,
     artifact_path: &Path,
     artifact_type: ArtifactType,
     options: &CaskInstallOptions,
-) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
+) -> Result<ArtifactInstall> {
     match artifact_type {
-        ArtifactType::AppImage => install_appimage_sync(cask, artifact_path, options),
+        ArtifactType::AppImage => {
+            install_appimage_sync(cask, artifact_path, options).map(ArtifactInstall::from)
+        }
         ArtifactType::Zip | ArtifactType::TarGz | ArtifactType::TarBz2 | ArtifactType::TarXz => {
             install_from_archive_sync(cask, artifact_path, artifact_type, options)
+                .map(ArtifactInstall::from)
         }
         ArtifactType::Dmg | ArtifactType::Pkg => Err(Error::UnsupportedPlatform(
             "DMG and PKG are macOS-only formats".to_string(),

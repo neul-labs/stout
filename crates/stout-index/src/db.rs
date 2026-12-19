@@ -238,12 +238,10 @@ impl Database {
 
     /// Get dependencies for a formula
     pub fn get_dependencies(&self, formula: &str) -> Result<Vec<Dependency>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "SELECT dep_name, dep_type FROM dependencies WHERE formula = ? \
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT dep_name, dep_type FROM dependencies WHERE formula = ? \
                  ORDER BY dep_name",
-            )?;
+        )?;
 
         let deps = stmt
             .query_map([formula], |row| {
@@ -796,15 +794,6 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
-    /// Insert an alias
-    pub fn insert_alias(&self, alias: &str, formula: &str) -> Result<()> {
-        self.tx.execute(
-            "INSERT OR IGNORE INTO aliases (alias, formula) VALUES (?, ?)",
-            params![alias, formula],
-        )?;
-        Ok(())
-    }
-
     /// Set metadata
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.tx.execute(
@@ -820,7 +809,6 @@ impl<'a> Transaction<'a> {
             r#"
             DELETE FROM dependencies;
             DELETE FROM bottles;
-            DELETE FROM aliases;
             DELETE FROM formulas;
             DELETE FROM cask_dependencies;
             DELETE FROM casks;

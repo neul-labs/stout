@@ -2,7 +2,7 @@
 
 use crate::download::ArtifactType;
 use crate::error::{Error, Result};
-use crate::install::CaskInstallOptions;
+use crate::install::{ArtifactInstall, CaskInstallOptions};
 use crate::state::InstalledArtifact;
 use crate::{
     is_within, remove_temp_dir, validate_archive_members, validate_token, verify_extracted_tree,
@@ -213,36 +213,39 @@ fn infer_share_target(cask: &Cask, prefix: &Path, appdir: &Path) -> Option<PathB
     Some(first.clone())
 }
 
-/// Install artifact on macOS
-pub async fn install_artifact(
-    cask: &Cask,
-    artifact_path: &Path,
-    artifact_type: ArtifactType,
-    options: &CaskInstallOptions,
-) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
-    // Delegate to sync version - all operations are synchronous anyway
-    install_artifact_sync(cask, artifact_path, artifact_type, options)
-}
-
 /// Synchronous version for use with spawn_blocking.
 ///
 /// Returns the primary installed path together with every artifact path that
-/// was created, so the caller can record them all for uninstall.
+/// was created (and any `pkgutil` receipts a PKG installer registered), so the
+/// caller can record them all for uninstall.
 pub fn install_artifact_sync(
     cask: &Cask,
     artifact_path: &Path,
     artifact_type: ArtifactType,
     options: &CaskInstallOptions,
-) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
+) -> Result<ArtifactInstall> {
     // Validate the token before it is ever used to build a path.
     validate_token(&cask.token)?;
 
     match artifact_type {
-        ArtifactType::Dmg => install_from_dmg_sync(cask, artifact_path, options),
-        ArtifactType::Pkg => install_from_pkg_sync(cask, artifact_path, options),
-        ArtifactType::Zip => install_from_zip_sync(cask, artifact_path, options),
+        ArtifactType::Dmg => {
+            install_from_dmg_sync(cask, artifact_path, options).map(ArtifactInstall::from)
+        }
+        ArtifactType::Pkg => {
+            let (path, artifacts, pkg_receipts) =
+                install_from_pkg_sync(cask, artifact_path, options)?;
+            Ok(ArtifactInstall {
+                path,
+                artifacts,
+                pkg_receipts,
+            })
+        }
+        ArtifactType::Zip => {
+            install_from_zip_sync(cask, artifact_path, options).map(ArtifactInstall::from)
+        }
         ArtifactType::TarGz | ArtifactType::TarBz2 | ArtifactType::TarXz => {
             install_from_archive_sync(cask, artifact_path, artifact_type, options)
+                .map(ArtifactInstall::from)
         }
         ArtifactType::AppImage => Err(Error::UnsupportedPlatform(
             "AppImage is not supported on macOS".to_string(),
@@ -290,7 +293,7 @@ fn install_from_pkg_sync(
     cask: &Cask,
     pkg_path: &Path,
     options: &CaskInstallOptions,
-) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
+) -> Result<(PathBuf, Vec<InstalledArtifact>, Vec<String>)> {
     debug!("Installing package {}...", pkg_path.display());
 
     // Security: Verify PKG file exists and is a regular file before running installer
@@ -362,6 +365,16 @@ fn install_from_pkg_sync(
         for app_name in app_names {
             guessed_apps.push((app_name.clone(), appdir.join(&app_name)));
         }
+        // `name` entries are the human-readable bundle names (`Microsoft Teams`
+        // -> `Microsoft Teams.app`), which the token-based guesses miss.
+        for name in &cask.name {
+            let name = name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let app_name = format!("{}.app", name);
+            guessed_apps.push((app_name.clone(), appdir.join(app_name)));
+        }
     }
 
     let existed_before: HashSet<PathBuf> = declared_apps
@@ -370,6 +383,12 @@ fn install_from_pkg_sync(
         .map(|(_, path)| path.clone())
         .filter(|path| path.exists())
         .collect();
+
+    // Snapshot what the app directory holds *and* which receipts the system has
+    // before handing control to the installer. The differences afterwards are
+    // the only trustworthy record of what the PKG installed.
+    let apps_before: HashSet<PathBuf> = app_bundles(&appdir).into_iter().collect();
+    let receipts_before = crate::uninstall::pkgutil_receipts();
 
     // Notify the user that admin privileges are needed and for which app
     eprintln!(
@@ -431,6 +450,19 @@ fn install_from_pkg_sync(
 
     // Record the app artifacts that actually exist now, under the configured
     // appdir. `preexisting` reflects the pre-install snapshot, not a guess.
+    let discovered_apps: Vec<PathBuf> = app_bundles(&appdir)
+        .into_iter()
+        .filter(|path| !apps_before.contains(path))
+        .collect();
+    let pkg_receipts = match (receipts_before, crate::uninstall::pkgutil_receipts()) {
+        (Some(before), Some(after)) => {
+            let mut new: Vec<String> = after.difference(&before).cloned().collect();
+            new.sort();
+            new
+        }
+        _ => Vec::new(),
+    };
+
     let mut last_installed: Option<PathBuf> = None;
     let mut artifacts: Vec<InstalledArtifact> = Vec::new();
 
@@ -454,7 +486,25 @@ fn install_from_pkg_sync(
         }
     }
 
-    // Only fall back to guessed names when no declared artifact was installed.
+    // Bundles that appeared during this install. PKG casks usually declare no
+    // `app` artifact (microsoft-teams installs `Microsoft Teams.app` from
+    // `MicrosoftTeams.pkg`), so the before/after snapshot is the only reliable
+    // record of what landed in the app directory.
+    for dest in &discovered_apps {
+        if artifacts.iter().any(|a| &a.installed_path == dest) {
+            continue;
+        }
+        let source = dest
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        record(&source, dest, &mut artifacts);
+        if last_installed.is_none() {
+            last_installed = Some(dest.clone());
+        }
+    }
+
+    // Only fall back to guessed names when nothing better was found.
     if last_installed.is_none() {
         for (source, dest) in &guessed_apps {
             if dest.exists() {
@@ -467,7 +517,24 @@ fn install_from_pkg_sync(
 
     // Return the installed path or the appdir itself.
     let path = last_installed.unwrap_or(appdir);
-    Ok((path, artifacts))
+    Ok((path, artifacts, pkg_receipts))
+}
+
+/// `.app` bundles at the top level of `dir` (empty when it does not exist).
+fn app_bundles(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut bundles: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        })
+        .collect();
+    bundles.sort();
+    bundles
 }
 
 /// Install from ZIP (synchronous)
@@ -1197,7 +1264,7 @@ fn plist_bool(xml: &str, key: &str) -> Option<bool> {
 /// Such images make `hdiutil attach` block on an interactive prompt, so the
 /// caller must attach with inherited stdio. This is an explicit metadata check,
 /// not a timing guess.
-fn dmg_has_license_agreement(dmg_path: &Path) -> bool {
+pub(crate) fn dmg_has_license_agreement(dmg_path: &Path) -> bool {
     let output = stout_util::tool_command("hdiutil")
         .args(["imageinfo", "-plist"])
         .arg(dmg_path)

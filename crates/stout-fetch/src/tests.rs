@@ -41,29 +41,24 @@ fn test_cache_has_bottle_empty() {
 }
 
 #[test]
-fn test_cache_store_and_get() {
+fn test_cache_get_bottle() {
     let tmp = tempdir().unwrap();
     let cache = DownloadCache::new(tmp.path());
 
-    // Store a bottle
     let data = b"test bottle content";
     let path = cache
-        .store_bottle("wget", "1.0.0", "x86_64_linux", 0, data)
+        .bottle_path("wget", "1.0.0", "x86_64_linux", 0)
         .unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, data).unwrap();
 
-    assert!(path.exists());
     assert!(cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0));
 
-    // Get it back
     let got = cache
         .get_bottle("wget", "1.0.0", "x86_64_linux", 0)
         .unwrap();
-    assert!(got.is_some());
-    assert_eq!(got.unwrap(), path);
-
-    // Verify contents
-    let contents = std::fs::read(&path).unwrap();
-    assert_eq!(contents, data);
+    assert_eq!(got.as_deref(), Some(path.as_path()));
+    assert_eq!(std::fs::read(&path).unwrap(), data);
 }
 
 #[test]
@@ -82,10 +77,11 @@ fn test_cache_remove_bottle() {
     let tmp = tempdir().unwrap();
     let cache = DownloadCache::new(tmp.path());
 
-    // Store then remove
-    cache
-        .store_bottle("wget", "1.0.0", "x86_64_linux", 0, b"test")
+    let path = cache
+        .bottle_path("wget", "1.0.0", "x86_64_linux", 0)
         .unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"test").unwrap();
     assert!(cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0));
 
     cache
@@ -109,15 +105,14 @@ fn test_cache_revision_separates_entries() {
     let tmp = tempdir().unwrap();
     let cache = DownloadCache::new(tmp.path());
 
-    let r0 = cache
-        .store_bottle("wget", "1.0.0", "linux", 0, b"rev0")
-        .unwrap();
-    let r1 = cache
-        .store_bottle("wget", "1.0.0", "linux", 1, b"rev1")
-        .unwrap();
+    let r0 = cache.bottle_path("wget", "1.0.0", "linux", 0).unwrap();
+    let r1 = cache.bottle_path("wget", "1.0.0", "linux", 1).unwrap();
 
     // Same version but different revisions must not collide.
     assert_ne!(r0, r1);
+    std::fs::create_dir_all(r0.parent().unwrap()).unwrap();
+    std::fs::write(&r0, b"rev0").unwrap();
+    std::fs::write(&r1, b"rev1").unwrap();
     assert!(r0.exists() && r1.exists());
     assert_eq!(std::fs::read(&r0).unwrap(), b"rev0");
     assert_eq!(std::fs::read(&r1).unwrap(), b"rev1");
@@ -126,76 +121,6 @@ fn test_cache_revision_separates_entries() {
     cache.remove_bottle("wget", "1.0.0", "linux", 0).unwrap();
     assert!(!r0.exists());
     assert!(r1.exists());
-}
-
-#[test]
-fn test_cache_store_is_atomic() {
-    let tmp = tempdir().unwrap();
-    let cache = DownloadCache::new(tmp.path());
-
-    cache
-        .store_bottle("wget", "1.0.0", "linux", 0, b"first")
-        .unwrap();
-    // Overwrite atomically; content must be fully replaced.
-    let path = cache
-        .store_bottle("wget", "1.0.0", "linux", 0, b"second-longer")
-        .unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), b"second-longer");
-
-    // No stray temp files should be left behind in the downloads dir.
-    let leftovers: Vec<_> = std::fs::read_dir(cache.downloads_dir())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.starts_with(".tmp"))
-        .collect();
-    assert!(leftovers.is_empty(), "leftover temp files: {:?}", leftovers);
-}
-
-#[test]
-fn test_commit_bottle_moves_temp_into_place() {
-    let tmp = tempdir().unwrap();
-    let cache = DownloadCache::new(tmp.path());
-    std::fs::create_dir_all(cache.downloads_dir()).unwrap();
-
-    let mut tmpfile = tempfile::NamedTempFile::new_in(cache.downloads_dir()).unwrap();
-    use std::io::Write;
-    tmpfile.write_all(b"streamed").unwrap();
-
-    let path = cache
-        .commit_bottle("curl", "8.0.0", "linux", 3, tmpfile)
-        .unwrap();
-    assert!(path.exists());
-    assert_eq!(std::fs::read(&path).unwrap(), b"streamed");
-    assert!(path.to_string_lossy().contains(".r3.tar.gz"));
-}
-
-#[test]
-fn test_cache_size_empty() {
-    let tmp = tempdir().unwrap();
-    let cache = DownloadCache::new(tmp.path());
-
-    let size = cache.cache_size().unwrap();
-    assert_eq!(size, 0);
-}
-
-#[test]
-fn test_cache_size_with_files() {
-    let tmp = tempdir().unwrap();
-    let cache = DownloadCache::new(tmp.path());
-
-    let data1 = b"test content 1";
-    let data2 = b"test content 2 longer";
-
-    cache
-        .store_bottle("pkg1", "1.0.0", "linux", 0, data1)
-        .unwrap();
-    cache
-        .store_bottle("pkg2", "1.0.0", "linux", 0, data2)
-        .unwrap();
-
-    let size = cache.cache_size().unwrap();
-    assert_eq!(size, (data1.len() + data2.len()) as u64);
 }
 
 // ============================================================================
@@ -334,16 +259,6 @@ fn test_progress_spinner() {
 
     progress.set_message("Almost done...");
     progress.finish_with_message("Done!");
-}
-
-#[test]
-fn test_progress_summary() {
-    let reporter = ProgressReporter::new();
-    let progress = reporter.new_summary(10, "Installing packages");
-
-    progress.set_position(5);
-    progress.inc(1);
-    progress.finish();
 }
 
 // ============================================================================

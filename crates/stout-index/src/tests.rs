@@ -4,7 +4,6 @@ use crate::cask::CaskInfo;
 use crate::db::Database;
 use crate::error::Error;
 use crate::formula::{DependencyType, FormulaInfo};
-use crate::query::Query;
 use crate::ruby_cask::parse_ruby_cask;
 use crate::ruby_formula::parse_ruby_formula;
 use tempfile::tempdir;
@@ -254,25 +253,18 @@ fn test_query_interface() {
         tx.commit().unwrap();
     }
 
-    let query = Query::new(&db);
-
     // Test get
-    let formula = query.get("wget").unwrap();
+    let formula = db.get_formula("wget").unwrap().unwrap();
     assert_eq!(formula.name, "wget");
 
-    // Test get_opt
-    let found = query.get_opt("wget").unwrap();
+    let found = db.get_formula("wget").unwrap();
     assert!(found.is_some());
 
-    let not_found = query.get_opt("nonexistent").unwrap();
+    let not_found = db.get_formula("nonexistent").unwrap();
     assert!(not_found.is_none());
 
-    // Test exists
-    assert!(query.exists("wget").unwrap());
-    assert!(!query.exists("nonexistent").unwrap());
-
     // Test count
-    assert_eq!(query.count().unwrap(), 1);
+    assert_eq!(db.formula_count().unwrap(), 1);
 }
 
 #[test]
@@ -398,9 +390,8 @@ fn test_fts_stays_in_sync_on_upsert() {
     }
 
     {
-        let query = Query::new(&db);
-        assert_eq!(query.search("zebra", 10).unwrap().len(), 0);
-        assert_eq!(query.search("marmot", 10).unwrap().len(), 1);
+        assert_eq!(db.search("zebra", 10).unwrap().len(), 0);
+        assert_eq!(db.search("marmot", 10).unwrap().len(), 1);
     }
 
     // Delete the row, then reuse the freed rowid for a different formula.
@@ -413,15 +404,14 @@ fn test_fts_stays_in_sync_on_upsert() {
         tx.commit().unwrap();
     }
 
-    let query = Query::new(&db);
     assert_eq!(
-        query.search("zebra", 10).unwrap().len(),
+        db.search("zebra", 10).unwrap().len(),
         0,
         "stale 'zebra' token leaked into the FTS index"
     );
-    assert_eq!(query.search("marmot", 10).unwrap().len(), 0);
-    assert_eq!(query.search("gamma", 10).unwrap().len(), 1);
-    assert_eq!(query.count().unwrap(), 1);
+    assert_eq!(db.search("marmot", 10).unwrap().len(), 0);
+    assert_eq!(db.search("gamma", 10).unwrap().len(), 1);
+    assert_eq!(db.formula_count().unwrap(), 1);
 }
 
 #[test]
@@ -603,4 +593,110 @@ end
     let c = parse_ruby_cask(src, "user/tap", "ok").unwrap();
     let stanza = c.artifacts.iter().find_map(|a| a.stanza.as_ref()).unwrap();
     assert_eq!(stanza[0]["target"], "$HOMEBREW_PREFIX/share/ok");
+}
+
+#[test]
+fn test_ruby_cask_uninstall_stanza() {
+    let src = r##"
+cask "teams" do
+  version "1.2.3"
+  sha256 "deadbeef"
+  url "https://example.com/teams.pkg"
+  name "Teams"
+  homepage "https://example.com"
+  pkg "Teams.pkg"
+
+  uninstall delete: [
+              "/Applications/Teams.app",
+              "/Library/Application Support/Teams",
+            ],
+            pkgutil: [
+              "com.example.teams",
+              "com.example.teams.helper",
+            ],
+            launchctl: "com.example.teams.daemon",
+            quit: "com.example.teams"
+end
+"##;
+    let c = parse_ruby_cask(src, "user/tap", "teams").unwrap();
+    let artifact = c
+        .artifacts
+        .iter()
+        .find(|a| a.artifact_type == "uninstall")
+        .expect("uninstall stanza should be parsed");
+    let stanza = &artifact.stanza.as_ref().unwrap()[0];
+
+    let delete: Vec<&str> = stanza["delete"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        delete,
+        vec![
+            "/Applications/Teams.app",
+            "/Library/Application Support/Teams"
+        ]
+    );
+    let pkgutil: Vec<&str> = stanza["pkgutil"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        pkgutil,
+        vec!["com.example.teams", "com.example.teams.helper"]
+    );
+    assert_eq!(stanza["launchctl"], "com.example.teams.daemon");
+    assert_eq!(stanza["quit"], "com.example.teams");
+}
+
+#[test]
+fn test_ruby_cask_uninstall_stanza_interpolates_version() {
+    let src = r##"
+cask "interp-uninstall" do
+  version "1.2.3"
+  sha256 "deadbeef"
+  url "https://example.com/i.zip"
+  name "Interp Uninstall"
+  homepage "https://example.com"
+  uninstall delete: "/Library/Logs/#{token}-#{version}/x.log"
+end
+"##;
+    let c = parse_ruby_cask(src, "user/tap", "interp-uninstall").unwrap();
+    let artifact = c
+        .artifacts
+        .iter()
+        .find(|a| a.artifact_type == "uninstall")
+        .unwrap();
+    let stanza = &artifact.stanza.as_ref().unwrap()[0];
+    assert_eq!(
+        stanza["delete"],
+        "/Library/Logs/interp-uninstall-1.2.3/x.log"
+    );
+}
+
+#[test]
+fn test_ruby_cask_uninstall_stanza_handles_non_ascii() {
+    let src = r##"
+cask "accents" do
+  version "1.0.0"
+  sha256 "deadbeef"
+  url "https://example.com/a.zip"
+  name "Accents"
+  homepage "https://example.com"
+  uninstall delete: "/Library/Café/Ünïcode.app", quit: "com.example.accents"
+end
+"##;
+    let c = parse_ruby_cask(src, "user/tap", "accents").unwrap();
+    let artifact = c
+        .artifacts
+        .iter()
+        .find(|a| a.artifact_type == "uninstall")
+        .unwrap();
+    let stanza = &artifact.stanza.as_ref().unwrap()[0];
+    assert_eq!(stanza["delete"], "/Library/Café/Ünïcode.app");
+    assert_eq!(stanza["quit"], "com.example.accents");
 }

@@ -60,6 +60,8 @@ struct ServiceStatus {
     running: bool,
     loaded: bool,
     schedulable: bool,
+    /// Exit status recorded by launchd for the last run, when it is not running.
+    last_exit_status: Option<i32>,
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -151,6 +153,8 @@ async fn start_service(name: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         for plist in service_files {
+            ensure_service_paths(&plist);
+
             let output = std::process::Command::new("launchctl")
                 .args(["load", "-w"])
                 .arg(&plist)
@@ -162,11 +166,27 @@ async fn start_service(name: &str) -> Result<()> {
             }
         }
 
-        crate::output::say(format!(
-            "{} Successfully started {}",
-            style("✓").green(),
-            name
-        ));
+        // `launchctl load` reports success once the job is registered, even if
+        // launchd then fails to spawn it. Wait for the outcome and report it.
+        let status = wait_for_service(name).await;
+
+        if status.running || status.schedulable {
+            crate::output::say(format!(
+                "{} Successfully started {}",
+                style("✓").green(),
+                name
+            ));
+        } else {
+            let detail = match status.last_exit_status {
+                Some(code) => format!(" (last exit status {}{})", code, exit_status_note(code)),
+                None => String::new(),
+            };
+            crate::output::warn(format!("{} was loaded but is not running{}", name, detail));
+            crate::output::warn(format!(
+                "Check the service log and its plist, then run `stout services restart {}`",
+                name
+            ));
+        }
         Ok(())
     }
 
@@ -330,6 +350,17 @@ async fn info_service(name: &str) -> Result<()> {
         status.schedulable
     ));
 
+    if let Some(code) = status.last_exit_status {
+        if code != 0 {
+            crate::output::say(format!(
+                "  {}: {}{}",
+                style("Last exit status").dim(),
+                code,
+                exit_status_note(code)
+            ));
+        }
+    }
+
     if service_files.is_empty() {
         crate::output::say(format!("  {}: none", style("Service files").dim()));
     } else {
@@ -398,10 +429,7 @@ pub fn stop_package_service(name: &str, install_path: &std::path::Path) -> bool 
                     crate::output::warn(stderr.trim());
                 }
                 Err(e) => {
-                    crate::output::warn(format!(
-                        "Failed to stop service for {}: {}",
-                        name, e
-                    ));
+                    crate::output::warn(format!("Failed to stop service for {}: {}", name, e));
                 }
             }
         }
@@ -462,12 +490,17 @@ fn get_service_status(name: &str) -> ServiceStatus {
                     // not match `foobar` or `homebrew.mxcl.foobar`.
                     if label == name || label.rsplit('.').next() == Some(name) {
                         let running = pid != "-";
-                        let loaded = true;
-                        let schedulable = status == "0" && !running;
+                        let last_exit_status = if running {
+                            None
+                        } else {
+                            status.parse::<i32>().ok()
+                        };
+                        let schedulable = last_exit_status == Some(0) && !running;
                         return ServiceStatus {
                             running,
-                            loaded,
+                            loaded: true,
                             schedulable,
+                            last_exit_status,
                         };
                     }
                 }
@@ -479,6 +512,7 @@ fn get_service_status(name: &str) -> ServiceStatus {
             running: false,
             loaded: false,
             schedulable: false,
+            last_exit_status: None,
         }
     }
 
@@ -489,6 +523,147 @@ fn get_service_status(name: &str) -> ServiceStatus {
             running: false,
             loaded: false,
             schedulable: false,
+            last_exit_status: None,
         }
+    }
+}
+
+/// Wait briefly for a freshly loaded job to either start or record an exit.
+#[cfg(target_os = "macos")]
+async fn wait_for_service(name: &str) -> ServiceStatus {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let status = get_service_status(name);
+        if status.running || status.last_exit_status.is_some() {
+            return status;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Create the directories a launchd job needs before it is loaded.
+///
+/// launchd refuses to spawn a job whose `WorkingDirectory` does not exist and
+/// records exit status 78 (`EX_CONFIG`), so a job configured with a `var/...`
+/// working dir crash-loops until that directory exists. Homebrew creates these
+/// paths before loading a service; do the same.
+#[cfg(target_os = "macos")]
+fn ensure_service_paths(plist: &std::path::Path) {
+    let output = match std::process::Command::new("plutil")
+        .args(["-convert", "json", "-o", "-", "--"])
+        .arg(plist)
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return,
+    };
+
+    let Ok(contents) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return;
+    };
+
+    let mut dirs = Vec::new();
+    for key in ["WorkingDirectory", "RootDirectory"] {
+        if let Some(dir) = contents.get(key).and_then(|value| value.as_str()) {
+            dirs.push(PathBuf::from(dir));
+        }
+    }
+    for key in ["StandardInPath", "StandardOutPath", "StandardErrorPath"] {
+        if let Some(path) = contents.get(key).and_then(|value| value.as_str()) {
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+
+    for dir in dirs {
+        if !dir.is_absolute() {
+            continue;
+        }
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            crate::output::warn(format!(
+                "Could not create service directory {}: {}",
+                dir.display(),
+                err
+            ));
+        }
+    }
+}
+
+/// Human-readable name for the sysexits value launchd records on failure.
+fn exit_status_note(code: i32) -> &'static str {
+    match code {
+        64 => " (EX_USAGE)",
+        65 => " (EX_DATAERR)",
+        66 => " (EX_NOINPUT)",
+        67 => " (EX_NOUSER)",
+        68 => " (EX_NOHOST)",
+        69 => " (EX_UNAVAILABLE)",
+        70 => " (EX_SOFTWARE)",
+        71 => " (EX_OSERR)",
+        72 => " (EX_OSFILE)",
+        73 => " (EX_CANTCREAT)",
+        74 => " (EX_IOERR)",
+        75 => " (EX_TEMPFAIL)",
+        76 => " (EX_PROTOCOL)",
+        77 => " (EX_NOPERM)",
+        78 => " (EX_CONFIG)",
+        _ => "",
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::ensure_service_paths;
+
+    #[test]
+    fn creates_directories_referenced_by_plist() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        let root_dir = root.path().join("root");
+        let log = root.path().join("log");
+        let input = root.path().join("in");
+        let plist = root.path().join("sh.brew.test.plist");
+
+        std::fs::write(
+            &plist,
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>WorkingDirectory</key><string>{}</string>
+    <key>RootDirectory</key><string>{}</string>
+    <key>StandardInPath</key><string>{}</string>
+    <key>StandardOutPath</key><string>{}</string>
+    <key>StandardErrorPath</key><string>{}</string>
+</dict>
+</plist>
+"#,
+                work.display(),
+                root_dir.display(),
+                input.join("stdin").display(),
+                log.join("out.log").display(),
+                log.join("err.log").display(),
+            ),
+        )
+        .unwrap();
+
+        ensure_service_paths(&plist);
+
+        assert!(work.is_dir());
+        assert!(root_dir.is_dir());
+        assert!(log.is_dir());
+        assert!(input.is_dir());
+    }
+
+    #[test]
+    fn ignores_unreadable_plist() {
+        let root = tempfile::tempdir().unwrap();
+        let plist = root.path().join("missing.plist");
+        ensure_service_paths(&plist);
     }
 }

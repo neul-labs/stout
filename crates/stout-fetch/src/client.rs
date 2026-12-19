@@ -589,12 +589,14 @@ mod tests {
         let tmp = tempdir().unwrap();
         let cache = DownloadCache::new(tmp.path());
 
-        // Store a fake bottle
+        // Place a fake bottle directly in the cache.
         let data = b"test bottle content";
         let _hash = sha256_bytes(data);
-        cache
-            .store_bottle("test", "1.0.0", "x86_64_linux", 0, data)
+        let path = cache
+            .bottle_path("test", "1.0.0", "x86_64_linux", 0)
             .unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, data).unwrap();
 
         let client = DownloadClient::new(cache, 4).unwrap();
 

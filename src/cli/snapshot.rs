@@ -204,7 +204,8 @@ async fn run_list(args: ListArgs) -> Result<()> {
         crate::outprint!("{} ", style(&snap.name).green().bold());
         crate::outprint!(
             "({} formulas, {} casks)",
-            snap.formula_count, snap.cask_count
+            snap.formula_count,
+            snap.cask_count
         );
         crate::outln!(" {}", style(&snap.created_at).dim());
 

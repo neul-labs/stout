@@ -65,8 +65,24 @@ stout uninstall --cask --zap firefox
     and stout prints a warning saying so.
 
 If stout has no install metadata for a cask (for example one installed by
-Homebrew), uninstall derives artifact paths from the cask definition. PKG
-payloads cannot be derived this way and may need to be removed manually.
+Homebrew), uninstall derives artifact paths from the cask definition.
+
+Uninstall also honors the cask's `uninstall` stanza, which is how PKG-based
+casks such as `microsoft-teams` are removed:
+
+- `delete` / `trash` / `rmdir` paths are removed (paths inside `/Library` or
+  otherwise root-owned are removed through `sudo rm` when needed),
+- `pkgutil` receipts are forgotten with `sudo pkgutil --forget` (the receipts
+  created by a PKG install are also recorded at install time),
+- `launchctl` services are unloaded and `quit` applications are asked to quit
+  first.
+
+`script` and `signal` directives are never executed; they are reported instead.
+Paths using globs (`*`, `?`, `[`) or Ruby interpolation stout cannot resolve are
+reported and left in place.
+
+Any path that is deliberately left alone is printed as a warning, and stout
+exits non-zero when an uninstall could not remove anything at all.
 
 ### Check for Updates
 
@@ -87,6 +103,15 @@ Upgrade all applications:
 ```bash
 stout upgrade --cask
 ```
+
+---
+
+## macOS Version Requirements
+
+Casks that declare a `depends_on macos:` minimum, exact version set, or
+comparison are refused when the running macOS version does not satisfy it. The
+check runs before the artifact is downloaded, so nothing is cached for an
+incompatible system.
 
 ---
 
