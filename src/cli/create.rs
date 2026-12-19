@@ -3,7 +3,6 @@
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
-use reqwest::Client;
 use std::path::{Path, PathBuf};
 
 #[derive(ClapArgs)]
@@ -307,7 +306,9 @@ fn extract_version_from_url(url: &str) -> Option<String> {
 
 async fn calculate_sha256(url: &str) -> Result<String> {
     stout_util::install_crypto_provider();
-    let client = Client::builder().user_agent("stout/0.1.0").build()?;
+    let client = stout_util::client_builder()?
+        .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
+        .build()?;
 
     let response = client
         .get(url)

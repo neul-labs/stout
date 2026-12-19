@@ -202,7 +202,7 @@ pub(crate) fn cask_download_concurrency(config: &Config) -> usize {
 }
 use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
 use stout_index::{CaskSha256, Database, DependencyType, Formula, FormulaInfo, IndexSync};
-use stout_install::{link_package, scan_cellar_package, BottleInfo, ParallelInstaller};
+use stout_install::{link_package, scan_cellar_package, ParallelInstaller};
 use stout_resolve::{DependencyGraph, InstallPlan, InstallStep};
 use stout_state::{version_string, Config, InstalledPackages, Paths, TapManager};
 
@@ -678,6 +678,8 @@ async fn install_tap_formulas(
                     true,
                     false,
                     Vec::new(),
+                    None,
+                    None,
                 )?;
 
                 // Persist per formula so a later failure cannot leave earlier
@@ -1272,8 +1274,10 @@ async fn install_formulas(
         }
     }
 
-    // Download bottles in parallel
+    // Download and extract bottles in one pipeline: extraction starts as
+    // soon as each transfer completes instead of waiting for every download.
     let mut bottle_paths = Vec::new();
+    let mut extracted: Vec<anyhow::Result<super::pipeline::ExtractedBottle>> = Vec::new();
     if !bottle_specs.is_empty() {
         crate::outln!(
             "\n{} {} packages...",
@@ -1285,11 +1289,24 @@ async fn install_formulas(
         let client = DownloadClient::new(cache, config.install.parallel_downloads as usize)?
             .allow_unverified(args.no_verify);
         let progress = Arc::new(ProgressReporter::new());
+        let installer = ParallelInstaller::new();
 
-        bottle_paths = client
-            .download_bottles(bottle_specs, Arc::clone(&progress))
-            .await
-            .context("Failed to download bottles")?;
+        extracted = super::pipeline::download_and_extract_bottles(
+            &client,
+            bottle_specs,
+            &installer,
+            &paths.cellar,
+            &paths.prefix,
+            progress,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
+
+        for result in &extracted {
+            if let Ok(bottle) = result {
+                bottle_paths.push(bottle.bottle_path.clone());
+            }
+        }
     }
 
     // Install bottles (in parallel)
@@ -1299,21 +1316,66 @@ async fn install_formulas(
             style("Extracting and linking bottles").cyan()
         );
 
-        let bottle_infos: Vec<BottleInfo> = bottle_installs
+        let installer = ParallelInstaller::new();
+
+        // Extraction already happened while downloads were in flight. Install
+        // is all-or-nothing: on any failure drop every pending extraction
+        // (rolling its keg back) and report the first error in input order.
+        let mut pendings = Vec::with_capacity(extracted.len());
+        let mut first_error: Option<anyhow::Error> = None;
+        for result in extracted {
+            match result {
+                Ok(bottle) => pendings.push(bottle),
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    } else {
+                        tracing::debug!("Additional bottle failure: {}", e);
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            drop(pendings);
+            return Err(error).context("Parallel installation failed");
+        }
+
+        let link_infos: Vec<stout_install::LinkInfo> = pendings
             .iter()
-            .zip(bottle_paths.iter())
-            .map(|((step, _), bottle_path)| BottleInfo {
+            .zip(bottle_installs.iter())
+            .map(|(bottle, (step, _))| stout_install::LinkInfo {
                 name: step.name.clone(),
-                version: step.version.clone(),
-                bottle_path: bottle_path.clone(),
+                install_path: bottle.pending.path().to_path_buf(),
             })
             .collect();
 
-        let installer = ParallelInstaller::new();
-        let install_results = installer
-            .install_bottles(bottle_infos, &paths.cellar, &paths.prefix)
-            .await
-            .context("Parallel installation failed")?;
+        let linked = match installer.link_packages(link_infos, &paths.prefix).await {
+            Ok(linked) => linked,
+            Err(e) => {
+                // `link_packages` already unlinked whatever it linked; dropping
+                // the pending extractions rolls the kegs back.
+                drop(pendings);
+                return Err(e).context("Parallel installation failed");
+            }
+        };
+
+        let mut install_results = Vec::with_capacity(pendings.len());
+        let mut receipt_manifests = Vec::with_capacity(pendings.len());
+        for ((bottle, (step, _)), (_, link_result)) in
+            pendings.into_iter().zip(bottle_installs.iter()).zip(linked)
+        {
+            let install_path = bottle.pending.path().to_path_buf();
+            let relocation = bottle.pending.relocation().clone();
+            receipt_manifests.push(bottle.manifest);
+            bottle.pending.commit();
+            install_results.push(stout_install::PackageInstallResult {
+                name: step.name.clone(),
+                install_path,
+                linked_files: link_result.linked,
+                overwritten_files: link_result.overwritten,
+                relocation,
+            });
+        }
 
         // Record every installed bottle in one state update. Doing this per
         // package would rescan the Cellar and fsync the state file N times.
@@ -1341,13 +1403,21 @@ async fn install_formulas(
         })
         .await?;
 
-        for ((step, formula), result) in bottle_installs.iter().zip(install_results.iter()) {
+        for (index, ((step, formula), result)) in bottle_installs
+            .iter()
+            .zip(install_results.iter())
+            .enumerate()
+        {
             super::pipeline::record_install(
                 db,
                 &result.install_path,
                 formula,
                 !step.is_dependency,
                 false,
+                Some(&result.relocation),
+                receipt_manifests
+                    .get(index)
+                    .and_then(|manifest| manifest.as_ref()),
             )?;
             if result.overwritten_files.is_empty() {
                 crate::outln!(
@@ -1409,7 +1479,15 @@ async fn install_formulas(
         // Write receipts before persisting state: a failure here rolls the
         // whole phase back instead of leaving untracked kegs behind.
         for (step, formula, install_path) in &source_results {
-            super::pipeline::record_install(db, install_path, formula, !step.is_dependency, true)?;
+            super::pipeline::record_install(
+                db,
+                install_path,
+                formula,
+                !step.is_dependency,
+                true,
+                None,
+                None,
+            )?;
         }
 
         // One state update for the whole source phase; per-package updates
@@ -1464,7 +1542,15 @@ async fn install_formulas(
 
         // Write receipts before persisting state so a failure rolls back.
         for (step, formula, install_path, _, _) in &head_results {
-            super::pipeline::record_install(db, install_path, formula, !step.is_dependency, true)?;
+            super::pipeline::record_install(
+                db,
+                install_path,
+                formula,
+                !step.is_dependency,
+                true,
+                None,
+                None,
+            )?;
         }
 
         // One state update for the whole HEAD phase.

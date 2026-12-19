@@ -2,13 +2,15 @@
 
 use crate::error::Error;
 use crate::extract::{
-    extract_bottle, extract_bottle_pending_checked, relocate_bottle, remove_package,
+    extract_bottle, extract_bottle_pending_checked, relocate_bottle, relocate_bottle_with_manifest,
+    remove_package, sweep_stale_extractions,
 };
 use crate::link::{link_package, unlink_package};
 use crate::receipt::{read_receipt, write_receipt, InstallReceipt, RuntimeDependency};
+use crate::RelocationReport;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::tempdir;
 
 // ============================================================================
@@ -119,6 +121,46 @@ fn test_receipt_write_and_read() {
     assert_eq!(loaded.installed_on_request, original.installed_on_request);
     assert_eq!(loaded.runtime_dependencies.len(), 2);
     assert!(loaded.poured_from_bottle);
+}
+
+#[test]
+fn test_receipt_compatibility_fields() {
+    let mut receipt = InstallReceipt::new_bottle("homebrew/core", true, vec![]);
+    receipt.set_source_version("1.2.3_1");
+    receipt.set_relocation(&RelocationReport {
+        changed_files: vec![PathBuf::from("lib/libfoo.dylib")],
+        linkage_files: vec![PathBuf::from("lib/libfoo.dylib")],
+    });
+
+    let json = serde_json::to_value(&receipt).unwrap();
+    assert_eq!(json["homebrew_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(json["arch"], stout_util::Arch::current().as_bottle());
+    assert_eq!(json["source"]["versions"][0], "1.2.3_1");
+    assert_eq!(json["changed_files"][0], "lib/libfoo.dylib");
+    assert_eq!(json["linkage_files"][0], "lib/libfoo.dylib");
+    assert_eq!(json["installed_on_request"], true);
+    // Bottle-manifest prefixes are unknown until manifests are fetched.
+    assert!(json.get("built_prefix").is_none());
+    assert!(json.get("padded_prefix").is_none());
+}
+
+#[test]
+fn test_receipt_deserializes_receipts_without_new_fields() {
+    let json = r#"{
+        "homebrew_version": "4.0.0",
+        "installed_as_dependency": false,
+        "installed_on_request": true,
+        "install_time": 1700000000,
+        "source": { "tap": "homebrew/core" },
+        "poured_from_bottle": true,
+        "built_as_bottle": true
+    }"#;
+    let receipt: InstallReceipt = serde_json::from_str(json).unwrap();
+    assert_eq!(receipt.source.tap, "homebrew/core");
+    assert!(receipt.changed_files.is_empty());
+    assert!(receipt.linkage_files.is_empty());
+    assert!(receipt.source.versions.is_empty());
+    assert!(receipt.arch.is_empty());
 }
 
 #[test]
@@ -833,7 +875,12 @@ fn test_relocate_preserves_hardlinks() {
     std::fs::hard_link(&primary, &sibling).unwrap();
 
     let relocated = relocate_bottle(prefix.join("Cellar/foo/1.0"), &prefix).unwrap();
-    assert_eq!(relocated, 1);
+    assert_eq!(relocated.changed_count(), 2);
+    assert_eq!(
+        relocated.changed_files,
+        vec![Path::new("lib/libfoo.so"), Path::new("lib/libfoo.so.1")]
+    );
+    assert!(relocated.linkage_files.is_empty());
 
     let expected = format!("{}/lib\n", prefix.display());
     assert_eq!(std::fs::read_to_string(&primary).unwrap(), expected);
@@ -1119,4 +1166,346 @@ fn test_cask_registration_rejects_unsafe_token() {
     assert!(crate::cask_scan::register_cask_in_caskroom(prefix, "ok", "../../etc").is_err());
     assert!(crate::cask_scan::unregister_cask_from_caskroom(prefix, "a/b", "1.0").is_err());
     assert!(!tmp.path().join("etc").exists());
+}
+
+// ============================================================================
+// Per-directory link strategy tests
+// ============================================================================
+
+#[test]
+fn test_link_copies_frameworks_as_whole_entries() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let prefix = tmp.path().join("prefix");
+
+    let keg = cellar.join("foo/1.0");
+    std::fs::create_dir_all(keg.join("Frameworks/Foo.framework/Versions/A")).unwrap();
+    std::fs::write(keg.join("Frameworks/Foo.framework/Versions/A/Foo"), "bin").unwrap();
+
+    let result = link_package(&keg, &prefix, false).unwrap();
+
+    let framework = prefix.join("Frameworks/Foo.framework");
+    assert!(result.linked.contains(&framework));
+    assert!(framework
+        .symlink_metadata()
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read_link(&framework).unwrap(),
+        Path::new("../../Cellar/foo/1.0/Frameworks/Foo.framework")
+    );
+    // The framework's internals are reached through the one link, not linked
+    // individually.
+    assert!(
+        !prefix.join("Frameworks/Foo.framework/Versions").exists()
+            || framework.join("Versions/A/Foo").exists()
+    );
+
+    let unlinked = unlink_package(&keg, &prefix).unwrap();
+    assert!(unlinked.contains(&framework));
+    assert!(framework.symlink_metadata().is_err());
+}
+
+#[test]
+fn test_link_skips_bundle_caches_and_info_dir() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let prefix = tmp.path().join("prefix");
+
+    let keg = cellar.join("foo/1.0");
+    std::fs::create_dir_all(keg.join("share/App.app/Contents")).unwrap();
+    std::fs::create_dir_all(keg.join("share/info")).unwrap();
+    std::fs::create_dir_all(keg.join("lib")).unwrap();
+    std::fs::write(keg.join("share/App.app/Contents/Info.plist"), "plist").unwrap();
+    std::fs::write(keg.join("share/.DS_Store"), "junk").unwrap();
+    std::fs::write(keg.join("share/info/dir"), "index").unwrap();
+    std::fs::write(keg.join("lib/module.pyc"), "bytecode").unwrap();
+    std::fs::write(keg.join("lib/libfoo.so"), "lib").unwrap();
+
+    let result = link_package(&keg, &prefix, false).unwrap();
+
+    assert!(!prefix.join("share/App.app").exists());
+    assert!(prefix.join("share/.DS_Store").symlink_metadata().is_err());
+    assert!(prefix.join("share/info/dir").symlink_metadata().is_err());
+    assert!(prefix.join("lib/module.pyc").symlink_metadata().is_err());
+    assert!(prefix.join("lib/libfoo.so").exists());
+    assert!(!result
+        .linked
+        .iter()
+        .any(|p| p.to_string_lossy().contains(".pyc")));
+}
+
+#[test]
+fn test_link_skips_cross_keg_symlinks() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let prefix = tmp.path().join("prefix");
+
+    let bar = cellar.join("bar/2.0/lib");
+    std::fs::create_dir_all(&bar).unwrap();
+    std::fs::write(bar.join("libbar.dylib"), "bar").unwrap();
+
+    let keg = cellar.join("foo/1.0/lib");
+    std::fs::create_dir_all(&keg).unwrap();
+    std::fs::write(keg.join("libfoo.1.dylib"), "foo").unwrap();
+    // Within the keg: keep the relative link.
+    std::os::unix::fs::symlink("libfoo.1.dylib", keg.join("libfoo.dylib")).unwrap();
+    // Across kegs: do not leak another package's Cellar layout into the prefix.
+    std::os::unix::fs::symlink(
+        "../../../bar/2.0/lib/libbar.dylib",
+        keg.join("libbar.dylib"),
+    )
+    .unwrap();
+
+    link_package(cellar.join("foo/1.0"), &prefix, false).unwrap();
+
+    assert!(prefix.join("lib/libfoo.dylib").symlink_metadata().is_ok());
+    assert!(prefix.join("lib/libbar.dylib").symlink_metadata().is_err());
+}
+
+#[test]
+fn test_link_materializes_shared_directory_symlink() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let prefix = tmp.path().join("prefix");
+
+    // Package `a` was linked the legacy way: one symlink for the whole locale
+    // directory.
+    let a = cellar.join("a/1.0/share/locale");
+    std::fs::create_dir_all(a.join("de/LC_MESSAGES")).unwrap();
+    std::fs::write(a.join("de/LC_MESSAGES/a.mo"), "a").unwrap();
+    std::fs::create_dir_all(prefix.join("share")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../Cellar/a/1.0/share/locale",
+        prefix.join("share/locale"),
+    )
+    .unwrap();
+
+    // Package `b` contributes another locale.
+    let b = cellar.join("b/1.0/share/locale");
+    std::fs::create_dir_all(b.join("fr/LC_MESSAGES")).unwrap();
+    std::fs::write(b.join("fr/LC_MESSAGES/b.mo"), "b").unwrap();
+
+    link_package(cellar.join("b/1.0"), &prefix, false).unwrap();
+
+    let locale = prefix.join("share/locale");
+    assert!(!locale.symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(locale.is_dir());
+    // Package `a`'s files survive as links into its keg.
+    assert_eq!(
+        std::fs::read_to_string(locale.join("de/LC_MESSAGES/a.mo")).unwrap(),
+        "a"
+    );
+    assert_eq!(
+        std::fs::read_to_string(locale.join("fr/LC_MESSAGES/b.mo")).unwrap(),
+        "b"
+    );
+
+    // Removing `b` leaves `a` linked.
+    unlink_package(cellar.join("b/1.0"), &prefix).unwrap();
+    assert!(locale
+        .join("fr/LC_MESSAGES/b.mo")
+        .symlink_metadata()
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(locale.join("de/LC_MESSAGES/a.mo")).unwrap(),
+        "a"
+    );
+}
+
+#[test]
+fn test_link_shared_directory_requires_overwrite_for_foreign_target() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let prefix = tmp.path().join("prefix");
+
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "keep").unwrap();
+
+    std::fs::create_dir_all(prefix.join("share")).unwrap();
+    std::os::unix::fs::symlink(&outside, prefix.join("share/locale")).unwrap();
+
+    let keg = cellar.join("foo/1.0/share/locale/fr/LC_MESSAGES");
+    std::fs::create_dir_all(&keg).unwrap();
+    std::fs::write(keg.join("foo.mo"), "foo").unwrap();
+
+    assert!(link_package(cellar.join("foo/1.0"), &prefix, false).is_err());
+    assert!(outside.join("keep").exists());
+}
+
+// ============================================================================
+// Manifest-driven selective relocation
+// ============================================================================
+
+#[test]
+fn manifest_hints_relocate_only_listed_files() {
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path().join("prefix");
+    let keg = prefix.join("Cellar/foo/1.0");
+    std::fs::create_dir_all(keg.join("bin")).unwrap();
+    std::fs::create_dir_all(keg.join("lib")).unwrap();
+    std::fs::write(keg.join("bin/listed"), b"@@HOMEBREW_PREFIX@@/bin\n").unwrap();
+    std::fs::write(keg.join("lib/unlisted"), b"@@HOMEBREW_PREFIX@@/lib\n").unwrap();
+
+    let manifest = stout_fetch::BottleManifest {
+        changed_files: vec![PathBuf::from("bin/listed")],
+        ..Default::default()
+    };
+    let report = relocate_bottle_with_manifest(&keg, &prefix, Some(&manifest)).unwrap();
+
+    assert_eq!(report.changed_files, vec![PathBuf::from("bin/listed")]);
+    assert!(report.linkage_files.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(keg.join("bin/listed")).unwrap(),
+        format!("{}/bin\n", prefix.display())
+    );
+    assert_eq!(
+        std::fs::read_to_string(keg.join("lib/unlisted")).unwrap(),
+        "@@HOMEBREW_PREFIX@@/lib\n",
+        "unlisted file must not be read or rewritten"
+    );
+}
+
+#[test]
+fn manifest_skips_relocation_for_matching_prefix() {
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path().join("prefix");
+    let keg = prefix.join("Cellar/foo/1.0");
+    std::fs::create_dir_all(&keg).unwrap();
+    std::fs::write(keg.join("tool"), b"@@HOMEBREW_PREFIX@@/bin\n").unwrap();
+
+    let manifest = stout_fetch::BottleManifest {
+        changed_files: vec![PathBuf::from("tool")],
+        built_prefix: Some(prefix.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let report = relocate_bottle_with_manifest(&keg, &prefix, Some(&manifest)).unwrap();
+
+    assert!(report.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(keg.join("tool")).unwrap(),
+        "@@HOMEBREW_PREFIX@@/bin\n"
+    );
+}
+
+#[test]
+fn manifest_referencing_a_missing_file_falls_back_to_full_scan() {
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path().join("prefix");
+    let keg = prefix.join("Cellar/foo/1.0");
+    std::fs::create_dir_all(keg.join("bin")).unwrap();
+    std::fs::write(keg.join("bin/tool"), b"@@HOMEBREW_PREFIX@@/bin\n").unwrap();
+
+    let manifest = stout_fetch::BottleManifest {
+        changed_files: vec![PathBuf::from("bin/missing")],
+        ..Default::default()
+    };
+    let report = relocate_bottle_with_manifest(&keg, &prefix, Some(&manifest)).unwrap();
+
+    assert_eq!(report.changed_files, vec![PathBuf::from("bin/tool")]);
+}
+
+#[test]
+fn manifest_selected_hardlinks_are_preserved() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path().join("prefix");
+    let keg = prefix.join("Cellar/foo/1.0");
+    std::fs::create_dir_all(keg.join("lib")).unwrap();
+    let primary = keg.join("lib/libfoo.so");
+    let sibling = keg.join("lib/libfoo.so.1");
+    std::fs::write(&primary, b"@@HOMEBREW_PREFIX@@/lib\n").unwrap();
+    std::fs::hard_link(&primary, &sibling).unwrap();
+
+    let manifest = stout_fetch::BottleManifest {
+        changed_files: vec![
+            PathBuf::from("lib/libfoo.so"),
+            PathBuf::from("lib/libfoo.so.1"),
+        ],
+        ..Default::default()
+    };
+    let report = relocate_bottle_with_manifest(&keg, &prefix, Some(&manifest)).unwrap();
+    assert_eq!(report.changed_count(), 2);
+    assert_eq!(
+        std::fs::metadata(&primary).unwrap().ino(),
+        std::fs::metadata(&sibling).unwrap().ino()
+    );
+}
+
+#[test]
+fn receipt_records_manifest_prefixes() {
+    let manifest = stout_fetch::BottleManifest {
+        built_prefix: Some("/opt/homebrew".to_string()),
+        padded_prefix: Some("/opt/homebrew".to_string()),
+        ..Default::default()
+    };
+    let mut receipt = InstallReceipt::new_bottle("homebrew/core", true, vec![]);
+    receipt.set_manifest(&manifest);
+    let json = serde_json::to_value(&receipt).unwrap();
+    assert_eq!(json["built_prefix"], "/opt/homebrew");
+    assert_eq!(json["padded_prefix"], "/opt/homebrew");
+}
+
+// ============================================================================
+// Crash-safe staging
+// ============================================================================
+
+#[test]
+fn staging_partial_keg_is_not_scanned_as_installed() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let partial = cellar.join(".stout-stage-999999-0/wget/1.0.0/bin");
+    std::fs::create_dir_all(&partial).unwrap();
+    std::fs::write(partial.join("wget"), b"partial").unwrap();
+
+    let packages = crate::cellar::scan_cellar(&cellar).unwrap();
+    assert!(packages.is_empty(), "staging must not look installed");
+}
+
+#[test]
+fn sweep_removes_foreign_staging_and_backups_but_keeps_current() {
+    let current = std::process::id();
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+
+    let stale_stage = cellar.join(".stout-stage-999999-0/wget/1.0.0");
+    std::fs::create_dir_all(&stale_stage).unwrap();
+    std::fs::write(stale_stage.join("partial"), b"x").unwrap();
+
+    let stale_backup = cellar.join("wget/.1.0.0.stout-old-999999-0/bin");
+    std::fs::create_dir_all(&stale_backup).unwrap();
+    std::fs::write(stale_backup.join("old"), b"x").unwrap();
+
+    let live_stage = cellar.join(format!(".stout-stage-{current}-0/wget/1.0.0"));
+    std::fs::create_dir_all(&live_stage).unwrap();
+    std::fs::write(live_stage.join("in-progress"), b"x").unwrap();
+
+    sweep_stale_extractions(&cellar).unwrap();
+
+    assert!(!cellar.join(".stout-stage-999999-0").exists());
+    assert!(!cellar.join("wget/.1.0.0.stout-old-999999-0").exists());
+    assert!(live_stage.exists(), "current process staging must survive");
+}
+
+#[test]
+fn failed_extraction_leaves_no_staging_directory() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let bottle = tmp.path().join("broken.tar.gz");
+    std::fs::write(&bottle, b"not a gzip stream").unwrap();
+
+    assert!(extract_bottle(&bottle, &cellar).is_err());
+
+    let leftovers: Vec<_> = std::fs::read_dir(&cellar)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".stout-stage-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "staging directory was not cleaned up");
 }

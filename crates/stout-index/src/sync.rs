@@ -97,6 +97,7 @@ fn map_util_error(error: stout_util::Error) -> Error {
         stout_util::Error::TooLarge { .. } | stout_util::Error::Stalled(_) => {
             Error::InvalidIndex(error.to_string())
         }
+        stout_util::Error::Config(message) => Error::Config(message),
         stout_util::Error::Http(inner) => Error::Http(inner),
         stout_util::Error::Io(inner) => Error::Io(inner),
     }
@@ -466,7 +467,8 @@ impl IndexSync {
         Self::validate_base_url(base_url, &security_policy)?;
 
         stout_util::install_crypto_provider();
-        let client = Client::builder()
+        let client = stout_util::client_builder()
+            .map_err(|e| Error::Config(e.to_string()))?
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
             // Enforce TLS 1.2+ (reqwest default, but explicit for security)
             .min_tls_version(reqwest::tls::Version::TLS_1_2)

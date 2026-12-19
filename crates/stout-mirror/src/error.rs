@@ -52,6 +52,9 @@ pub enum Error {
     #[error("Unsupported mirror feature: {0}")]
     Unsupported(String),
 
+    #[error("HTTP configuration error: {0}")]
+    Config(String),
+
     #[error("State error: {0}")]
     State(#[from] stout_state::Error),
 }

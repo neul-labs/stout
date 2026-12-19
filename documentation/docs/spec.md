@@ -928,7 +928,7 @@ humantime = "2"         # "2 days ago" formatting
 base_url = "https://raw.githubusercontent.com/<org>/stout-index/main"
 
 [install]
-parallel_downloads = 4
+parallel_downloads = 16
 parallel_installs = 4
 
 [security]

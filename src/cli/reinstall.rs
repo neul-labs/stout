@@ -111,6 +111,7 @@ pub async fn run(args: Args) -> Result<()> {
                 .map(|bottle| bottle.sha256.clone()),
         };
 
+        let mut relocation: Option<stout_install::RelocationReport> = None;
         let install_path = if reinstall_as_head {
             // Build from HEAD
             crate::outln!("  {} Building from HEAD...", style("•").dim());
@@ -210,10 +211,11 @@ pub async fn run(args: Args) -> Result<()> {
                 // fatal (as in the install path): dropping `pending` removes
                 // the new keg and restores any version it replaced, so a
                 // broken install is never reported as a successful reinstall.
-                relocate_bottle(pending.path(), &paths.prefix)
+                let report = relocate_bottle(pending.path(), &paths.prefix)
                     .with_context(|| format!("Failed to relocate {} after extraction", name))?;
                 let install_path = pending.path().to_path_buf();
                 pending.commit();
+                relocation = Some(report);
 
                 // Cleanup bottle if not keeping
                 if !args.keep_bottles {
@@ -283,6 +285,8 @@ pub async fn run(args: Args) -> Result<()> {
             &formula,
             old_pkg.requested,
             from_source,
+            relocation.as_ref(),
+            None,
         )?;
 
         // Update installed state under the lock, storing the *bare* version with

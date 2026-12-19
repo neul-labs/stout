@@ -19,6 +19,8 @@ pub mod import;
 pub mod info;
 pub mod install;
 pub mod link;
+#[cfg(target_os = "macos")]
+pub mod linkage_cache;
 pub mod list;
 pub mod lock;
 #[cfg(feature = "man")]

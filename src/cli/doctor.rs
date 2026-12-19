@@ -93,7 +93,7 @@ pub async fn fix_upgrade_issues_with_cellar(
         .map(|pkg| {
             if should_fix {
                 match relocate_bottle(&pkg.path, &paths.prefix) {
-                    Ok(count) => (count, None),
+                    Ok(report) => (report.changed_count(), None),
                     Err(e) => (0, Some(format!("could not relocate {}: {}", pkg.name, e))),
                 }
             } else {
@@ -831,14 +831,53 @@ pub async fn run(args: Args) -> Result<()> {
 
         match &cellar_scan {
             Some(Ok(cellar_packages)) => {
+                // A keg is immutable after install, so reuse `otool -L` output
+                // from previous runs. Entries are keyed by keg path and
+                // invalidated by a fingerprint of its Mach-O files.
+                let cache_path = paths.stout_dir.join(super::linkage_cache::CACHE_FILE);
+                let mut cache = super::linkage_cache::LinkageCache::load(&cache_path);
+                let scanned: std::sync::Mutex<Vec<(String, super::linkage_cache::KegLinkage)>> =
+                    std::sync::Mutex::new(Vec::new());
+
                 // (pkg_name, [unique missing dylib paths])
                 let affected: Vec<(String, Vec<String>)> = cellar_packages
                     .par_iter()
                     .filter_map(|pkg| {
+                        let mut machos = walk_macho_files(&pkg.path);
+                        machos.sort();
+                        let keg_key = pkg.path.to_string_lossy().into_owned();
+                        let fingerprint = super::linkage_cache::fingerprint(&machos);
+                        let entry = match cache
+                            .get(&pkg.path)
+                            .filter(|entry| entry.fingerprint == fingerprint)
+                        {
+                            Some(entry) => entry.clone(),
+                            None => {
+                                let mut files = std::collections::BTreeMap::new();
+                                for file in &machos {
+                                    let relative = file
+                                        .strip_prefix(&pkg.path)
+                                        .unwrap_or(file)
+                                        .to_string_lossy()
+                                        .into_owned();
+                                    files.insert(relative, macho_dylibs(file, &paths.prefix));
+                                }
+                                let entry = super::linkage_cache::KegLinkage { fingerprint, files };
+                                if let Ok(mut scanned) = scanned.lock() {
+                                    scanned.push((keg_key, entry.clone()));
+                                }
+                                entry
+                            }
+                        };
+
                         let mut seen = std::collections::HashSet::new();
-                        for file in walk_macho_files(&pkg.path) {
-                            for dylib in missing_dylibs(&file, &paths.prefix) {
-                                seen.insert(dylib);
+                        for dylibs in entry.files.values() {
+                            for dylib in dylibs {
+                                if !Path::new(dylib).exists()
+                                    && !is_python_ext_false_positive(dylib)
+                                {
+                                    seen.insert(dylib.clone());
+                                }
                             }
                         }
                         if seen.is_empty() {
@@ -850,6 +889,26 @@ pub async fn run(args: Args) -> Result<()> {
                         }
                     })
                     .collect();
+
+                let mut changed = false;
+                if let Ok(scanned) = scanned.into_inner() {
+                    for (keg, entry) in scanned {
+                        cache.insert(Path::new(&keg), entry);
+                        changed = true;
+                    }
+                }
+                if cache.prune_missing() {
+                    changed = true;
+                }
+                if changed {
+                    if let Err(e) = cache.save(&cache_path) {
+                        tracing::warn!(
+                            "Failed to save linkage cache {}: {}",
+                            cache_path.display(),
+                            e
+                        );
+                    }
+                }
 
                 if affected.is_empty() {
                     crate::outln!("{}", style("✓").green());
@@ -1060,8 +1119,12 @@ fn verify_codesign(path: &Path) -> bool {
     false // signature present but invalid
 }
 
+/// Install names recorded by `otool -L` for a Mach-O file.
+///
+/// Only absolute paths under the Homebrew prefix are returned: `@rpath`,
+/// `@loader_path` and system libraries cannot be checked from here.
 #[cfg(target_os = "macos")]
-fn missing_dylibs(path: &Path, prefix: &std::path::Path) -> Vec<String> {
+fn macho_dylibs(path: &Path, prefix: &std::path::Path) -> Vec<String> {
     let output = match std::process::Command::new("otool")
         .arg("-L")
         .arg(path)
@@ -1074,29 +1137,24 @@ fn missing_dylibs(path: &Path, prefix: &std::path::Path) -> Vec<String> {
     let prefix_str = prefix.to_string_lossy();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut seen = std::collections::HashSet::new();
-    let mut missing = Vec::new();
+    let mut dylibs = Vec::new();
 
     for line in stdout.lines().skip(1) {
         let line = line.trim();
         // Lines look like: "/path/to/lib.dylib (compatibility version X, current version Y)"
-        // Skip @rpath/@loader_path/@executable_path — relative, not resolvable here
         if line.starts_with('@') {
             continue;
         }
         let dylib_path = line.find(" (").map_or(line, |idx| &line[..idx]);
-        // Only check paths under the Homebrew prefix (skip system dylibs)
         if !dylib_path.starts_with(prefix_str.as_ref()) {
             continue;
         }
-        if !std::path::Path::new(dylib_path).exists()
-            && !is_python_ext_false_positive(dylib_path)
-            && seen.insert(dylib_path.to_string())
-        {
-            missing.push(dylib_path.to_string());
+        if seen.insert(dylib_path.to_string()) {
+            dylibs.push(dylib_path.to_string());
         }
     }
 
-    missing
+    dylibs
 }
 
 /// Python C extensions embed the dotted module name in their install name, e.g.

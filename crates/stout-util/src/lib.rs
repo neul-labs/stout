@@ -12,7 +12,9 @@ pub use extract::{
     extract_tar, ExtractError, ExtractHook, ExtractLimits, ExtractOptions, NoopHook,
 };
 pub use hash::{json_hash_matches, sha256_bytes, sha256_file};
-pub use http::{read_all_capped, read_capped, Error, MAX_DOWNLOAD_SIZE};
+pub use http::{
+    client_builder, read_all_capped, read_capped, Error, CA_BUNDLE_ENV, MAX_DOWNLOAD_SIZE,
+};
 pub use platform::{
     current_macos_version, detect_platform, macos_codename_for_major, macos_version_for_codename,
     parse_macos_version, Arch,

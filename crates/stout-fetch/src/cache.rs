@@ -40,6 +40,31 @@ fn source_tag(source: &str) -> String {
     hex::encode(&digest[..8])
 }
 
+/// Validate a manifest cache key. Keys may contain any characters because they
+/// are hashed before use, but an empty key is a programming error.
+fn validate_manifest_key(key: &str) -> Result<()> {
+    if key.is_empty() {
+        return Err(Error::InvalidInput(
+            "manifest cache key cannot be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Write `contents` to `path` atomically, syncing the data first.
+fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::InvalidInput(format!("{} has no parent", path.display())))?;
+    std::fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(contents)?;
+    temp.as_file_mut().sync_all()?;
+    temp.persist(path).map_err(|e| Error::Io(e.error))?;
+    Ok(())
+}
+
 /// Cache for downloaded bottles
 pub struct DownloadCache {
     cache_dir: PathBuf,
@@ -203,6 +228,84 @@ impl DownloadCache {
             }
         }
         Ok(entries)
+    }
+
+    /// Directory holding cached bottle manifests.
+    pub fn manifests_dir(&self) -> PathBuf {
+        self.cache_dir.join("manifests")
+    }
+
+    /// Path for a cached OCI manifest. The key is hashed so it is always a
+    /// safe, bounded filename.
+    pub fn manifest_path(&self, key: &str) -> Result<PathBuf> {
+        validate_manifest_key(key)?;
+        Ok(self
+            .manifests_dir()
+            .join(format!("{}.json", source_tag(key))))
+    }
+
+    /// Read a cached manifest body after validating it against the digest
+    /// recorded when it was stored.
+    ///
+    /// Returns `None` for a missing, oversized, or corrupt entry so callers
+    /// silently re-fetch instead of trusting unverified bytes.
+    pub fn get_manifest(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.manifest_path(key)?;
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if metadata.len() > crate::manifest::MAX_MANIFEST_SIZE {
+            debug!("Discarding oversized cached manifest {}", path.display());
+            return Ok(None);
+        }
+
+        let body = std::fs::read(&path)?;
+        let expected = std::fs::read_to_string(hash_sidecar_path(&path)).ok();
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        let expected = expected.trim().to_ascii_lowercase();
+        let actual = hex::encode(Sha256::digest(&body));
+        if expected != actual {
+            debug!(
+                "Discarding cached manifest {} with mismatched digest",
+                path.display()
+            );
+            return Ok(None);
+        }
+        Ok(Some(body))
+    }
+
+    /// Store a manifest body atomically, returning the SHA-256 digest that was
+    /// recorded for it.
+    pub fn record_manifest(&self, key: &str, body: &[u8]) -> Result<String> {
+        let path = self.manifest_path(key)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let digest = hex::encode(Sha256::digest(body));
+        atomic_write(&path, body)?;
+        atomic_write(&hash_sidecar_path(&path), digest.as_bytes())?;
+        Ok(digest)
+    }
+
+    /// Remove a cached manifest and its digest sidecar.
+    pub fn remove_manifest(&self, key: &str) -> Result<()> {
+        let path = self.manifest_path(key)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let sidecar = hash_sidecar_path(&path);
+        match std::fs::remove_file(sidecar) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
     }
 
     /// Clean old cache entries

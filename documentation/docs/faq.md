@@ -266,6 +266,8 @@ parallel_downloads = 8
 
 Casks are installed concurrently. Transfers follow `parallel_downloads`; the
 number of installs in flight follows `parallel_installs` (default 4).
+`parallel_downloads` is auto-tuned to `2 × CPU cores` (clamped to 4–16) and can
+be pinned in `config.toml`.
 `stout install --cask -j N ...` overrides the install count for one run.
 
 ```toml

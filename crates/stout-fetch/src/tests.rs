@@ -1069,3 +1069,119 @@ async fn unverified_cache_entry_is_not_trusted() {
     // fresh source must win.
     assert_eq!(std::fs::read(path).unwrap(), b"fresh");
 }
+
+// ============================================================================
+// Bottle manifest cache and prefetch
+// ============================================================================
+
+#[test]
+fn manifest_cache_roundtrip_validates_digest() {
+    let tmp = tempdir().unwrap();
+    let cache = DownloadCache::new(tmp.path());
+    let body = br#"{"annotations":{"sh.brew.tab":"{\"changed_files\":[\"bin/x\"]}"}}"#;
+    let key = "https://ghcr.io/v2/homebrew/core/wget/manifests/1.0\0tag";
+
+    let digest = cache.record_manifest(key, body).unwrap();
+    assert_eq!(digest.len(), 64);
+    assert_eq!(cache.get_manifest(key).unwrap().as_deref(), Some(&body[..]));
+
+    // Corrupting the body invalidates the entry instead of returning bytes.
+    let path = cache.manifest_path(key).unwrap();
+    std::fs::write(&path, b"{}").unwrap();
+    assert!(cache.get_manifest(key).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn cached_manifest_is_reused_without_network() {
+    let tmp = tempdir().unwrap();
+    let cache = DownloadCache::new(tmp.path());
+    let spec = crate::client::BottleSpec {
+        name: "wget".to_string(),
+        version: "1.0.0".to_string(),
+        revision: 0,
+        platform: "arm64_sonoma".to_string(),
+        url: "https://ghcr.io/v2/homebrew/core/wget/blobs/sha256:abc".to_string(),
+        sha256: "a".repeat(64),
+    };
+    let key = crate::manifest::manifest_cache_key(
+        &spec.url,
+        &crate::manifest::bottle_tag(&spec.version, spec.revision, &spec.platform),
+    );
+    cache
+        .record_manifest(
+            &key,
+            br#"{"schemaVersion":2,"annotations":{"sh.brew.tab":"{\"changed_files\":[\"bin/wget\"]}"}}"#,
+        )
+        .unwrap();
+
+    let client = crate::client::DownloadClient::new(cache, 1).unwrap();
+    let manifest = client.fetch_bottle_manifest(&spec).await.unwrap().unwrap();
+    assert_eq!(
+        manifest.changed_files,
+        vec![std::path::PathBuf::from("bin/wget")]
+    );
+}
+
+// ============================================================================
+// Streaming download channel
+// ============================================================================
+
+#[tokio::test]
+async fn streaming_downloads_deduplicate_identical_specs() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let data = b"deduplicated bottle".to_vec();
+    let sha = sha256_bytes(&data);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&requests);
+    let served = data.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            counted.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                served.len()
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&served).await;
+        }
+    });
+
+    let tmp = tempdir().unwrap();
+    let client = crate::client::DownloadClient::new(DownloadCache::new(tmp.path()), 2).unwrap();
+    let spec = crate::client::BottleSpec {
+        name: "jq".to_string(),
+        version: "1.7".to_string(),
+        revision: 0,
+        platform: "arm64_sonoma".to_string(),
+        url: format!("http://{addr}/jq.tar.gz"),
+        sha256: sha,
+    };
+    let mut receiver = client.download_bottles_channel(
+        vec![spec.clone(), spec],
+        Arc::new(ProgressReporter::new()),
+        Arc::new(AtomicBool::new(false)),
+        4,
+    );
+
+    let mut events = Vec::new();
+    while let Some(event) = receiver.recv().await {
+        events.push(event);
+    }
+    server.abort();
+
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "one transfer expected");
+    assert_eq!(events.len(), 2);
+    let first = events[0].result.as_ref().unwrap();
+    let second = events[1].result.as_ref().unwrap();
+    assert_eq!(first, second);
+    assert_eq!(std::fs::read(first).unwrap(), data);
+}

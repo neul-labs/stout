@@ -162,7 +162,13 @@ impl SourceBuilder {
         );
 
         stout_util::install_crypto_provider();
-        let client = reqwest::Client::builder()
+        let client = stout_util::client_builder()
+            .map_err(|e| {
+                Error::Build(BuildError::DownloadFailed {
+                    package: self.config.name.clone(),
+                    reason: format!("Failed to build HTTP client: {}", e),
+                })
+            })?
             .connect_timeout(std::time::Duration::from_secs(30))
             .timeout(std::time::Duration::from_secs(600))
             .build()

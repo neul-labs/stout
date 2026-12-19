@@ -354,11 +354,6 @@ mod tests {
         let now = now_timestamp();
         assert!(stout_state::timestamp::is_iso8601_utc(&now), "{now}");
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     fn paths(tmp: &tempfile::TempDir) -> Paths {
         Paths::new(tmp.path().join("stout"), tmp.path().join("prefix"))

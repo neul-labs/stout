@@ -32,8 +32,11 @@ pub struct IndexConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstallConfig {
-    /// Number of parallel downloads
-    #[serde(default = "default_parallel")]
+    /// Number of parallel downloads.
+    ///
+    /// Auto-tuned from the CPU count unless overridden. Kept well below
+    /// unbounded parallelism so disk and memory use stay predictable.
+    #[serde(default = "default_download_parallel")]
     pub parallel_downloads: u32,
     /// Number of casks installed concurrently (transfers and artifact installs)
     #[serde(default = "default_parallel")]
@@ -91,6 +94,24 @@ fn default_true() -> bool {
     true
 }
 
+/// Maximum auto-tuned download concurrency.
+const MAX_AUTO_DOWNLOAD_PARALLEL: u32 = 16;
+
+/// Default download concurrency: `2 × CPU cores`, clamped to `[4, 16]`.
+///
+/// Measured on a 10-core arm64 host downloading 11 small core bottles from
+/// ghcr.io (cold cache, two runs each): 4 workers took 1.88 s, 8 took 0.91 s,
+/// and 20 took 0.65 s. Sixteen keeps most of the gain while bounding socket
+/// and memory use on many-core hosts; the floor of four never regresses a
+/// low-core machine compared with the old fixed default.
+fn default_download_parallel() -> u32 {
+    let cores = std::thread::available_parallelism()
+        .map(|parallelism| parallelism.get() as u32)
+        .unwrap_or(2);
+    cores.saturating_mul(2).clamp(4, MAX_AUTO_DOWNLOAD_PARALLEL)
+}
+
+/// Fixed default for concurrency that has not been benchmarked.
 fn default_parallel() -> u32 {
     4
 }
@@ -135,7 +156,7 @@ impl Default for IndexConfig {
 impl Default for InstallConfig {
     fn default() -> Self {
         Self {
-            parallel_downloads: default_parallel(),
+            parallel_downloads: default_download_parallel(),
             parallel_installs: default_parallel(),
         }
     }

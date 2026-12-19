@@ -2,6 +2,7 @@
 
 use crate::cache::DownloadCache;
 use crate::error::{Error, Result};
+use crate::manifest::BottleManifest;
 use crate::progress::{DownloadProgress, ProgressReporter};
 use futures::future::join_all;
 use futures::StreamExt;
@@ -9,11 +10,12 @@ use reqwest::{Client, Url};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock as StdRwLock};
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{mpsc, RwLock, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::{sleep, Duration};
 use tracing::{debug, info, warn};
 
@@ -75,7 +77,8 @@ fn secure_redirect_policy() -> reqwest::redirect::Policy {
 
 /// Build the shared HTTP client used for artifact downloads.
 fn build_client() -> Result<Client> {
-    Client::builder()
+    stout_util::client_builder()
+        .map_err(|e| Error::DownloadFailed(e.to_string()))?
         .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
         // Bound connection setup only. A total request deadline would cap the
         // whole body against the size limit, so large artifacts would fail on
@@ -585,10 +588,258 @@ impl DownloadClient {
         Ok(paths)
     }
 
+    /// Fetch a bottle's OCI manifest and return its relocation hints.
+    ///
+    /// Returns `Ok(None)` when the bottle has no manifest (non-GHCR source or
+    /// HTTP 404). A cached manifest is reused after validating its digest.
+    pub async fn fetch_bottle_manifest(&self, spec: &BottleSpec) -> Result<Option<BottleManifest>> {
+        let tag = crate::manifest::bottle_tag(&spec.version, spec.revision, &spec.platform);
+        let Some(url) = crate::manifest::manifest_url(&spec.url, &tag) else {
+            return Ok(None);
+        };
+        let key = crate::manifest::manifest_cache_key(&spec.url, &tag);
+
+        if let Some(body) = self.cache.get_manifest(&key)? {
+            return crate::manifest::parse_oci_manifest(&body);
+        }
+
+        let scope = Self::get_ghcr_scope(&url);
+        let mut token = match &scope {
+            Some(scope) => Some(self.get_ghcr_token(scope).await?),
+            None => None,
+        };
+        let mut refreshed = false;
+
+        loop {
+            match self.download_manifest(&url, token.as_deref()).await {
+                Ok(Some(body)) => {
+                    match self.cache.record_manifest(&key, &body) {
+                        Ok(digest) => {
+                            debug!("Cached bottle manifest {} ({})", key, digest);
+                        }
+                        Err(e) => debug!("Could not cache bottle manifest {}: {}", key, e),
+                    }
+                    return crate::manifest::parse_oci_manifest(&body);
+                }
+                Ok(None) => return Ok(None),
+                Err(Error::DownloadFailed(message))
+                    if !refreshed && message.contains("HTTP 401") && scope.is_some() =>
+                {
+                    let scope = scope.as_ref().expect("checked above");
+                    debug!("ghcr.io token rejected for manifest {}, refreshing", scope);
+                    self.token_cache.write().await.remove(scope);
+                    token = Some(self.get_ghcr_token(scope).await?);
+                    refreshed = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Prefetch manifests for many bottles with bounded concurrency.
+    ///
+    /// Errors are reported per bottle; callers must treat them as a fallback to
+    /// the full relocation scan, never as an install failure.
+    pub async fn fetch_bottle_manifests_parallel(
+        &self,
+        bottles: &[BottleSpec],
+    ) -> Vec<Result<Option<BottleManifest>>> {
+        let limit = Arc::new(Semaphore::new(8));
+        let futures = bottles.iter().cloned().map(|spec| {
+            let client = self.clone();
+            let limit = Arc::clone(&limit);
+            async move {
+                let _permit = limit
+                    .acquire()
+                    .await
+                    .map_err(|_| Error::DownloadFailed("Semaphore closed".to_string()))?;
+                client.fetch_bottle_manifest(&spec).await
+            }
+        });
+        join_all(futures).await
+    }
+
+    /// Fetch a manifest body, enforcing the size cap and the registry digest.
+    async fn download_manifest(&self, url: &str, token: Option<&str>) -> Result<Option<Vec<u8>>> {
+        let mut request = self.client.get(url).header(
+            reqwest::header::ACCEPT,
+            "application/vnd.oci.image.manifest.v1+json, \
+             application/vnd.docker.distribution.manifest.v2+json",
+        );
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+
+        let response = request.send().await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(Error::DownloadFailed(format!(
+                "Failed to fetch bottle manifest: HTTP {}",
+                response.status()
+            )));
+        }
+        if response
+            .content_length()
+            .is_some_and(|len| len > crate::manifest::MAX_MANIFEST_SIZE)
+        {
+            return Err(Error::InvalidInput(format!(
+                "bottle manifest at {} exceeds the {} byte limit",
+                stout_util::redact_url(url),
+                crate::manifest::MAX_MANIFEST_SIZE
+            )));
+        }
+
+        let declared_digest = response
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("sha256:"))
+            .map(|value| value.to_ascii_lowercase());
+
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if body.len() as u64 + chunk.len() as u64 > crate::manifest::MAX_MANIFEST_SIZE {
+                return Err(Error::InvalidInput(format!(
+                    "bottle manifest at {} exceeds the {} byte limit",
+                    stout_util::redact_url(url),
+                    crate::manifest::MAX_MANIFEST_SIZE
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        if let Some(expected) = declared_digest {
+            let actual = hex::encode(Sha256::digest(&body));
+            if expected != actual {
+                return Err(Error::DownloadFailed(format!(
+                    "bottle manifest digest mismatch for {}: expected sha256:{}, got sha256:{}",
+                    stout_util::redact_url(url),
+                    expected,
+                    actual
+                )));
+            }
+        }
+
+        Ok(Some(body))
+    }
+
+    /// Start downloads and stream each completed item to a bounded channel.
+    ///
+    /// Specs that resolve to the same cache identity share a single transfer:
+    /// every index in the group receives the same result. Events may arrive in
+    /// any order; callers index into their own slots to restore input order.
+    /// `cancel` is checked cooperatively between transfers.
+    pub fn download_bottles_channel(
+        &self,
+        bottles: Vec<BottleSpec>,
+        progress: Arc<ProgressReporter>,
+        cancel: Arc<AtomicBool>,
+        capacity: usize,
+    ) -> mpsc::Receiver<BottleDownloadEvent> {
+        let (sender, receiver) = mpsc::channel(capacity.max(1));
+        let client = self.clone();
+
+        tokio::spawn(async move {
+            // Group duplicate specifications so a repeated request performs a
+            // single transfer.
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut representatives: Vec<BottleSpec> = Vec::new();
+            let mut by_identity: HashMap<String, usize> = HashMap::new();
+            for (index, spec) in bottles.into_iter().enumerate() {
+                let identity = bottle_download_identity(&spec);
+                match by_identity.get(&identity).copied() {
+                    Some(group) => groups[group].push(index),
+                    None => {
+                        by_identity.insert(identity, groups.len());
+                        groups.push(vec![index]);
+                        representatives.push(spec);
+                    }
+                }
+            }
+
+            let mut tasks = JoinSet::new();
+            for (spec, indices) in representatives.into_iter().zip(groups) {
+                let client = client.clone();
+                let progress = Arc::clone(&progress);
+                let cancel = Arc::clone(&cancel);
+                let sender = sender.clone();
+                tasks.spawn(async move {
+                    if cancel.load(Ordering::Acquire) {
+                        for index in indices {
+                            let _ = sender
+                                .send(BottleDownloadEvent {
+                                    index,
+                                    result: Err(cancelled_error()),
+                                })
+                                .await;
+                        }
+                        return;
+                    }
+
+                    let result = client.download_bottle_with_semaphore(spec, progress).await;
+                    if indices.len() == 1 {
+                        let _ = sender
+                            .send(BottleDownloadEvent {
+                                index: indices[0],
+                                result,
+                            })
+                            .await;
+                        return;
+                    }
+                    // `Error` is not Clone; duplicates get the same path or an
+                    // equivalent error message.
+                    for index in indices {
+                        let result = match &result {
+                            Ok(path) => Ok(path.clone()),
+                            Err(e) => Err(Error::DownloadFailed(e.to_string())),
+                        };
+                        let _ = sender.send(BottleDownloadEvent { index, result }).await;
+                    }
+                });
+            }
+
+            drop(sender);
+            while tasks.join_next().await.is_some() {}
+        });
+
+        receiver
+    }
+
     /// Get the cache
     pub fn cache(&self) -> &DownloadCache {
         &self.cache
     }
+}
+
+/// A completed bottle download addressed by its position in the request.
+#[derive(Debug)]
+pub struct BottleDownloadEvent {
+    pub index: usize,
+    pub result: Result<PathBuf>,
+}
+
+/// Identity used to deduplicate in-flight downloads.
+///
+/// Mirrors the bottle cache key: the package identity plus the expected digest
+/// when known, otherwise the source URL.
+pub fn bottle_download_identity(spec: &BottleSpec) -> String {
+    let source = if spec.sha256.is_empty() {
+        &spec.url
+    } else {
+        &spec.sha256
+    };
+    format!(
+        "{}\0{}\0{}\0{}\0{}",
+        spec.name, spec.version, spec.platform, spec.revision, source
+    )
+}
+
+fn cancelled_error() -> Error {
+    Error::DownloadFailed("download cancelled".to_string())
 }
 
 /// A generic file download (not tied to the bottle cache).
@@ -1268,5 +1519,79 @@ mod tests {
         let url = &format!("{}homebrew/core/blobs/sha256:abc123", GHCR_V2_URL_PREFIX);
         let scope = DownloadClient::get_ghcr_scope(url);
         assert_eq!(scope, None);
+    }
+
+    /// Serve one canned HTTP response for manifest tests.
+    async fn spawn_manifest_server(
+        status: u16,
+        headers: Vec<(&'static str, String)>,
+        body: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let mut header = format!("HTTP/1.1 {status} OK\r\nContent-Length: {}\r\n", body.len());
+            for (name, value) in headers {
+                header.push_str(&format!("{name}: {value}\r\n"));
+            }
+            header.push_str("Connection: close\r\n\r\n");
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+            let _ = socket.shutdown().await;
+        });
+        (format!("http://{addr}/manifest"), handle)
+    }
+
+    #[tokio::test]
+    async fn manifest_digest_mismatch_is_rejected() {
+        let tmp = tempdir().unwrap();
+        let cache = DownloadCache::new(tmp.path());
+        let client = DownloadClient::new(cache, 1).unwrap();
+        let body = br#"{"schemaVersion":2}"#.to_vec();
+        let (url, server) = spawn_manifest_server(
+            200,
+            vec![("Docker-Content-Digest", "sha256:deadbeef".to_string())],
+            body,
+        )
+        .await;
+
+        let err = client.download_manifest(&url, None).await.unwrap_err();
+        assert!(matches!(err, Error::DownloadFailed(_)));
+        assert!(err.to_string().contains("digest mismatch"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn manifest_404_is_a_supported_fallback() {
+        let tmp = tempdir().unwrap();
+        let cache = DownloadCache::new(tmp.path());
+        let client = DownloadClient::new(cache, 1).unwrap();
+        let (url, server) = spawn_manifest_server(404, Vec::new(), Vec::new()).await;
+
+        assert!(client
+            .download_manifest(&url, None)
+            .await
+            .unwrap()
+            .is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn manifest_body_cap_is_enforced() {
+        let tmp = tempdir().unwrap();
+        let cache = DownloadCache::new(tmp.path());
+        let client = DownloadClient::new(cache, 1).unwrap();
+        let body = vec![b'x'; crate::manifest::MAX_MANIFEST_SIZE as usize + 1];
+        let (url, server) = spawn_manifest_server(200, Vec::new(), body).await;
+
+        let err = client.download_manifest(&url, None).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        server.await.unwrap();
     }
 }

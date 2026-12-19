@@ -12,6 +12,7 @@ categories = ["development-tools"]
 [dependencies]
 stout-util.workspace = true
 stout-state.workspace = true
+stout-fetch.workspace = true
 tokio.workspace = true
 tar.workspace = true
 flate2.workspace = true

@@ -91,7 +91,7 @@ async fn add_tap(paths: &Paths, name: &str, custom_url: Option<&str>) -> Result<
     crate::outln!("{}...", style(format!("Adding tap {}", tap_name)).cyan());
 
     stout_util::install_crypto_provider();
-    let client = reqwest::Client::builder()
+    let client = stout_util::client_builder()?
         .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
         .build()?;
 

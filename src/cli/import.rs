@@ -108,13 +108,13 @@ pub async fn run(args: Args) -> Result<()> {
 
         // Relocate Homebrew placeholders (@@HOMEBREW_PREFIX@@, etc.)
         match relocate_bottle(&pkg.path, &paths.prefix) {
-            Ok(count) if count > 0 && crate::output::is_verbose() => {
+            Ok(report) if report.changed_count() > 0 && crate::output::is_verbose() => {
                 crate::output::detail(format!(
                     "  {} {} {} {}",
                     style("✓").green(),
                     pkg.name,
                     style(&pkg.version).dim(),
-                    style(format!("(relocated {} files)", count)).dim()
+                    style(format!("(relocated {} files)", report.changed_count())).dim()
                 ));
             }
             Ok(_) => {
