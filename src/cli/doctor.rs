@@ -167,6 +167,71 @@ fn check_and_fix_signatures(pkg_path: &std::path::Path) -> (usize, Vec<std::path
     (fixed, still_broken)
 }
 
+/// Restore ownership of root-owned managed paths to the invoking user.
+/// Returns `(fixed, failed)`.
+///
+/// When running as root (e.g. `sudo stout doctor --fix`) this chowns directly;
+/// otherwise it invokes `sudo chown` (prompting for a password if needed).
+#[cfg(unix)]
+fn fix_ownership(
+    root_owned: &[std::path::PathBuf],
+) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let (uid, gid) = match invoking_user_ids() {
+        Some(ids) => ids,
+        None => return (Vec::new(), root_owned.to_vec()),
+    };
+    let running_as_root = current_uid().map(|u| u == 0).unwrap_or(false);
+
+    let mut fixed = Vec::new();
+    let mut failed = Vec::new();
+    for path in root_owned {
+        let mut cmd = if running_as_root {
+            std::process::Command::new("chown")
+        } else {
+            let mut c = std::process::Command::new("sudo");
+            c.arg("chown");
+            c
+        };
+        match cmd
+            .arg("-R")
+            .arg(format!("{}:{}", uid, gid))
+            .arg(path)
+            .status()
+        {
+            Ok(status) if status.success() => fixed.push(path.clone()),
+            _ => failed.push(path.clone()),
+        }
+    }
+    (fixed, failed)
+}
+
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    let out = std::process::Command::new("id").arg("-u").output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+#[cfg(unix)]
+fn current_gid() -> Option<u32> {
+    let out = std::process::Command::new("id").arg("-g").output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// The uid/gid ownership should be restored to: the user that invoked sudo, or
+/// the current user if not running under sudo.
+#[cfg(unix)]
+fn invoking_user_ids() -> Option<(u32, u32)> {
+    let uid = std::env::var("SUDO_UID")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .or_else(current_uid)?;
+    let gid = std::env::var("SUDO_GID")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .or_else(current_gid)?;
+    Some((uid, gid))
+}
+
 pub async fn run(args: Args) -> Result<()> {
     let paths = Paths::default();
 
@@ -248,6 +313,45 @@ pub async fn run(args: Args) -> Result<()> {
         Err(e) => {
             println!("{}", style("✗").red());
             println!("    {}", style(format!("Error: {}", e)).red());
+            issues += 1;
+        }
+    }
+
+    // Check for root-owned managed paths (e.g. left behind by a `sudo stout` run)
+    #[cfg(unix)]
+    {
+        print!("  Checking file ownership... ");
+        std::io::stdout().flush().ok();
+        let root_owned = paths.root_owned_paths();
+        if root_owned.is_empty() {
+            println!("{}", style("✓").green());
+        } else if args.fix {
+            let (fixed, failed) = fix_ownership(&root_owned);
+            for path in &fixed {
+                println!(
+                    "    {} Restored ownership of {}",
+                    style("✓").green(),
+                    path.display()
+                );
+            }
+            for path in &failed {
+                println!(
+                    "    {} Could not fix {} (run 'sudo chown -R $(whoami) {}')",
+                    style("✗").red(),
+                    path.display(),
+                    path.display()
+                );
+                issues += 1;
+            }
+        } else {
+            println!("{} ({} root-owned)", style("!").yellow(), root_owned.len());
+            for path in &root_owned {
+                println!("    {}", style(path.display().to_string()).dim());
+            }
+            println!(
+                "    {}",
+                style("Run 'stout doctor --fix' to restore ownership").dim()
+            );
             issues += 1;
         }
     }

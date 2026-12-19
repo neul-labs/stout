@@ -225,15 +225,5 @@ async fn run_verify(bottle: PathBuf) -> Result<()> {
 }
 
 fn detect_platform() -> String {
-    let arch = if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x86_64"
-    };
-
-    if cfg!(target_os = "macos") {
-        format!("{}_sonoma", arch)
-    } else {
-        format!("{}_linux", arch)
-    }
+    super::detect_platform()
 }

@@ -54,11 +54,33 @@ pub fn detect_platform() -> String {
     };
 
     if cfg!(target_os = "macos") {
-        let codename = detect_macos_codename().unwrap_or("sonoma");
+        let codename = detect_macos_codename().unwrap_or(DEFAULT_MACOS_CODENAME);
         format!("{}_{}", arch, codename)
     } else {
         format!("{}_linux", arch)
     }
+}
+
+/// Fallback codename used when the macOS version cannot be determined.
+///
+/// Homebrew only publishes bottles for the most recent macOS releases, so
+/// falling back to an old codename (e.g. `sonoma`) makes every formula look
+/// like it has no bottle. Default to the newest known stable release instead.
+const DEFAULT_MACOS_CODENAME: &str = "tahoe";
+
+/// Map a macOS major version to its Homebrew bottle codename.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_codename_for_major(major: u32) -> Option<&'static str> {
+    Some(match major {
+        27 => "golden_gate",
+        26 => "tahoe",
+        15 => "sequoia",
+        14 => "sonoma",
+        13 => "ventura",
+        12 => "monterey",
+        11 => "big_sur",
+        _ => return None,
+    })
 }
 
 /// Detect the macOS version codename from the kernel version.
@@ -72,14 +94,7 @@ fn detect_macos_codename() -> Option<&'static str> {
     let version = String::from_utf8_lossy(&output.stdout);
     let major: u32 = version.trim().split('.').next()?.parse().ok()?;
 
-    Some(match major {
-        15 => "sequoia",
-        14 => "sonoma",
-        13 => "ventura",
-        12 => "monterey",
-        11 => "big_sur",
-        _ => return None,
-    })
+    macos_codename_for_major(major)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -99,7 +114,10 @@ pub struct Cli {
     pub command: Command,
 
     /// Enable verbose output
-    #[arg(short, long, global = true)]
+    ///
+    /// Long-only: `-v` is already claimed by several subcommands (e.g.
+    /// `list --versions`), and a global short flag would clash with them.
+    #[arg(long, global = true)]
     pub verbose: bool,
 
     /// Suppress output
@@ -232,4 +250,76 @@ pub enum Command {
 
     /// Manage multiple installation prefixes
     Prefix(prefix::Args),
+}
+
+impl Command {
+    /// Static lower-case name of the selected subcommand.
+    ///
+    /// Used for local analytics/logging without pulling in reflection.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Command::Install(_) => "install",
+            Command::Uninstall(_) => "uninstall",
+            Command::Reinstall(_) => "reinstall",
+            Command::Search(_) => "search",
+            Command::Info(_) => "info",
+            Command::List(_) => "list",
+            Command::Outdated(_) => "outdated",
+            Command::Update(_) => "update",
+            Command::Upgrade(_) => "upgrade",
+            Command::Autoremove(_) => "autoremove",
+            Command::Cleanup(_) => "cleanup",
+            Command::Deps(_) => "deps",
+            Command::Uses(_) => "uses",
+            Command::Why(_) => "why",
+            Command::History(_) => "history",
+            Command::Rollback(_) => "rollback",
+            Command::Switch(_) => "switch",
+            Command::Pin(_) => "pin",
+            Command::Unpin(_) => "unpin",
+            Command::Link(_) => "link",
+            Command::Unlink(_) => "unlink",
+            Command::Home(_) => "home",
+            Command::Import(_) => "import",
+            Command::Tap(_) => "tap",
+            Command::Lock(_) => "lock",
+            Command::Services(_) => "services",
+            Command::Doctor(_) => "doctor",
+            Command::Config(_) => "config",
+            Command::Completions(_) => "completions",
+            Command::Cask(_) => "cask",
+            Command::Bundle(_) => "bundle",
+            Command::Snapshot(_) => "snapshot",
+            Command::Sync(_) => "sync",
+            Command::Audit(_) => "audit",
+            Command::Mirror(_) => "mirror",
+            Command::Bottle(_) => "bottle",
+            Command::Create(_) => "create",
+            Command::Test(_) => "test",
+            Command::Analytics(_) => "analytics",
+            Command::Prefix(_) => "prefix",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_known_macos_majors() {
+        assert_eq!(macos_codename_for_major(11), Some("big_sur"));
+        assert_eq!(macos_codename_for_major(12), Some("monterey"));
+        assert_eq!(macos_codename_for_major(13), Some("ventura"));
+        assert_eq!(macos_codename_for_major(14), Some("sonoma"));
+        assert_eq!(macos_codename_for_major(15), Some("sequoia"));
+        assert_eq!(macos_codename_for_major(26), Some("tahoe"));
+        assert_eq!(macos_codename_for_major(27), Some("golden_gate"));
+    }
+
+    #[test]
+    fn unknown_macos_majors_return_none() {
+        assert_eq!(macos_codename_for_major(10), None);
+        assert_eq!(macos_codename_for_major(999), None);
+    }
 }

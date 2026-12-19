@@ -102,8 +102,16 @@ pub async fn run(args: Args) -> Result<()> {
     };
 
     if packages_to_audit.is_empty() {
-        println!("{}", style("No packages to audit").yellow());
-        return Ok(());
+        // Nothing installed at all is fine; explicitly naming packages that
+        // are not installed is an error (exit non-zero, like `search`/`info`).
+        if args.packages.is_empty() {
+            println!("{}", style("No packages to audit").yellow());
+            return Ok(());
+        }
+        bail!(
+            "None of the specified packages are installed: {}",
+            args.packages.join(", ")
+        );
     }
 
     // Get or download vulnerability database
@@ -197,12 +205,8 @@ fn print_text_report(report: &AuditReport, min_severity: Severity, show_unmapped
         );
 
         if let Some(summary) = &finding.summary {
-            // Truncate long summaries
-            let summary = if summary.len() > 100 {
-                format!("{}...", &summary[..100])
-            } else {
-                summary.clone()
-            };
+            // Truncate long summaries (by characters, so UTF-8 stays valid)
+            let summary = crate::output::truncate_chars(summary, 100);
             println!("  {}", summary);
         }
 

@@ -128,7 +128,7 @@ async fn run_create(path: PathBuf, force: bool) -> Result<()> {
         &marker_path,
         format!(
             "# stout prefix created at {}\n# Use: stout --prefix={} install <pkg>\n",
-            chrono_lite::now(),
+            stout_state::now_rfc3339(),
             path.display()
         ),
     )?;
@@ -411,25 +411,21 @@ fn set_default_prefix(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-// Simple timestamp for marker file
-mod chrono_lite {
-    pub fn now() -> String {
-        jiff::Timestamp::now()
-            .strftime("%Y-%m-%d %H:%M:%S UTC")
-            .to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_chrono_lite_now() {
-        let timestamp = chrono_lite::now();
-        // Should be in format "YYYY-MM-DD HH:MM:SS UTC"
-        let iso = timestamp.replacen(' ', "T", 1).replace(" UTC", "Z");
-        assert!(stout_state::timestamp::is_iso8601_utc(&iso), "{timestamp}");
+    fn test_prefix_timestamp_is_sortable_rfc3339() {
+        let timestamp = stout_state::now_rfc3339();
+        // RFC 3339 UTC form: YYYY-MM-DDTHH:MM:SSZ
+        assert!(timestamp.ends_with('Z'), "got {timestamp}");
+        assert!(timestamp.contains('T'), "got {timestamp}");
+        assert_eq!(timestamp.len(), 20, "got {timestamp}");
+        // Lexicographic order matches chronological order.
+        let earlier = "2020-01-01T00:00:00Z";
+        let later = "2030-01-01T00:00:00Z";
+        assert!(earlier < timestamp.as_str() && timestamp.as_str() < later);
     }
 
     #[test]

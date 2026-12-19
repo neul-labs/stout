@@ -18,8 +18,12 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    // Wire the global --quiet/--verbose flags into the shared output layer so
+    // every command honours them (`stout --quiet install ...`).
+    output::init(cli.quiet, cli.verbose);
+
     // Warn if running as root via sudo
-    if std::env::var("SUDO_USER").is_ok() {
+    if std::env::var("SUDO_USER").is_ok() && !cli.quiet {
         eprintln!(
             "warning: running stout with 'sudo' creates root-owned files in ~/.stout/,\n  \
              Cellar formulas, and cask apps in /Applications.\n  \
@@ -31,6 +35,11 @@ async fn main() -> Result<()> {
     if let Some(ref prefix) = cli.prefix {
         std::env::set_var("STOUT_PREFIX", prefix);
     }
+
+    // Record an anonymous local analytics event (no-op unless the user has
+    // opted in via `stout analytics on`). Only the command name is recorded;
+    // errors are never allowed to break the command being run.
+    let _ = cli::analytics::record_event("command", cli.command.name()).await;
 
     match cli.command {
         Command::Install(args) => cli::install::run(args).await,

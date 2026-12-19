@@ -7,7 +7,31 @@ use std::path::{Path, PathBuf};
 use stout_bundle::{BrewEntry, Brewfile, CaskEntry, TapEntry};
 use stout_cask::{install_cask, CaskInstallOptions, InstalledCasks};
 use stout_index::{Database, IndexSync};
-use stout_state::{Config, InstalledPackages, Paths};
+use stout_state::{Config, InstalledPackages, Paths, Tap, TapManager};
+
+/// The built-in default tap is always present in [`TapManager`]; exclude it
+/// from dumps so generated Brewfiles only contain user-added taps.
+const DEFAULT_TAP: &str = "neul-labs/stout-index";
+
+/// Build the CLI args needed to route an install through the real install path.
+fn install_args(formulas: Vec<String>, cask: bool, force: bool) -> crate::cli::install::Args {
+    crate::cli::install::Args {
+        formulas,
+        ignore_dependencies: false,
+        dry_run: false,
+        build_from_source: false,
+        head: false,
+        keep_bottles: false,
+        jobs: None,
+        cc: None,
+        cxx: None,
+        force,
+        cask,
+        formula: !cask,
+        no_verify: false,
+        appdir: None,
+    }
+}
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -134,6 +158,17 @@ pub async fn run(args: Args) -> Result<()> {
     }
 }
 
+/// Derive a Homebrew-style raw base URL for a `user/repo` tap name.
+fn default_tap_url(name: &str) -> String {
+    match name.split_once('/') {
+        Some((user, repo)) => format!(
+            "https://raw.githubusercontent.com/{}/homebrew-{}/main",
+            user, repo
+        ),
+        None => format!("https://raw.githubusercontent.com/{}/main", name),
+    }
+}
+
 async fn run_install(brewfile_path: &Path, args: InstallArgs) -> Result<()> {
     println!("{} {}...", style("Parsing").cyan(), brewfile_path.display());
 
@@ -229,30 +264,56 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Install formulas
+    // Add any missing taps so formula/cask installs can resolve them.
+    if !taps_to_add.is_empty() {
+        println!("\n{}...", style("Adding taps").cyan());
+
+        let mut tap_manager = TapManager::load(&paths)?;
+        let mut added = 0usize;
+
+        for tap in &taps_to_add {
+            println!("  {} {}...", style("Adding").cyan(), tap.name);
+
+            if tap_manager.contains(&tap.name) {
+                println!("    {} already added", style("•").dim());
+                continue;
+            }
+
+            let url = tap
+                .url
+                .clone()
+                .unwrap_or_else(|| default_tap_url(&tap.name));
+
+            tap_manager.add(Tap {
+                name: tap.name.clone(),
+                url,
+                pinned: false,
+            });
+            added += 1;
+        }
+
+        if added > 0 {
+            tap_manager.save(&paths)?;
+        }
+    }
+
+    // Install formulas through the real install path so artifacts are
+    // actually downloaded, verified, linked and recorded in state.
     if !formulas_to_install.is_empty() {
         println!("\n{}...", style("Installing formulas").cyan());
 
-        for brew in formulas_to_install {
-            println!("  {} {}...", style("Installing").cyan(), brew.name);
-
-            // Use the install command logic (simplified here)
-            // In a real implementation, we'd call the install logic directly
-            let formula = match db.get_formula(&brew.name)? {
-                Some(f) => f,
+        let mut formula_names = Vec::new();
+        for brew in &formulas_to_install {
+            match db.get_formula(&brew.name)? {
+                Some(_) => formula_names.push(brew.name.clone()),
                 None => {
                     eprintln!("  {} Formula '{}' not found", style("✗").red(), brew.name);
-                    continue;
                 }
-            };
+            }
+        }
 
-            // Mark as would-install for now
-            println!(
-                "  {} {} {} (would install)",
-                style("✓").green(),
-                brew.name,
-                style(&formula.version).dim()
-            );
+        if !formula_names.is_empty() {
+            crate::cli::install::run(install_args(formula_names, false, args.force)).await?;
         }
     }
 
@@ -330,22 +391,32 @@ async fn run_dump(brewfile_path: &Path, args: DumpArgs) -> Result<()> {
     let state_path = paths.stout_dir.join("casks.json");
     let installed_casks = InstalledCasks::load(&state_path)?;
 
-    // Collect formulas
+    // Collect formulas. With `--all` include dependencies too (not just
+    // explicitly requested packages); otherwise only requested ones.
     let formulas: Vec<(String, bool)> = installed
         .iter()
-        .map(|(name, pkg)| (name.clone(), pkg.requested))
+        .map(|(name, pkg)| (name.clone(), args.all || pkg.requested))
         .collect();
 
     // Collect casks
     let casks: Vec<String> = installed_casks.iter().map(|(t, _)| t.clone()).collect();
 
+    // Collect user-added taps (excluding the always-present default tap).
+    let tap_manager = TapManager::load(&paths)?;
+    let taps: Vec<String> = tap_manager
+        .list()
+        .into_iter()
+        .filter(|t| t.name != DEFAULT_TAP)
+        .map(|t| t.name.clone())
+        .collect();
+
     // Generate Brewfile
-    let content = Brewfile::generate(&[], &formulas, &casks);
+    let content = Brewfile::generate(&taps, &formulas, &casks);
 
     if args.stdout {
         print!("{}", content);
     } else {
-        std::fs::write(brewfile_path, &content)?;
+        stout_state::write_atomic(brewfile_path, &content)?;
         println!("{} {}", style("Created").green(), brewfile_path.display());
     }
 
@@ -512,4 +583,47 @@ async fn run_cleanup(brewfile_path: &Path, args: CleanupArgs) -> Result<()> {
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brewfile_dump_generate_round_trips_taps_formulas_casks() {
+        let taps = vec!["homebrew/cask".to_string()];
+        let formulas = vec![
+            ("jq".to_string(), true),
+            ("oniguruma".to_string(), true),
+        ];
+        let casks = vec!["firefox".to_string()];
+
+        let content = Brewfile::generate(&taps, &formulas, &casks);
+
+        let dir = std::env::temp_dir().join(format!("stout-bundle-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Brewfile");
+        std::fs::write(&path, &content).unwrap();
+
+        let parsed = Brewfile::parse(&path).unwrap();
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+
+        assert_eq!(parsed.taps.len(), 1);
+        assert_eq!(parsed.taps[0].name, "homebrew/cask");
+        assert_eq!(parsed.brews.len(), 2);
+        assert!(parsed.brews.iter().any(|b| b.name == "jq"));
+        assert!(parsed.brews.iter().any(|b| b.name == "oniguruma"));
+        assert_eq!(parsed.casks.len(), 1);
+        assert_eq!(parsed.casks[0].name, "firefox");
+    }
+
+    #[test]
+    fn default_tap_url_uses_homebrew_prefix() {
+        assert_eq!(
+            default_tap_url("user/repo"),
+            "https://raw.githubusercontent.com/user/homebrew-repo/main"
+        );
+    }
 }

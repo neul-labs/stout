@@ -47,13 +47,16 @@ async fn run_on() -> Result<()> {
     config.analytics.enabled = true;
     config.save(&paths)?;
 
-    println!("\n{} Analytics enabled\n", style("✓").green().bold());
+    crate::output::say(format!(
+        "\n{} Analytics enabled\n",
+        style("✓").green().bold()
+    ));
 
-    println!("Thank you for helping improve stout!");
-    println!(
+    crate::output::say("Thank you for helping improve stout!");
+    crate::output::say(format!(
         "Run '{}' to see what data is collected.\n",
         style("stout analytics what").cyan()
-    );
+    ));
 
     Ok(())
 }
@@ -65,12 +68,19 @@ async fn run_off() -> Result<()> {
     config.analytics.enabled = false;
     config.save(&paths)?;
 
-    println!("\n{} Analytics disabled\n", style("✓").green().bold());
+    crate::output::say(format!(
+        "\n{} Analytics disabled\n",
+        style("✓").green().bold()
+    ));
 
     Ok(())
 }
 
 async fn run_status() -> Result<()> {
+    if crate::output::is_quiet() {
+        return Ok(());
+    }
+
     let paths = Paths::default();
     let config = Config::load(&paths)?;
 
@@ -99,6 +109,10 @@ async fn run_status() -> Result<()> {
 }
 
 async fn run_what() -> Result<()> {
+    if crate::output::is_quiet() {
+        return Ok(());
+    }
+
     println!(
         "\n{}\n",
         style("What stout collects (when enabled)").cyan().bold()
@@ -138,9 +152,14 @@ async fn run_what() -> Result<()> {
     Ok(())
 }
 
-/// Record an analytics event (only if analytics are enabled)
-#[allow(dead_code)]
-pub async fn record_event(_event_type: &str, _data: &str) -> Result<()> {
+/// Record an analytics event locally (only if analytics are enabled).
+///
+/// No network request is made and no personally identifiable information is
+/// stored: the record contains only the caller-supplied event name, the
+/// package/command payload, stout's version, the OS/arch, and a timestamp.
+/// Events are appended as one JSON object per line to `analytics-events.jsonl`
+/// inside the stout state directory so users can inspect exactly what is kept.
+pub async fn record_event(event_type: &str, data: &str) -> Result<()> {
     let paths = Paths::default();
     let config = Config::load(&paths)?;
 
@@ -148,28 +167,44 @@ pub async fn record_event(_event_type: &str, _data: &str) -> Result<()> {
         return Ok(());
     }
 
-    // In a real implementation, this would send data to an analytics endpoint
-    // For now, we just log locally for debugging
-    #[cfg(debug_assertions)]
-    {
-        tracing::debug!("Analytics event: {} - {}", _event_type, _data);
+    let log_path = paths.stout_dir.join("analytics-events.jsonl");
+    record_event_to(&log_path, event_type, data)?;
+
+    tracing::debug!("Recorded analytics event '{}' locally", event_type);
+
+    Ok(())
+}
+
+/// Append a single event record to `path`. Split out from [`record_event`] so
+/// it can be tested without touching the user's real configuration.
+fn record_event_to(
+    path: &std::path::Path,
+    event_type: &str,
+    data: &str,
+) -> Result<()> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
 
-    // NOTE: Analytics posting is intentionally disabled by default
-    // This feature would require user opt-in and a dedicated analytics endpoint
-    // Uncomment below to enable in development:
-    //
-    // let client = reqwest::Client::new();
-    // let _ = client.post("https://analytics.stout.dev/v1/events")
-    //     .json(&serde_json::json!({
-    //         "event": _event_type,
-    //         "data": _data,
-    //         "version": env!("CARGO_PKG_VERSION"),
-    //         "os": std::env::consts::OS,
-    //         "arch": std::env::consts::ARCH,
-    //     }))
-    //     .send()
-    //     .await;
+    let event = serde_json::json!({
+        "event": event_type,
+        "data": data,
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "timestamp": stout_state::now_rfc3339(),
+    });
+
+    let mut line = serde_json::to_string(&event)?;
+    line.push('\n');
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(line.as_bytes())?;
 
     Ok(())
 }
@@ -187,12 +222,39 @@ mod tests {
         let _what = AnalyticsCommand::What;
     }
 
-    #[tokio::test]
-    async fn test_record_event_disabled() {
-        // When analytics are disabled, record_event should return Ok
-        // This test just verifies it doesn't panic
-        let result = record_event("test", "data").await;
-        // Should succeed (either enabled or disabled)
-        assert!(result.is_ok() || result.is_err());
+    #[test]
+    fn record_event_to_appends_valid_json_lines() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "stout-analytics-test-{}-{}.jsonl",
+            std::process::id(),
+            uniq
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        record_event_to(&path, "install", "wget").unwrap();
+        record_event_to(&path, "search", "curl").unwrap();
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2, "each call appends exactly one record");
+
+        let first: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["event"], "install");
+        assert_eq!(first["data"], "wget");
+        assert_eq!(first["version"], env!("CARGO_PKG_VERSION"));
+        assert!(first["timestamp"].is_string());
+        // No PII fields should ever be present.
+        assert!(first.get("user").is_none());
+        assert!(first.get("hostname").is_none());
+        assert!(first.get("path").is_none());
+
+        let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(second["event"], "search");
+
+        std::fs::remove_file(&path).unwrap();
     }
 }

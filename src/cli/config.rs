@@ -9,6 +9,11 @@ use stout_state::{Config, Paths};
 pub struct Args {}
 
 pub async fn run(_args: Args) -> Result<()> {
+    // Pure informational output: nothing to print under `--quiet`.
+    if crate::output::is_quiet() {
+        return Ok(());
+    }
+
     let paths = Paths::default();
     let config = Config::load(&paths)?;
 
@@ -76,7 +81,7 @@ pub async fn run(_args: Args) -> Result<()> {
     }
 
     // Rust info
-    println!("\n{}", style("RUST_VERSION").green().bold());
+    println!("\n{}", style("MINIMUM_RUST_VERSION").green().bold());
     println!("  {}", rustc_version());
 
     // Security info
