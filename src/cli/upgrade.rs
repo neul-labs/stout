@@ -439,8 +439,14 @@ pub async fn run(args: Args) -> Result<()> {
                         }
                     }
 
-                    // Re-fetch with fresh data
-                    match sync.fetch_formula(&candidate.name).await {
+                    // Re-fetch with fresh data. Re-open the database because
+                    // `sync_index` replaces the file, then bind the JSON to
+                    // the hash recorded in the freshly signed index.
+                    let fresh_db = Database::open(paths.index_db())
+                        .context("Failed to re-open index after update")?;
+                    match super::pipeline::fetch_indexed_formula(&fresh_db, &sync, &candidate.name)
+                        .await
+                    {
                         Ok(fresh)
                             if version_string(&fresh.version, fresh.revision)
                                 == candidate.new_version

@@ -148,17 +148,15 @@ impl Paths {
 
         // Cask artifacts are recorded in casks.json with an artifact_path.
         // Only accept paths that are *inside* a directory stout legitimately
-        // manages. Anything else (e.g. "/etc" injected into the state file)
-        // must never reach `chown -R`.
-        let allowed_roots: Vec<PathBuf> = [
-            Some(self.prefix.clone()),
-            Some(self.stout_dir.clone()),
-            dirs::home_dir(),
-            Some(PathBuf::from("/Applications")),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        // owns. `casks.json` is user-writable, so accepting broad roots such as
+        // `$HOME` or `/Applications` lets a crafted entry turn the automatic
+        // root `chown -R` below into a way to take ownership of arbitrary
+        // root-owned apps. System-wide cask apps are therefore never chowned
+        // automatically.
+        let allowed_roots: Vec<PathBuf> = [Some(self.prefix.clone()), Some(self.stout_dir.clone())]
+            .into_iter()
+            .flatten()
+            .collect();
 
         let casks_file = self.stout_dir.join("casks.json");
         if let Ok(contents) = std::fs::read_to_string(&casks_file) {
@@ -201,9 +199,12 @@ impl Paths {
             if !path.is_absolute() || is_os_owned_root(&path) {
                 continue;
             }
-            let owned_by_root = std::fs::metadata(&path)
-                .map(|m| m.uid() == 0)
-                .unwrap_or(false);
+            let owned_by_root = match std::fs::symlink_metadata(&path) {
+                // Never dereference a symlink target for a recursive chown.
+                Ok(meta) if meta.file_type().is_symlink() => false,
+                Ok(meta) => meta.uid() == 0,
+                Err(_) => false,
+            };
             if owned_by_root && seen.insert(path.clone()) {
                 out.push(path);
             }

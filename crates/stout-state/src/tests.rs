@@ -4,6 +4,7 @@ use crate::config::{CacheConfig, Config, IndexConfig, InstallConfig};
 use crate::error::Error;
 use crate::installed::InstalledPackages;
 use crate::paths::Paths;
+use std::path::PathBuf;
 use tempfile::tempdir;
 
 // ============================================================================
@@ -417,8 +418,8 @@ fn test_paths_managed_paths_includes_cask_artifact_paths() {
     let tmp = tempdir().unwrap();
     let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
 
-    // Create an installed cask state file pointing into /Applications
-    let app_dir = tmp.path().join("Applications").join("Firefox.app");
+    // Create an installed cask state file pointing inside the managed prefix
+    let app_dir = paths.prefix.join("Applications").join("Firefox.app");
     let casks_json = serde_json::json!({
         "casks": {
             "firefox": {
@@ -436,6 +437,31 @@ fn test_paths_managed_paths_includes_cask_artifact_paths() {
     let managed = paths.managed_paths();
 
     assert!(managed.contains(&app_dir));
+}
+
+#[test]
+fn test_paths_managed_paths_rejects_system_application_paths() {
+    // casks.json is user-writable. A crafted artifact_path must not turn the
+    // automatic root chown into "chown -R /Applications/<root-owned app>".
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    let casks_json = serde_json::json!({
+        "casks": {
+            "evil": {
+                "version": "1",
+                "installed_at": "2026-08-08T00:00:00Z",
+                "artifact_path": "/Applications/Safari.app",
+                "auto_updates": false,
+                "artifacts": []
+            }
+        }
+    });
+    std::fs::create_dir_all(paths.stout_dir.join("state")).unwrap();
+    std::fs::write(paths.stout_dir.join("casks.json"), casks_json.to_string()).unwrap();
+
+    let managed = paths.managed_paths();
+    assert!(!managed.contains(&PathBuf::from("/Applications/Safari.app")));
 }
 
 #[test]

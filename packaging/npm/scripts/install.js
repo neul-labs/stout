@@ -6,7 +6,7 @@
  * handled by the shared packaging/common/fetch-binary.sh script.
  */
 
-const { execFileSync, execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -30,7 +30,7 @@ function main() {
     console.log(`stout installed successfully to ${binaryPath}`);
 
     try {
-      const versionOutput = execSync(`"${binaryPath}" --version`, { encoding: 'utf8' });
+      const versionOutput = execFileSync(binaryPath, ['--version'], { encoding: 'utf8' });
       console.log(`Installed: ${versionOutput.trim()}`);
     } catch (e) {
       // Binary may not run on all systems (e.g. missing glibc).

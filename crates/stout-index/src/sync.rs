@@ -449,9 +449,10 @@ impl IndexSync {
         for key in &security_policy.additional_keys {
             verifier.add_public_key(key)?;
         }
-        if security_policy.require_signature {
-            verifier = verifier.with_max_age(security_policy.max_signature_age);
-        }
+        // Apply freshness to any signature that is present. `require_signature`
+        // controls whether an unsigned manifest is acceptable; it must not
+        // disable replay protection for signed ones.
+        verifier = verifier.with_max_age(security_policy.max_signature_age);
 
         Ok(Self {
             client,
@@ -887,8 +888,9 @@ impl IndexSync {
         let output = tokio::task::spawn_blocking({
             let name = name.to_string();
             move || {
-                std::process::Command::new("brew")
-                    .args(["info", "--json=v2", &name])
+                stout_util::tool_command("brew")
+                    .args(["info", "--json=v2", "--"])
+                    .arg(&name)
                     .output()
             }
         })

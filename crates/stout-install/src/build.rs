@@ -215,21 +215,25 @@ impl SourceBuilder {
         }
         file.flush().await?;
 
-        // Verify checksum (skip if not provided, e.g., for git-based sources)
-        if !self.config.sha256.is_empty() {
-            let hash = hex::encode(hasher.finalize());
-            if hash != self.config.sha256 {
-                let _ = tokio::fs::remove_file(&archive_path).await;
-                return Err(Error::Build(BuildError::DownloadFailed {
-                    package: self.config.name.clone(),
-                    reason: format!(
-                        "Checksum mismatch: expected {}, got {}",
-                        self.config.sha256, hash
-                    ),
-                }));
-            }
-        } else {
-            debug!("Skipping checksum verification (no sha256 provided)");
+        // The source archive is about to be unpacked and built. Never accept
+        // it unchecked: an empty hash means the metadata was malformed.
+        if self.config.sha256.is_empty() {
+            let _ = tokio::fs::remove_file(&archive_path).await;
+            return Err(Error::Build(BuildError::DownloadFailed {
+                package: self.config.name.clone(),
+                reason: "refusing to build an unverified source archive (no sha256)".to_string(),
+            }));
+        }
+        let hash = hex::encode(hasher.finalize());
+        if hash != self.config.sha256 {
+            let _ = tokio::fs::remove_file(&archive_path).await;
+            return Err(Error::Build(BuildError::DownloadFailed {
+                package: self.config.name.clone(),
+                reason: format!(
+                    "Checksum mismatch: expected {}, got {}",
+                    self.config.sha256, hash
+                ),
+            }));
         }
 
         debug!("Downloaded and verified source archive");

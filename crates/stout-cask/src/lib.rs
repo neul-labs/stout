@@ -183,6 +183,188 @@ pub(crate) fn normalize_lexical(p: &Path) -> PathBuf {
     out
 }
 
+/// Resolve `path` through symlinks, canonicalising the deepest part that
+/// exists and appending any non-existent suffix lexically.
+///
+/// This is needed by symlink verification: lexical normalization alone misses
+/// chains such as `d -> .` plus `evil -> d/../x`, where the kernel resolves
+/// `d` as a symlink and `..` then leaves the tree.
+pub(crate) fn resolve_real_path(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::canonicalize(&existing) {
+            Ok(mut real) => {
+                for name in suffix.iter().rev() {
+                    real.push(name);
+                }
+                return normalize_lexical(&real);
+            }
+            Err(_) => match existing.file_name() {
+                Some(name) => {
+                    suffix.push(name.to_os_string());
+                    if !existing.pop() {
+                        break;
+                    }
+                }
+                None => break,
+            },
+        }
+    }
+    normalize_lexical(path)
+}
+
+/// Create `dir` (which must be inside `base`) one component at a time,
+/// refusing to traverse or replace symlinks planted by the archive.
+fn create_dirs_no_symlink(base: &Path, dir: &Path) -> Result<()> {
+    let rel = dir.strip_prefix(base).map_err(|_| {
+        Error::InstallFailed(format!("path escapes archive root: {}", dir.display()))
+    })?;
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(name) = comp else {
+            return Err(Error::InstallFailed(format!(
+                "unsafe archive directory component in {}",
+                dir.display()
+            )));
+        };
+        cur.push(name);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(Error::InstallFailed(format!(
+                    "refusing to extract through symlink: {}",
+                    cur.display()
+                )))
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(Error::InstallFailed(format!(
+                    "archive entry conflicts with non-directory: {}",
+                    cur.display()
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&cur)?,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Remove a file/directory/symlink without following links.
+fn remove_existing_no_follow(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            std::fs::remove_dir_all(path)?;
+        }
+        Ok(_) => std::fs::remove_file(path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// Validate that an archive symlink target resolves inside `base`, taking
+/// symlinks created earlier in the same archive into account.
+fn validate_archive_symlink(base: &Path, link_path: &Path, target: &Path) -> Result<()> {
+    if target.as_os_str().is_empty() {
+        return Err(Error::InstallFailed(
+            "archive contains empty symlink target".into(),
+        ));
+    }
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        link_path.parent().unwrap_or(base).join(target)
+    };
+    let base_real = resolve_real_path(base);
+    let real = resolve_real_path(&joined);
+    if !real.starts_with(&base_real) {
+        return Err(Error::InstallFailed(format!(
+            "archive symlink escapes extraction directory: {} -> {}",
+            link_path.display(),
+            target.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Safely extract a gzipped tarball into `dest`.
+///
+/// `tar::Archive::unpack` validates member paths but creates symlinks with
+/// their raw target, so a later member can write through a symlink that points
+/// outside the destination. This extractor validates every symlink target
+/// (including symlinks created by earlier members) and never creates
+/// directories through a symlink.
+pub(crate) fn extract_tar_gz_safely(archive_path: &Path, dest: &Path) -> Result<()> {
+    const MAX_ENTRIES: usize = 200_000;
+    const MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+    std::fs::create_dir_all(dest)?;
+    let file = std::fs::File::open(archive_path)?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    let mut entries = 0usize;
+    let mut total = 0u64;
+
+    for entry in archive.entries()? {
+        entries += 1;
+        if entries > MAX_ENTRIES {
+            return Err(Error::InstallFailed("archive has too many entries".into()));
+        }
+        let mut entry = entry?;
+        total = total.saturating_add(entry.size());
+        if total > MAX_BYTES {
+            return Err(Error::InstallFailed("archive is too large".into()));
+        }
+
+        let path = entry.path()?.to_path_buf();
+        validate_archive_member(&path.to_string_lossy(), dest)?;
+        let dest_path = dest.join(&path);
+
+        match entry.header().entry_type() {
+            tar::EntryType::Directory => create_dirs_no_symlink(dest, &dest_path)?,
+            tar::EntryType::Symlink => {
+                let target = entry.link_name()?.unwrap_or_default().into_owned();
+                if let Some(parent) = dest_path.parent() {
+                    create_dirs_no_symlink(dest, parent)?;
+                }
+                validate_archive_symlink(dest, &dest_path, &target)?;
+                remove_existing_no_follow(&dest_path)?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&target, &dest_path)?;
+                #[cfg(not(unix))]
+                return Err(Error::UnsupportedPlatform(
+                    "symlinks are not supported on this platform".to_string(),
+                ));
+            }
+            ty if ty.is_file() || ty.is_hard_link() => {
+                if let Some(parent) = dest_path.parent() {
+                    create_dirs_no_symlink(dest, parent)?;
+                }
+                remove_existing_no_follow(&dest_path)?;
+                // `unpack_in` canonicalises the parent and refuses escapes.
+                if !entry.unpack_in(dest)? {
+                    return Err(Error::InstallFailed(format!(
+                        "refused to extract unsafe archive entry: {}",
+                        path.display()
+                    )));
+                }
+            }
+            other => {
+                return Err(Error::InstallFailed(format!(
+                    "unsupported archive entry type {:?}: {}",
+                    other,
+                    path.display()
+                )))
+            }
+        }
+    }
+
+    // Read the stream to the end so a truncated gzip is detected.
+    let _ = std::io::copy(&mut archive.into_inner(), &mut std::io::sink())?;
+    Ok(())
+}
+
 /// Walk an extracted tree and refuse any symlink whose target escapes `root`.
 pub(crate) fn verify_extracted_tree(root: &Path) -> Result<()> {
     verify_extracted_tree_allowing(root, &[])
@@ -199,6 +381,12 @@ pub(crate) fn verify_extracted_tree_allowing(
     root: &Path,
     allowed_targets: &[PathBuf],
 ) -> Result<()> {
+    let root_real = resolve_real_path(root);
+    let allowed_real: Vec<PathBuf> = allowed_targets
+        .iter()
+        .map(|target| resolve_real_path(target))
+        .collect();
+
     for entry in walkdir::WalkDir::new(root).follow_links(false).into_iter() {
         let entry = entry
             .map_err(|e| Error::InstallFailed(format!("failed to walk extracted tree: {}", e)))?;
@@ -212,11 +400,12 @@ pub(crate) fn verify_extracted_tree_allowing(
         } else {
             path.parent().unwrap_or(root).join(&target)
         };
-        let normalized = normalize_lexical(&resolved);
-        let allowed = is_within(&normalized, root)
-            || allowed_targets
-                .iter()
-                .any(|dest| is_within(&normalized, dest));
+        // Resolve through symlinks for real. Lexical normalization alone
+        // misses `d -> .` + `evil -> d/../x`, which the kernel resolves
+        // outside the extraction root.
+        let real = resolve_real_path(&resolved);
+        let allowed =
+            real.starts_with(&root_real) || allowed_real.iter().any(|dest| real.starts_with(dest));
         if !allowed {
             return Err(Error::InstallFailed(format!(
                 "archive symlink escapes extraction directory: {} -> {}",
@@ -444,5 +633,94 @@ mod detection_tests {
             detect_artifact_type("https://example.com/a.tar.bz2"),
             ArtifactType::TarBz2
         );
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Cursor;
+
+    fn tar_entry(
+        path: &str,
+        ty: tar::EntryType,
+        link: Option<&str>,
+        data: &[u8],
+    ) -> (tar::Header, Vec<u8>) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(ty);
+        header.set_mode(0o644);
+        header.set_size(data.len() as u64);
+        header.set_path(path).unwrap();
+        if let Some(link) = link {
+            header.set_link_name(link).unwrap();
+        }
+        header.set_cksum();
+        (header, data.to_vec())
+    }
+
+    fn write_archive(path: &Path, entries: &[(tar::Header, Vec<u8>)]) {
+        let file = std::fs::File::create(path).unwrap();
+        let encoder = GzEncoder::new(file, Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for (header, data) in entries {
+            builder.append(header, Cursor::new(data)).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn safe_extract_rejects_escaping_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+
+        let archive = tmp.path().join("bad.tar.gz");
+        write_archive(
+            &archive,
+            &[
+                tar_entry("evil", tar::EntryType::Symlink, Some("../outside.txt"), b""),
+                tar_entry("evil/pwn", tar::EntryType::Regular, None, b"pwn"),
+            ],
+        );
+
+        let dest = tmp.path().join("dest");
+        let err = extract_tar_gz_safely(&archive, &dest).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn verify_tree_rejects_symlink_chain_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(tmp.path().join("escape"), b"x").unwrap();
+
+        // Lexically this looks like `root/escape` (inside), but the kernel
+        // resolves `d` first and `..` then leaves the root.
+        std::os::unix::fs::symlink(".", root.join("d")).unwrap();
+        std::os::unix::fs::symlink("d/../escape", root.join("evil")).unwrap();
+
+        assert!(verify_extracted_tree(&root).is_err());
+    }
+
+    #[test]
+    fn safe_extract_allows_in_tree_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("ok.tar.gz");
+        write_archive(
+            &archive,
+            &[
+                tar_entry("real.txt", tar::EntryType::Regular, None, b"hi"),
+                tar_entry("link.txt", tar::EntryType::Symlink, Some("real.txt"), b""),
+            ],
+        );
+
+        let dest = tmp.path().join("dest");
+        extract_tar_gz_safely(&archive, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("link.txt")).unwrap(), b"hi");
+        verify_extracted_tree(&dest).unwrap();
     }
 }

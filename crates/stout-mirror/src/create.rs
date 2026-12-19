@@ -396,7 +396,16 @@ async fn download_cask_artifact(
     let rel_path = format!("casks/artifacts/{}", filename);
     let dest = fsutil::safe_join(output, &rel_path)?;
 
-    let expected = cask.sha256.as_str();
+    // Use the arch-aware accessor: the URL selected above may be an
+    // architecture-specific `url_specs` entry whose checksum differs from the
+    // top-level `sha256`.
+    let expected = cask.download_sha256();
+    if matches!(expected, Some("")) {
+        return Err(Error::Manifest(format!(
+            "cask '{}' has an empty sha256 in the index",
+            cask.token
+        )));
+    }
     let size = match expected {
         Some(sha) => download_and_verify(client, url, sha, &dest).await?,
         None => download_to(client, url, &dest).await?,

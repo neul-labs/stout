@@ -132,8 +132,8 @@ verify_checksum() {
     elif command_exists shasum; then
         actual=$(shasum -a 256 "$file" | cut -d' ' -f1)
     else
-        warn "Cannot verify checksum: sha256sum/shasum not found"
-        return 0
+        error "Cannot verify checksum: sha256sum/shasum not found"
+        return 1
     fi
 
     if [ "$actual" != "$expected" ]; then

@@ -173,61 +173,70 @@ fn install_from_archive_sync(
         .tempdir()?;
     let temp_dir = temp.path().to_path_buf();
 
-    // Reject hostile member names before extracting anything.
-    match artifact_type {
-        ArtifactType::Zip => validate_archive_members("unzip", &["-Z1"], archive_path, &temp_dir)?,
-        ArtifactType::TarGz | ArtifactType::TarBz2 | ArtifactType::TarXz => {
-            validate_archive_members("tar", &["-tf"], archive_path, &temp_dir)?
-        }
-        _ => {}
-    }
-
-    // Extract archive
-    let extract_args: Vec<&str> = match artifact_type {
-        ArtifactType::Zip => vec!["-xf"],
-        ArtifactType::TarGz => vec!["-xzf"],
-        ArtifactType::TarBz2 => vec!["-xjf"],
-        ArtifactType::TarXz => vec!["-xJf"],
-        _ => {
-            return Err(Error::UnsupportedPlatform(
-                "Unknown archive type".to_string(),
-            ))
-        }
-    };
-
-    let cmd = if artifact_type == ArtifactType::Zip {
-        "unzip"
+    if artifact_type == ArtifactType::TarGz {
+        // In-process, symlink-aware extraction. `tar::Archive::unpack` would
+        // create symlinks with their raw target, letting a later member write
+        // through them and escape the temp directory.
+        crate::extract_tar_gz_safely(archive_path, &temp_dir)?;
+        verify_extracted_tree(&temp_dir)?;
     } else {
-        "tar"
-    };
+        // Reject hostile member names before extracting anything.
+        match artifact_type {
+            ArtifactType::Zip => {
+                validate_archive_members("unzip", &["-Z1"], archive_path, &temp_dir)?
+            }
+            ArtifactType::TarBz2 | ArtifactType::TarXz => {
+                validate_archive_members("tar", &["-tf"], archive_path, &temp_dir)?
+            }
+            _ => {}
+        }
 
-    let output = if artifact_type == ArtifactType::Zip {
-        Command::new("unzip")
-            .args(["-q", "-o"])
-            .arg(archive_path)
-            .args(["-d"])
-            .arg(&temp_dir)
-            .output()
-    } else {
-        Command::new("tar")
-            .args(&extract_args)
-            .arg(archive_path)
-            .args(["-C"])
-            .arg(&temp_dir)
-            .output()
+        // Extract archive
+        let extract_args: Vec<&str> = match artifact_type {
+            ArtifactType::Zip => vec!["-xf"],
+            ArtifactType::TarBz2 => vec!["-xjf"],
+            ArtifactType::TarXz => vec!["-xJf"],
+            _ => {
+                return Err(Error::UnsupportedPlatform(
+                    "Unknown archive type".to_string(),
+                ))
+            }
+        };
+
+        let cmd = if artifact_type == ArtifactType::Zip {
+            "unzip"
+        } else {
+            "tar"
+        };
+
+        let output = if artifact_type == ArtifactType::Zip {
+            stout_util::tool_command("unzip")
+                .args(["-q", "-o"])
+                .arg(archive_path)
+                .args(["-d"])
+                .arg(&temp_dir)
+                .output()
+        } else {
+            stout_util::tool_command("tar")
+                .args(&extract_args)
+                .arg(archive_path)
+                .args(["-C"])
+                .arg(&temp_dir)
+                .output()
+        }
+        .map_err(|e| Error::CommandFailed {
+            cmd: cmd.to_string(),
+            message: e.to_string(),
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::InstallFailed(format!("Extract failed: {}", stderr)));
+        }
+
+        // Refuse symlinks that point outside the extraction directory.
+        verify_extracted_tree(&temp_dir)?;
     }
-    .map_err(|e| Error::CommandFailed {
-        cmd: cmd.to_string(),
-        message: e.to_string(),
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::InstallFailed(format!("Extract failed: {}", stderr)));
-    }
-
-    // Refuse symlinks that point outside the extraction directory.
-    verify_extracted_tree(&temp_dir)?;
 
     // Look for AppImage or executable
     if let Some(appimage) = find_file_by_extension(&temp_dir, "AppImage")? {
