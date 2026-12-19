@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 /// This file is read-only at runtime: stout never writes it. Users edit it by
 /// hand (or generate it with a configuration management tool).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub index: IndexConfig,
@@ -21,6 +22,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IndexConfig {
     /// Base URL for stout-index repository
     #[serde(default = "default_base_url")]
@@ -28,6 +30,7 @@ pub struct IndexConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InstallConfig {
     /// Number of parallel downloads
     #[serde(default = "default_parallel")]
@@ -38,6 +41,7 @@ pub struct InstallConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecurityConfig {
     /// Require valid Ed25519 signatures on index updates.
     ///
@@ -61,6 +65,7 @@ pub struct SecurityConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SyncConfig {
     /// Run full Cellar sync after `stout update`
     #[serde(default = "default_true")]

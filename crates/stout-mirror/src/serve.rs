@@ -3,8 +3,9 @@
 use crate::error::{Error, Result};
 use crate::manifest::MirrorManifest;
 use axum::{
+    body::Bytes,
     extract::{Request, State},
-    http::StatusCode,
+    http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -13,8 +14,19 @@ use axum::{
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::services::ServeDir;
+use tower_http::timeout::TimeoutLayer;
 use tracing::{info, warn};
+
+/// Upper bound for generating a response. Bodies are streamed afterwards, so
+/// this does not cut off large bottle transfers; it stops a slow or stalled
+/// request from pinning a handler task indefinitely.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Static serving is read-only, so no request should carry a meaningful body.
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
 
 /// Configuration for serving a mirror
 #[derive(Debug, Clone)]
@@ -47,7 +59,11 @@ impl Default for ServeConfig {
 
 /// Shared state for the server
 struct ServerState {
-    manifest: MirrorManifest,
+    /// Manifest serialized once at startup; serving it must not re-serialize
+    /// the (potentially multi-megabyte) document on every request.
+    manifest_json: Bytes,
+    /// Strong-ish validator derived from the serialized manifest.
+    manifest_etag: String,
     /// Canonical mirror root, used to reject symlink escapes.
     root: PathBuf,
     /// Log one line per request (opt-in via `--log-access`).
@@ -99,8 +115,13 @@ pub async fn serve_mirror(config: ServeConfig) -> Result<()> {
         manifest.formulas.count, manifest.casks.count
     );
 
+    let manifest_json = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| Error::Server(format!("failed to serialize manifest: {e}")))?;
+    let manifest_etag = manifest_etag(&manifest_json);
+
     let state = Arc::new(ServerState {
-        manifest,
+        manifest_json: Bytes::from(manifest_json),
+        manifest_etag,
         root,
         log_access: config.log_access,
     });
@@ -120,6 +141,11 @@ pub async fn serve_mirror(config: ServeConfig) -> Result<()> {
             guard_static_files,
         ))
         .layer(middleware::from_fn_with_state(state.clone(), log_access))
+        .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            REQUEST_TIMEOUT,
+        ))
         .with_state(state);
 
     // Parse bind address
@@ -143,10 +169,20 @@ pub async fn serve_mirror(config: ServeConfig) -> Result<()> {
         .map_err(|e| Error::Server(format!("Failed to bind: {}", e)))?;
 
     axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .map_err(|e| Error::Server(format!("Server error: {}", e)))?;
 
     Ok(())
+}
+
+/// Resolve when Ctrl+C is pressed so in-flight requests can drain instead of
+/// being dropped with the process.
+async fn shutdown_signal() {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => info!("Shutdown signal received, draining connections"),
+        Err(error) => warn!("Failed to listen for shutdown signal: {}", error),
+    }
 }
 
 /// Health check endpoint
@@ -155,14 +191,33 @@ async fn health_check() -> impl IntoResponse {
 }
 
 /// Get manifest endpoint
-async fn get_manifest(State(state): State<Arc<ServerState>>) -> Response {
-    match serde_json::to_string_pretty(&state.manifest) {
-        Ok(json) => (StatusCode::OK, [("content-type", "application/json")], json).into_response(),
-        Err(e) => {
-            warn!("Failed to serialize manifest: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response()
-        }
+async fn get_manifest(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        == Some(state.manifest_etag.as_str())
+    {
+        return StatusCode::NOT_MODIFIED.into_response();
     }
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::ETAG, state.manifest_etag.as_str()),
+            (header::CACHE_CONTROL, "public, max-age=60"),
+        ],
+        state.manifest_json.clone(),
+    )
+        .into_response()
+}
+
+/// Derive an ETag from the serialized manifest bytes.
+fn manifest_etag(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
 }
 
 /// Reject static requests that resolve outside the mirror root or touch
@@ -175,7 +230,11 @@ async fn guard_static_files(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if path.starts_with("/api/") {
+    // Only the routes the router actually defines may skip the guard. Any
+    // other `/api/...` path falls through to the static service, so it must be
+    // validated like any other file request (otherwise `/api/.git/config` or
+    // `/api/<planted symlink>` bypasses the dotfile and symlink-escape checks).
+    if matches!(path, "/api/v1/manifest" | "/api/v1/health") {
         return next.run(req).await;
     }
 
@@ -200,18 +259,24 @@ async fn guard_static_files(
         }
     }
 
-    match std::fs::canonicalize(&target) {
-        Ok(real) if real.starts_with(&state.root) => next.run(req).await,
-        Ok(_) => not_found(),
-        Err(_) => {
-            // Missing path: let ServeDir answer 404, but only when the
-            // deepest existing ancestor is still inside the mirror root.
-            if existing_ancestor(&target).starts_with(&state.root) {
-                next.run(req).await
-            } else {
-                not_found()
-            }
-        }
+    // `canonicalize` is a blocking syscall, and a miss walks every path
+    // component. Run it on the blocking pool so a burst of requests for deep
+    // non-existent paths cannot stall the async workers (and starve
+    // /api/v1/health) of an unlimited-connection server.
+    let root = state.root.clone();
+    let contained = tokio::task::spawn_blocking(move || match std::fs::canonicalize(&target) {
+        Ok(real) => real.starts_with(&root),
+        // Missing path: let ServeDir answer 404, but only when the deepest
+        // existing ancestor is still inside the mirror root.
+        Err(_) => existing_ancestor(&target).starts_with(&root),
+    })
+    .await
+    .unwrap_or(false);
+
+    if contained {
+        next.run(req).await
+    } else {
+        not_found()
     }
 }
 

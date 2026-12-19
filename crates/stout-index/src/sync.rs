@@ -8,7 +8,7 @@ use crate::schema::meta_keys;
 use crate::signature::{SignatureVerifier, SignedManifest};
 use crate::DEFAULT_INDEX_URL;
 use reqwest::Client;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
@@ -94,7 +94,9 @@ fn read_all_capped<R: Read>(reader: R, max: u64) -> Result<Vec<u8>> {
 
 fn map_util_error(error: stout_util::Error) -> Error {
     match error {
-        stout_util::Error::TooLarge { .. } => Error::InvalidIndex(error.to_string()),
+        stout_util::Error::TooLarge { .. } | stout_util::Error::Stalled(_) => {
+            Error::InvalidIndex(error.to_string())
+        }
         stout_util::Error::Http(inner) => Error::Http(inner),
         stout_util::Error::Io(inner) => Error::Io(inner),
     }
@@ -441,10 +443,10 @@ impl IndexSync {
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
             // Enforce TLS 1.2+ (reqwest default, but explicit for security)
             .min_tls_version(reqwest::tls::Version::TLS_1_2)
-            // Bound connection setup and the overall request so a stalled
-            // mirror cannot hang the sync indefinitely.
+            // Bound connection setup only. A total request deadline would cap
+            // the body against the multi-GiB index size, so a large but slow
+            // sync could never finish; `read_capped` aborts on a stall instead.
             .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(120))
             .build()
             .map_err(Error::Http)?;
 
@@ -689,23 +691,47 @@ impl IndexSync {
         let decoder = zstd::Decoder::new(Cursor::new(compressed))?;
         let decompressed = read_all_capped(decoder, MAX_DECOMPRESSED_INDEX_SIZE)?;
 
-        // Write to temp file then rename (atomic)
+        // Write to a temp file next to the destination, annotate it with the
+        // manifest-signed metadata, then fsync and rename. Annotating before
+        // the rename keeps the signed metadata in the same atomic unit as the
+        // index bytes, so a crash cannot publish an index whose
+        // anti-downgrade/replay metadata is missing.
         let db_path = db_path.as_ref();
         let temp_path = db_path.with_extension("db.tmp");
 
-        std::fs::write(&temp_path, &decompressed)?;
-        std::fs::rename(&temp_path, db_path)?;
+        {
+            let mut file = std::fs::File::create(&temp_path)?;
+            file.write_all(&decompressed)?;
+        }
 
-        // Persist the signed metadata used by `check_update`/anti-downgrade.
         // These values are covered by the manifest signature, unlike `version`.
         {
-            let db = Database::open_rw_existing(db_path)?;
+            let db = Database::open_rw_existing(&temp_path)?;
             if let Some(signed_at) = manifest.signed_at {
                 db.set_meta(meta_keys::SIGNED_AT, &signed_at.to_string())?;
             }
             if !manifest.index_version.is_empty() {
                 db.set_meta(meta_keys::INDEX_VERSION, &manifest.index_version)?;
             }
+            db.prepare_for_publish()?;
+        }
+
+        // Annotating may have produced WAL/SHM sidecars for the temp DB; the
+        // published file must be self-contained.
+        remove_sqlite_sidecars(&temp_path);
+        {
+            let file = std::fs::File::open(&temp_path)?;
+            file.sync_all()?;
+        }
+
+        // The previous index's WAL/SHM sidecars belong to the file we are
+        // replacing; remove them before the rename so they cannot be applied
+        // to the new database.
+        remove_sqlite_sidecars(db_path);
+        std::fs::rename(&temp_path, db_path)?;
+        // Make the rename itself durable.
+        if let Some(parent) = db_path.parent() {
+            sync_dir(parent);
         }
 
         info!(
@@ -757,15 +783,23 @@ impl IndexSync {
         let decoder = zstd::Decoder::new(Cursor::new(&*compressed))?;
         let decompressed = read_all_capped(decoder, MAX_DECOMPRESSED_INDEX_SIZE)?;
 
-        // Write to temp file
-        let temp_path = db_path.as_ref().with_extension("casks.db.tmp");
-        std::fs::write(&temp_path, &decompressed)?;
+        // Write to a uniquely named temp file. `NamedTempFile` removes the file
+        // on drop, so an early return (open/import/checksum failure) cannot
+        // leak a multi-MB temp file into the cache directory.
+        let parent = db_path.as_ref().parent().unwrap_or_else(|| Path::new("."));
+        let mut temp = tempfile::Builder::new()
+            .prefix(".casks-")
+            .suffix(".db.tmp")
+            .tempfile_in(parent)?;
+        temp.write_all(&decompressed)?;
+        temp.as_file().sync_all()?;
+        let temp_path = temp.path();
 
         // Open both databases and merge casks. The downloaded cask index is
         // opened without schema init because its schema may diverge from the
         // current local schema (e.g. older builds may lack newer columns or
         // indexes).
-        let cask_db = Database::open_existing(&temp_path)?;
+        let cask_db = Database::open_existing(temp_path)?;
         let mut main_db = Database::open(db_path.as_ref())?;
 
         // Import casks from cask_db to main_db
@@ -776,14 +810,10 @@ impl IndexSync {
         // padded index.
         let expected_count = manifest.cask_count();
         if expected_count > 0 && cask_count != expected_count {
-            let _ = std::fs::remove_file(&temp_path);
             return Err(Error::ChecksumMismatch(format!(
                 "cask index contains {cask_count} casks, manifest signed {expected_count}"
             )));
         }
-
-        // Clean up temp file
-        std::fs::remove_file(&temp_path)?;
 
         info!("Cask index updated ({} casks)", cask_count);
         self.invalidate_json_cache();
@@ -1301,6 +1331,21 @@ impl IndexSync {
 
         let tap_name = format!("{}/{}", tap_user, tap_repo);
         crate::ruby_formula::parse_ruby_formula(&content, &tap_name, name)
+    }
+}
+
+/// Remove SQLite's `-wal`/`-shm` sidecars for `db_path`.
+fn remove_sqlite_sidecars(db_path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let path = PathBuf::from(format!("{}{}", db_path.display(), suffix));
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Best-effort fsync of a directory so a preceding rename is durable.
+fn sync_dir(dir: &Path) {
+    if let Ok(file) = std::fs::File::open(dir) {
+        let _ = file.sync_all();
     }
 }
 

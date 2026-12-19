@@ -195,68 +195,63 @@ end
         Ok(brewfile)
     }
 
-    /// Parse Brewfile using Rust (handles common cases)
+    /// Parse a Brewfile using Rust (handles common cases).
+    ///
+    /// Unparseable lines and unsupported options are reported with `warn!`
+    /// rather than silently dropped, so a restore cannot quietly omit
+    /// packages.
     fn parse_with_rust(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)?;
         let mut brewfile = Brewfile::default();
 
-        for line in content.lines() {
-            let line = line.trim();
+        for (index, raw_line) in content.lines().enumerate() {
+            let line = strip_line_comment(raw_line).trim();
 
-            // Skip empty lines and comments
-            if line.is_empty() || line.starts_with('#') {
+            if line.is_empty() {
                 continue;
             }
 
-            // Parse tap entries
-            if let Some(rest) = line.strip_prefix("tap ") {
-                if let Some(name) = extract_quoted_string(rest) {
-                    brewfile.taps.push(TapEntry {
-                        name,
-                        ..Default::default()
-                    });
-                }
-                continue;
-            }
+            // Split the directive from its arguments on any whitespace
+            // (tabs included), not just a single space.
+            let (verb, rest) = match line.find(char::is_whitespace) {
+                Some(pos) => (&line[..pos], line[pos..].trim_start()),
+                None => (line, ""),
+            };
 
-            // Parse brew entries
-            if let Some(rest) = line.strip_prefix("brew ") {
-                if let Some(name) = extract_quoted_string(rest) {
-                    brewfile.brews.push(BrewEntry { name });
-                }
-                continue;
-            }
-
-            // Parse cask entries
-            if let Some(rest) = line.strip_prefix("cask ") {
-                if let Some(name) = extract_quoted_string(rest) {
-                    brewfile.casks.push(CaskEntry { name });
-                }
-                continue;
-            }
-
-            // Parse mas entries
-            if let Some(rest) = line.strip_prefix("mas ") {
-                if let Some((name, id)) = parse_mas_entry(rest) {
-                    brewfile.mas.push(MasEntry { name, id });
-                }
-                continue;
-            }
-
-            // Parse whalebrew entries
-            if let Some(rest) = line.strip_prefix("whalebrew ") {
-                if let Some(name) = extract_quoted_string(rest) {
-                    brewfile.whalebrew.push(WhalebrewEntry { name });
-                }
-                continue;
-            }
-
-            // Parse vscode entries
-            if let Some(rest) = line.strip_prefix("vscode ") {
-                if let Some(name) = extract_quoted_string(rest) {
-                    brewfile.vscode.push(VscodeEntry { name });
-                }
-                continue;
+            match verb {
+                "tap" => match parse_tap_entry(rest) {
+                    Some(entry) => brewfile.taps.push(entry),
+                    None => warn_skipped(index, line),
+                },
+                "brew" => match extract_quoted_string(rest) {
+                    Some(name) => {
+                        warn_ignored_params("brew", &name, quoted_tail(rest));
+                        brewfile.brews.push(BrewEntry { name });
+                    }
+                    None => warn_skipped(index, line),
+                },
+                "cask" => match extract_quoted_string(rest) {
+                    Some(name) => {
+                        warn_ignored_params("cask", &name, quoted_tail(rest));
+                        brewfile.casks.push(CaskEntry { name });
+                    }
+                    None => warn_skipped(index, line),
+                },
+                "mas" => match parse_mas_entry(rest) {
+                    Some((name, id)) => brewfile.mas.push(MasEntry { name, id }),
+                    None => warn_skipped(index, line),
+                },
+                "whalebrew" => match extract_quoted_string(rest) {
+                    Some(name) => brewfile.whalebrew.push(WhalebrewEntry { name }),
+                    None => warn_skipped(index, line),
+                },
+                "vscode" => match extract_quoted_string(rest) {
+                    Some(name) => brewfile.vscode.push(VscodeEntry { name }),
+                    None => warn_skipped(index, line),
+                },
+                // Global cask settings do not describe packages.
+                "cask_args" => debug!("Ignoring cask_args directive in Brewfile"),
+                _ => warn_skipped(index, line),
             }
         }
 
@@ -362,6 +357,57 @@ fn quoted_tail(s: &str) -> Option<&str> {
     Some(&rest[end + 1..])
 }
 
+/// Remove a Ruby-style `#` comment that occurs outside a quoted string.
+fn strip_line_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (index, ch) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '#' => return &line[..index],
+                '"' | '\'' => quote = Some(ch),
+                _ => {}
+            },
+        }
+    }
+    line
+}
+
+fn warn_skipped(index: usize, line: &str) {
+    warn!(
+        "Skipping unrecognized Brewfile line {}: {}",
+        index + 1,
+        line
+    );
+}
+
+/// Warn when a parsed entry carries options the static parser does not model.
+fn warn_ignored_params(kind: &str, name: &str, tail: Option<&str>) {
+    let params = tail.unwrap_or("").trim().trim_start_matches(',').trim();
+    if !params.is_empty() {
+        warn!("Ignoring unsupported {kind} options for {name:?} in Brewfile: {params}");
+    }
+}
+
+/// Parse a tap entry, capturing an optional `url:` option.
+fn parse_tap_entry(s: &str) -> Option<TapEntry> {
+    let name = extract_quoted_string(s)?;
+    let rest = quoted_tail(s).unwrap_or("");
+    let url = rest
+        .find("url:")
+        .and_then(|pos| extract_quoted_string(&rest[pos + 4..]));
+
+    if url.is_none() {
+        warn_ignored_params("tap", &name, Some(rest));
+    }
+
+    Some(TapEntry { name, url })
+}
+
 /// Parse a mas entry: mas "Name", id: 123456
 fn parse_mas_entry(s: &str) -> Option<(String, u64)> {
     let name = extract_quoted_string(s)?;
@@ -433,6 +479,58 @@ mod tests {
 
         let _ = std::fs::remove_file(&brewfile);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_static_parse_handles_tabs_and_inline_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Brewfile");
+        std::fs::write(
+            &path,
+            "brew\t\"jq\"\ncask\t\"firefox\" # browser\ntap 'homebrew/cask'\n",
+        )
+        .unwrap();
+
+        let parsed = Brewfile::parse(&path).unwrap();
+        assert!(parsed.brews.iter().any(|b| b.name == "jq"));
+        assert!(parsed.casks.iter().any(|c| c.name == "firefox"));
+        assert!(parsed.taps.iter().any(|t| t.name == "homebrew/cask"));
+    }
+
+    #[test]
+    fn test_static_parse_captures_tap_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Brewfile");
+        std::fs::write(
+            &path,
+            "tap \"user/repo\", url: \"https://example.com/repo.git\"\n",
+        )
+        .unwrap();
+
+        let parsed = Brewfile::parse(&path).unwrap();
+        assert_eq!(parsed.taps.len(), 1);
+        assert_eq!(parsed.taps[0].name, "user/repo");
+        assert_eq!(
+            parsed.taps[0].url.as_deref(),
+            Some("https://example.com/repo.git")
+        );
+    }
+
+    #[test]
+    fn test_static_parse_keeps_known_entries_and_skips_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Brewfile");
+        std::fs::write(
+            &path,
+            "brew \"jq\", link: false\nnpx \"prettier\"\nbrew \"not closed\n",
+        )
+        .unwrap();
+
+        let parsed = Brewfile::parse(&path).unwrap();
+        // Known directives are still parsed even when they carry options, and
+        // unknown/unparseable lines are reported rather than aborting.
+        assert_eq!(parsed.brews.len(), 1);
+        assert_eq!(parsed.brews[0].name, "jq");
     }
 
     #[test]

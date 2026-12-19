@@ -112,6 +112,24 @@ base_url = "https://custom.example.com"
 }
 
 #[test]
+fn test_config_rejects_unknown_keys() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    std::fs::write(
+        paths.config_file(),
+        r#"
+[security]
+allow_unsiged = false
+"#,
+    )
+    .unwrap();
+
+    let err = Config::load(&paths).unwrap_err().to_string();
+    assert!(err.contains("allow_unsiged"), "unexpected error: {err}");
+}
+
+#[test]
 fn test_config_unknown_keys_empty_for_known_config() {
     let tmp = tempdir().unwrap();
     let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
@@ -588,8 +606,32 @@ fn test_paths_package_path() {
     let prefix = tmp.path().join("homebrew");
     let paths = Paths::new(tmp.path().to_path_buf(), prefix.clone());
 
-    let pkg_path = paths.package_path("wget", "1.24.5");
+    let pkg_path = paths.package_path("wget", "1.24.5").unwrap();
     assert_eq!(pkg_path, prefix.join("Cellar").join("wget").join("1.24.5"));
+}
+
+#[test]
+fn test_paths_package_path_rejects_unsafe_components() {
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path().join("homebrew");
+    let paths = Paths::new(tmp.path().to_path_buf(), prefix);
+
+    for (name, version) in [
+        ("..", "1.0"),
+        ("wget", ".."),
+        ("../..", "1.0"),
+        ("wget", "/etc"),
+        ("", "1.0"),
+        ("wget", ""),
+    ] {
+        assert!(
+            paths.package_path(name, version).is_err(),
+            "expected {:?} {:?} to be rejected",
+            name,
+            version
+        );
+    }
+    assert!(paths.installed_versions("../..").is_empty());
 }
 
 #[test]
@@ -602,7 +644,7 @@ fn test_paths_is_installed() {
     assert!(!paths.is_installed("wget", "1.24.5"));
 
     // Create the package directory
-    let pkg_path = paths.package_path("wget", "1.24.5");
+    let pkg_path = paths.package_path("wget", "1.24.5").unwrap();
     std::fs::create_dir_all(&pkg_path).unwrap();
 
     assert!(paths.is_installed("wget", "1.24.5"));
@@ -627,8 +669,8 @@ fn test_paths_installed_versions() {
     let paths = Paths::new(tmp.path().to_path_buf(), prefix);
 
     // Create multiple versions
-    std::fs::create_dir_all(paths.package_path("wget", "1.24.4")).unwrap();
-    std::fs::create_dir_all(paths.package_path("wget", "1.24.5")).unwrap();
+    std::fs::create_dir_all(paths.package_path("wget", "1.24.4").unwrap()).unwrap();
+    std::fs::create_dir_all(paths.package_path("wget", "1.24.5").unwrap()).unwrap();
 
     let versions = paths.installed_versions("wget");
     assert_eq!(versions.len(), 2);

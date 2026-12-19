@@ -84,7 +84,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     // Check if target version is available in cellar (already downloaded)
-    let target_path = paths.package_path(&args.formula, &target_version);
+    let target_path = paths.package_path(&args.formula, &target_version)?;
     if target_path.exists() {
         crate::output::say(format!(
             "  {} Found {} in Cellar, switching...",

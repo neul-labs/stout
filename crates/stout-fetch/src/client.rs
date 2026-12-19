@@ -90,10 +90,11 @@ impl DownloadClient {
         let max_concurrent = max_concurrent.max(1);
         let client = Client::builder()
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
-            // Bound connection setup and the overall request so a stalled
-            // server cannot hang a download indefinitely.
+            // Bound connection setup only. A total request deadline would cap
+            // the whole body against the size limit, so large artifacts would
+            // fail on slow links; the body reader enforces a per-chunk stall
+            // timeout instead (see `FileDownloader::download_once`).
             .connect_timeout(std::time::Duration::from_secs(30))
-            .timeout(std::time::Duration::from_secs(3600))
             .build()
             .map_err(Error::Http)?;
 
@@ -404,8 +405,9 @@ impl FileDownloader {
         stout_util::install_crypto_provider();
         let client = Client::builder()
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
+            // No total deadline: `download_once` aborts after 120s with no
+            // data, which does not penalise a slow-but-progressing transfer.
             .connect_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(600))
             .build()
             .map_err(Error::Http)?;
         Ok(Self { client })

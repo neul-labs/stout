@@ -9,6 +9,8 @@ description = "Shared helpers for stout (hashing, platform detection, HTTP limit
 
 [dependencies]
 reqwest.workspace = true
+# Only `time`, for the per-chunk stall guard in `http::read_capped`.
+tokio = { workspace = true, features = ["time"] }
 rustls.workspace = true
 sha2.workspace = true
 hex.workspace = true

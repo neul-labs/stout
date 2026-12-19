@@ -69,7 +69,7 @@ pub(crate) fn cask_download_concurrency(config: &Config) -> usize {
     config.install.parallel_downloads.max(1) as usize
 }
 use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
-use stout_index::{CaskSha256, Database, Formula, FormulaInfo, IndexSync};
+use stout_index::{CaskSha256, Database, DependencyType, Formula, FormulaInfo, IndexSync};
 use stout_install::{link_package, scan_cellar_package, BottleInfo, ParallelInstaller};
 use stout_resolve::{DependencyGraph, InstallPlan, InstallStep};
 use stout_state::{version_string, Config, InstalledPackages, Paths, TapManager};
@@ -792,7 +792,9 @@ async fn install_formulas(
         }
         graph
     } else {
-        DependencyGraph::build_from_db(db, &formula_refs, false)?
+        let mut graph = DependencyGraph::build_from_db(db, &formula_refs, false)?;
+        add_cdn_dependencies(&mut graph, db, &cdn_formula_info)?;
+        graph
     };
 
     // Create install plan
@@ -1954,6 +1956,54 @@ where
         .zip(outcomes)
         .map(|(token, outcome)| (token, outcome.expect("every install records an outcome")))
         .collect()
+}
+
+/// Add dependency edges for formulas that came from the CDN/API fallback.
+///
+/// `DependencyGraph::build_from_db` reads the `dependencies` table, which has no
+/// rows for a formula that is absent from the local DB, so CDN-fetched roots
+/// arrived with no edges and installed without their runtime dependencies.
+/// Add their declared runtime/recommended deps and expand any of those that do
+/// exist in the DB, mirroring `build_from_db`'s traversal.
+fn add_cdn_dependencies(
+    graph: &mut DependencyGraph,
+    db: &Database,
+    cdn: &HashMap<String, Formula>,
+) -> Result<()> {
+    let mut expanded: HashSet<String> = graph.nodes().cloned().collect();
+    let mut queue: Vec<String> = Vec::new();
+
+    for (name, formula) in cdn {
+        for dep in formula
+            .dependencies
+            .runtime
+            .iter()
+            .chain(&formula.dependencies.recommended)
+        {
+            graph.add_edge(name, dep);
+            queue.push(dep.clone());
+        }
+    }
+
+    while let Some(dep) = queue.pop() {
+        // `expanded` was snapshotted before the CDN edges above, so a freshly
+        // added dependency is expanded here even though `add_edge` also made it
+        // a graph node.
+        if !expanded.insert(dep.clone()) {
+            continue;
+        }
+        for edge in db.get_dependencies(&dep)? {
+            if matches!(
+                edge.dep_type,
+                DependencyType::Runtime | DependencyType::Recommended
+            ) {
+                graph.add_edge(&dep, &edge.name);
+                queue.push(edge.name);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

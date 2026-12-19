@@ -29,7 +29,7 @@ tempfile.workspace = true
 
 # HTTP server for `mirror serve` (optional; enable with the `serve` feature)
 axum = { version = "0.8", optional = true }
-tower-http = { version = "0.7", optional = true, features = ["fs", "compression-gzip"] }
+tower-http = { version = "0.7", optional = true, features = ["fs", "compression-gzip", "timeout", "limit"] }
 
 [features]
 default = []

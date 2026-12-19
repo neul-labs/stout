@@ -74,6 +74,11 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
     let mut manifest = MirrorManifest::new();
     manifest.platforms = config.platforms.clone();
 
+    // Serialize concurrent creations that target the same directory. Without
+    // this, two `mirror create` (or create + update) runs write the same
+    // manifest/index/bottles and the last writer wins with a mixture of both.
+    let _creation_lock = stout_state::StateLock::acquire_async(&config.output).await?;
+
     create_mirror_dirs(&config.output)?;
 
     // Per-file fsync inside the loops below dominates wall time on a large
@@ -311,10 +316,14 @@ fn build_filtered_formula_index(
     let formulas_dir = output.join("formulas");
     std::fs::create_dir_all(&formulas_dir)?;
 
-    let build_path = formulas_dir.join(".index-build.db");
+    // Build into a private temporary directory so two concurrent creations
+    // never delete each other's open SQLite database. `TempDir` removes the
+    // database and its WAL/SHM sidecars on drop, including every error path.
+    let build_dir = tempfile::Builder::new()
+        .prefix(".index-build-")
+        .tempdir_in(&formulas_dir)?;
+    let build_path = build_dir.path().join("index.db");
     let dest = formulas_dir.join("index.db.zst");
-
-    remove_build_artifacts(&build_path);
 
     {
         let mut build_db = Database::open(&build_path)?;
@@ -346,7 +355,6 @@ fn build_filtered_formula_index(
     // Database is closed here; compress the filtered index atomically.
     let raw = std::fs::read(&build_path)?;
     fsutil::write_zstd_atomic(&dest, &raw)?;
-    remove_build_artifacts(&build_path);
 
     Ok(dest)
 }
@@ -360,10 +368,12 @@ fn build_filtered_cask_index(
     let casks_dir = output.join("casks");
     std::fs::create_dir_all(&casks_dir)?;
 
-    let build_path = casks_dir.join(".index-build.db");
+    // Private build directory per invocation; see build_filtered_formula_index.
+    let build_dir = tempfile::Builder::new()
+        .prefix(".index-build-")
+        .tempdir_in(&casks_dir)?;
+    let build_path = build_dir.path().join("index.db");
     let dest = casks_dir.join("index.db.zst");
-
-    remove_build_artifacts(&build_path);
 
     {
         let mut build_db = Database::open(&build_path)?;
@@ -382,18 +392,8 @@ fn build_filtered_cask_index(
 
     let raw = std::fs::read(&build_path)?;
     fsutil::write_zstd_atomic(&dest, &raw)?;
-    remove_build_artifacts(&build_path);
 
     Ok(dest)
-}
-
-/// Remove a build database and its WAL/SHM sidecars.
-fn remove_build_artifacts(build_path: &Path) {
-    let _ = std::fs::remove_file(build_path);
-    let wal = PathBuf::from(format!("{}-wal", build_path.display()));
-    let shm = PathBuf::from(format!("{}-shm", build_path.display()));
-    let _ = std::fs::remove_file(wal);
-    let _ = std::fs::remove_file(shm);
 }
 
 /// Download a cask artifact (DMG/PKG/ZIP) referenced by the cask document.
