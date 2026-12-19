@@ -518,7 +518,6 @@ impl Database {
             |row| row.get::<_, i64>(0),
         )? != 0;
 
-        let mut count = 0u32;
         const BATCH_SIZE: usize = 1000;
 
         // Build a query that works with the source schema. The source may have
@@ -548,38 +547,45 @@ impl Database {
         tx.execute("DELETE FROM cask_dependencies", [])?;
         tx.execute("DELETE FROM casks", [])?;
 
+        // Prepare the SELECT once; re-preparing it on every batch was wasted
+        // work. The INSERT is likewise prepared once below.
+        let mut select_stmt = source.conn.prepare(query)?;
+
         let mut offset = 0;
-        loop {
-            let mut stmt = source.conn.prepare(query)?;
-            let casks: Vec<CaskInfo> = stmt
-                .query_map(params![BATCH_SIZE as i64, offset as i64], |row| {
-                    Ok(CaskInfo {
-                        token: row.get(0)?,
-                        name: row.get(1)?,
-                        version: row.get(2)?,
-                        desc: row.get(3)?,
-                        homepage: row.get(4)?,
-                        tap: row.get(5)?,
-                        deprecated: row.get(6)?,
-                        disabled: row.get(7)?,
-                        artifact_type: row.get(8)?,
-                        json_hash: row.get(9)?,
-                    })
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut count = 0u32;
+        {
+            let mut insert_stmt = tx.prepare(
+                r#"
+                INSERT INTO casks
+                (token, name, version, desc, homepage, tap, deprecated, disabled, artifact_type, json_hash)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )?;
 
-            if casks.is_empty() {
-                break;
-            }
+            loop {
+                let casks: Vec<CaskInfo> = select_stmt
+                    .query_map(params![BATCH_SIZE as i64, offset as i64], |row| {
+                        Ok(CaskInfo {
+                            token: row.get(0)?,
+                            name: row.get(1)?,
+                            version: row.get(2)?,
+                            desc: row.get(3)?,
+                            homepage: row.get(4)?,
+                            tap: row.get(5)?,
+                            deprecated: row.get(6)?,
+                            disabled: row.get(7)?,
+                            artifact_type: row.get(8)?,
+                            json_hash: row.get(9)?,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
 
-            for cask in &casks {
-                tx.execute(
-                    r#"
-                    INSERT INTO casks
-                    (token, name, version, desc, homepage, tap, deprecated, disabled, artifact_type, json_hash)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    "#,
-                    params![
+                if casks.is_empty() {
+                    break;
+                }
+
+                for cask in &casks {
+                    insert_stmt.execute(params![
                         cask.token,
                         cask.name,
                         cask.version,
@@ -590,14 +596,14 @@ impl Database {
                         cask.disabled,
                         cask.artifact_type,
                         cask.json_hash,
-                    ],
-                )?;
-                count += 1;
-            }
+                    ])?;
+                    count += 1;
+                }
 
-            offset += BATCH_SIZE;
-            if casks.len() < BATCH_SIZE {
-                break;
+                offset += BATCH_SIZE;
+                if casks.len() < BATCH_SIZE {
+                    break;
+                }
             }
         }
 

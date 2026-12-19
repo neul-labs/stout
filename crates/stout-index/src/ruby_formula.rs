@@ -85,35 +85,10 @@ pub(crate) fn strip_block_bodies(content: &str) -> String {
     let bytes = content.as_bytes();
 
     while i < bytes.len() {
-        // Check for `def` keyword (method definition)
-        if i + 2 < bytes.len() && &bytes[i..i + 3] == b"def" {
-            let before = if i > 0 { bytes[i - 1] } else { b' ' };
-            let after = if i + 3 < bytes.len() {
-                bytes[i + 3]
-            } else {
-                b' '
-            };
-            if is_word_boundary(before) && is_word_boundary(after) {
-                depth += 1;
-                i += 3;
-                continue;
-            }
-        }
-
-        // Check for `do` keyword (block)
-        if i + 1 < bytes.len() && bytes[i] == b'd' && bytes[i + 1] == b'o' {
-            // Check it's a standalone "do" word, not part of "depends_on" etc.
-            let before = if i > 0 { bytes[i - 1] } else { b' ' };
-            let after = if i + 2 < bytes.len() {
-                bytes[i + 2]
-            } else {
-                b' '
-            };
-            if is_word_boundary(before) && is_word_boundary(after) {
-                depth += 1;
-                i += 2;
-                continue;
-            }
+        if let Some(len) = block_opener(bytes, i) {
+            depth += 1;
+            i += len;
+            continue;
         }
 
         if depth > 0 {
@@ -147,6 +122,52 @@ pub(crate) fn strip_block_bodies(content: &str) -> String {
 
 fn is_word_boundary(c: u8) -> bool {
     !c.is_ascii_alphanumeric() && c != b'_'
+}
+
+/// Whether `word` occurs at `i` delimited by word boundaries.
+fn keyword_at(bytes: &[u8], i: usize, word: &[u8]) -> bool {
+    let end = i + word.len();
+    if end > bytes.len() || &bytes[i..end] != word {
+        return false;
+    }
+    let before = if i > 0 { bytes[i - 1] } else { b' ' };
+    let after = if end < bytes.len() { bytes[end] } else { b' ' };
+    is_word_boundary(before) && is_word_boundary(after)
+}
+
+/// Whether `i` is the first non-whitespace position on its line.
+fn at_line_start(bytes: &[u8], i: usize) -> bool {
+    let mut j = i;
+    while j > 0 {
+        match bytes[j - 1] {
+            b'\n' => return true,
+            b' ' | b'\t' | b'\r' => j -= 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Return the length of a Ruby block-opening keyword at `i`, if any.
+///
+/// `def`/`do` open blocks anywhere, as do `case`/`begin` (which have no
+/// postfix modifier form). The conditional/loop keywords (`if`, `unless`,
+/// `while`, `until`) are only counted at the start of a line so postfix
+/// modifier forms such as `foo if bar` don't inflate the depth.
+fn block_opener(bytes: &[u8], i: usize) -> Option<usize> {
+    for word in [b"def".as_slice(), b"do".as_slice(), b"case".as_slice(), b"begin".as_slice()] {
+        if keyword_at(bytes, i, word) {
+            return Some(word.len());
+        }
+    }
+    if at_line_start(bytes, i) {
+        for word in [b"if".as_slice(), b"unless".as_slice(), b"while".as_slice(), b"until".as_slice()] {
+            if keyword_at(bytes, i, word) {
+                return Some(word.len());
+            }
+        }
+    }
+    None
 }
 
 /// Extract a quoted string value for a given key, e.g. `key "value"`.
@@ -619,6 +640,61 @@ depends_on "cmake"
         assert!(stripped.contains(r#"depends_on "cmake""#));
         assert!(!stripped.contains("def install"));
         assert!(!stripped.contains(r#"system "make""#));
+    }
+
+    #[test]
+    fn test_strip_block_bodies_nested_conditionals() {
+        // Nested if/unless/case/while/until/begin must not prematurely close
+        // the enclosing `def`, otherwise the DSL after the method leaks to the
+        // top level and corrupts version/url/dependency extraction.
+        let content = r#"
+version "1.0"
+def install
+  if build.with? "x"
+    depends_on "leaked-a"
+  end
+  unless false
+    depends_on "leaked-b"
+  end
+  case RUBY_PLATFORM
+  when /darwin/
+    depends_on "leaked-c"
+  end
+  while false
+    depends_on "leaked-d"
+  end
+  begun = begin
+    depends_on "leaked-e"
+  end
+  until true
+    depends_on "leaked-f"
+  end
+end
+depends_on "cmake"
+"#;
+        let stripped = strip_block_bodies(content);
+        assert!(stripped.contains(r#"version "1.0""#));
+        assert!(stripped.contains(r#"depends_on "cmake""#));
+        for leaked in ["leaked-a", "leaked-b", "leaked-c", "leaked-d", "leaked-e", "leaked-f"] {
+            assert!(!stripped.contains(leaked), "leaked {leaked}: {stripped}");
+        }
+    }
+
+    #[test]
+    fn test_strip_block_bodies_ignores_modifier_keywords() {
+        // Postfix `if`/`unless`/`while`/`until` must not open a block, or the
+        // following top-level DSL would be swallowed.
+        let content = r#"
+version "1.0"
+foo "bar" if condition
+baz "qux" unless other
+quux "x" while false
+corge "y" until true
+depends_on "cmake"
+"#;
+        let stripped = strip_block_bodies(content);
+        assert!(stripped.contains(r#"depends_on "cmake""#));
+        assert!(stripped.contains(r#"foo "bar" if condition"#));
     }
 
     #[test]

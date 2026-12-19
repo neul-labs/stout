@@ -30,7 +30,7 @@ pub fn parse_ruby_cask(content: &str, tap: &str, token: &str) -> Result<Cask> {
         let version = extract_version(&eff);
         let arch_value = arch_value_for(content, arch);
         if let Some(url) = extract_cask_url(&eff, &version, &arch_value, token) {
-            let sha256 = extract_cask_sha256(&eff, arch);
+            let sha256 = extract_cask_sha256(&eff, arch)?;
             let key = if arch == "arm" { "arm64" } else { "intel" };
             url_specs.insert(
                 key.to_string(),
@@ -46,7 +46,7 @@ pub fn parse_ruby_cask(content: &str, tap: &str, token: &str) -> Result<Cask> {
     let version = extract_version(&eff);
     let arch_value = arch_value_for(content, current_arch);
     let url = extract_cask_url(&eff, &version, &arch_value, token);
-    let sha256 = extract_cask_sha256(&eff, current_arch);
+    let sha256 = extract_cask_sha256(&eff, current_arch)?;
 
     let artifacts = extract_artifacts(&eff)?;
     let depends_on = extract_depends_on(&eff);
@@ -243,23 +243,33 @@ fn arch_value_for(content: &str, arch: &str) -> String {
 
 /// Extract the sha256 for the given arch, handling plain hashes, `:no_check`,
 /// and `arm:`/`intel:` variants.
-fn extract_cask_sha256(content: &str, arch: &str) -> CaskSha256 {
+///
+/// Returns an error when a `sha256` stanza is malformed or entirely absent: a
+/// default of `NoCheck` would silently disable checksum verification for a
+/// cask the parser failed to understand. An explicit `:no_check` is still
+/// accepted.
+fn extract_cask_sha256(content: &str, arch: &str) -> Result<CaskSha256> {
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || !trimmed.starts_with("sha256") {
             continue;
         }
         if trimmed.contains(":no_check") {
-            return CaskSha256::NoCheck;
+            return Ok(CaskSha256::NoCheck);
         }
         if let Some(value) = symbol_value(trimmed, arch) {
-            return CaskSha256::Hash(value);
+            return Ok(CaskSha256::Hash(value));
         }
         if let Some(value) = extract_quoted(trimmed, "sha256") {
-            return CaskSha256::Hash(value);
+            return Ok(CaskSha256::Hash(value));
         }
+        return Err(Error::InvalidInput(format!(
+            "malformed sha256 stanza: {trimmed}"
+        )));
     }
-    CaskSha256::NoCheck
+    Err(Error::InvalidInput(
+        "missing sha256 stanza (expected a hash or :no_check)".to_string(),
+    ))
 }
 
 /// Extract a quoted value for `key:` in a `key: "value", key2: "value2"` list.
