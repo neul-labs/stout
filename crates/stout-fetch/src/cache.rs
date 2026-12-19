@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Validate a name for safe use in file paths
 fn validate_name(name: &str) -> Result<()> {
@@ -145,18 +145,37 @@ impl DownloadCache {
         Ok(())
     }
 
-    /// Get total cache size in bytes
-    pub fn cache_size(&self) -> Result<u64> {
+    /// List the entries in the downloads directory, skipping (and logging) any
+    /// entry that cannot be read rather than aborting the whole traversal.
+    fn download_entries(&self) -> Result<Vec<std::fs::DirEntry>> {
         let downloads_dir = self.cache_dir.join("downloads");
         if !downloads_dir.exists() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
 
-        let mut total = 0u64;
+        let mut entries = Vec::new();
         for entry in std::fs::read_dir(&downloads_dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                total += entry.metadata()?.len();
+            match entry {
+                Ok(entry) => entries.push(entry),
+                Err(e) => warn!("Skipping unreadable cache entry: {}", e),
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Get total cache size in bytes
+    pub fn cache_size(&self) -> Result<u64> {
+        let mut total = 0u64;
+        for entry in self.download_entries()? {
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    warn!("Skipping cache entry {}: {}", entry.path().display(), e);
+                    continue;
+                }
+            };
+            if metadata.is_file() {
+                total += metadata.len();
             }
         }
 
@@ -165,27 +184,38 @@ impl DownloadCache {
 
     /// Clean old cache entries
     pub fn clean(&self, max_age_secs: u64) -> Result<u64> {
-        let downloads_dir = self.cache_dir.join("downloads");
-        if !downloads_dir.exists() {
-            return Ok(0);
-        }
-
         let now = std::time::SystemTime::now();
         let mut freed = 0u64;
 
-        for entry in std::fs::read_dir(&downloads_dir)? {
-            let entry = entry?;
-            let metadata = entry.metadata()?;
+        for entry in self.download_entries()? {
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    warn!("Skipping cache entry {}: {}", entry.path().display(), e);
+                    continue;
+                }
+            };
 
-            if metadata.is_file() {
-                if let Ok(modified) = metadata.modified() {
-                    if let Ok(age) = now.duration_since(modified) {
-                        if age.as_secs() > max_age_secs {
-                            freed += metadata.len();
-                            std::fs::remove_file(entry.path())?;
-                            debug!("Removed old cache entry: {}", entry.path().display());
-                        }
-                    }
+            if !metadata.is_file() {
+                continue;
+            }
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
+            let Ok(age) = now.duration_since(modified) else {
+                continue;
+            };
+            if age.as_secs() <= max_age_secs {
+                continue;
+            }
+
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => {
+                    freed += metadata.len();
+                    debug!("Removed old cache entry: {}", entry.path().display());
+                }
+                Err(e) => {
+                    warn!("Failed to remove cache entry {}: {}", entry.path().display(), e);
                 }
             }
         }

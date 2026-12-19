@@ -15,6 +15,33 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
+/// Upper bound on a manifest/delta JSON body we will buffer in memory.
+const MAX_DELTA_JSON_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB
+
+/// Read a response body into memory, refusing payloads larger than `max`.
+///
+/// Streams the body and aborts as soon as the running size exceeds the cap so
+/// an unbounded (possibly hostile) response cannot exhaust memory.
+async fn read_body_capped(mut response: reqwest::Response, max: u64) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length() {
+        if len > max {
+            return Err(Error::InvalidIndex(format!(
+                "response of {len} bytes exceeds the {max}-byte limit"
+            )));
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if out.len() as u64 + chunk.len() as u64 > max {
+            return Err(Error::InvalidIndex(format!(
+                "response exceeds the {max}-byte limit"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// Delta manifest containing changes between versions
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeltaManifest {
@@ -147,6 +174,10 @@ impl DeltaSync {
     pub fn new(base_url: &str, cache_dir: &Path) -> Result<Self> {
         let client = Client::builder()
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
+            // Bound connection setup and the overall request so a stalled
+            // mirror cannot hang the sync indefinitely.
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
             .build()
             .map_err(Error::Http)?;
 
@@ -196,7 +227,8 @@ impl DeltaSync {
                     .and_then(|h| h.to_str().ok())
                     .map(|s| s.to_string());
 
-                let manifest: super::Manifest = response.json().await?;
+                let manifest: super::Manifest =
+                    serde_json::from_slice(&read_body_capped(response, MAX_DELTA_JSON_SIZE).await?)?;
 
                 Ok(UpdateStatus::Available {
                     manifest: Box::new(manifest),
@@ -224,7 +256,8 @@ impl DeltaSync {
         let response = self.client.get(&url).send().await?;
 
         if response.status().is_success() {
-            let delta: DeltaManifest = response.json().await?;
+            let delta: DeltaManifest =
+                serde_json::from_slice(&read_body_capped(response, MAX_DELTA_JSON_SIZE).await?)?;
             info!(
                 "Found delta: {} changes from {} to {}",
                 delta.total_changes(),

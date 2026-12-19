@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::{sleep, Duration};
 use tracing::{debug, info, warn};
@@ -43,8 +44,8 @@ pub struct DownloadClient {
     cache: Arc<DownloadCache>,
     /// Semaphore to limit concurrent downloads
     semaphore: Arc<Semaphore>,
-    /// Cache for OAuth tokens (scope -> token)
-    token_cache: Arc<RwLock<HashMap<String, String>>>,
+    /// Cache for OAuth tokens (scope -> (token, expiry))
+    token_cache: Arc<RwLock<HashMap<String, (String, Option<Instant>)>>>,
 }
 
 impl DownloadClient {
@@ -75,11 +76,14 @@ impl DownloadClient {
 
     /// Get a cached token or fetch a new one for ghcr.io
     async fn get_ghcr_token(&self, scope: &str) -> Result<String> {
-        // Check cache first
+        // Check cache first, honouring the token's expiry. GHCR tokens are
+        // short-lived; a stale cached token would make every download 401.
         {
             let cache = self.token_cache.read().await;
-            if let Some(token) = cache.get(scope) {
-                return Ok(token.clone());
+            if let Some((token, expires_at)) = cache.get(scope) {
+                if expires_at.is_none_or(|expiry| Instant::now() < expiry) {
+                    return Ok(token.clone());
+                }
             }
         }
 
@@ -103,6 +107,8 @@ impl DownloadClient {
         #[derive(serde::Deserialize)]
         struct TokenResponse {
             token: String,
+            #[serde(default)]
+            expires_in: Option<u64>,
         }
 
         let token_resp: TokenResponse = response
@@ -110,10 +116,15 @@ impl DownloadClient {
             .await
             .map_err(|e| Error::DownloadFailed(format!("Failed to parse token response: {}", e)))?;
 
+        // Refresh a little early to avoid racing the expiry.
+        let expires_at = token_resp.expires_in.map(|secs| {
+            Instant::now() + Duration::from_secs(secs.saturating_sub(30).max(1))
+        });
+
         // Cache the token
         {
             let mut cache = self.token_cache.write().await;
-            cache.insert(scope.to_string(), token_resp.token.clone());
+            cache.insert(scope.to_string(), (token_resp.token.clone(), expires_at));
         }
 
         Ok(token_resp.token)
@@ -250,11 +261,28 @@ impl DownloadClient {
         // Check if this is a ghcr.io URL that needs authentication
         let response = if let Some(scope) = Self::get_ghcr_scope(url) {
             let token = self.get_ghcr_token(&scope).await?;
-            self.client
+            let mut response = self
+                .client
                 .get(url)
                 .header("Authorization", format!("Bearer {}", token))
                 .send()
-                .await?
+                .await?;
+
+            // A token can expire between caching and use; drop it and retry
+            // once with a freshly fetched token before treating it as final.
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                debug!("ghcr.io token rejected for {}, refreshing", scope);
+                self.token_cache.write().await.remove(&scope);
+                let token = self.get_ghcr_token(&scope).await?;
+                response = self
+                    .client
+                    .get(url)
+                    .header("Authorization", format!("Bearer {}", token))
+                    .send()
+                    .await?;
+            }
+
+            response
         } else {
             self.client.get(url).send().await?
         };

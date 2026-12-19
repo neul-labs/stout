@@ -4,12 +4,14 @@ use crate::cask::Cask;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::formula::{Formula, HomebrewFormula};
-use crate::signature::SignatureVerifier;
+use crate::signature::{SignatureVerifier, SignedManifest};
 use crate::DEFAULT_INDEX_URL;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+// Used by the signature tests below (via `use super::*`).
+#[allow(unused_imports)]
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
@@ -59,6 +61,72 @@ async fn read_capped(mut response: reqwest::Response, max: u64) -> Result<Vec<u8
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+/// Read a reader fully into memory, failing if it produces more than `max`
+/// bytes.
+///
+/// Unlike `Read::take(max)`, which silently reports EOF at the cap, this reads
+/// one byte past the limit so an oversized payload is detected and rejected
+/// instead of being truncated and installed over the live index.
+fn read_all_capped<R: Read>(reader: R, max: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    reader.take(max + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(Error::InvalidIndex(format!(
+            "decompressed index exceeds the {max}-byte limit"
+        )));
+    }
+    Ok(out)
+}
+
+/// Path of the integrity sidecar written next to a cached JSON entry.
+fn cache_hash_path(cache_path: &Path) -> PathBuf {
+    let mut name = cache_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".sha256");
+    cache_path.with_file_name(name)
+}
+
+/// Write a cache entry together with a sidecar recording the digest of the
+/// exact bytes written and the expected index hash it corresponds to.
+fn write_cache_entry(cache_path: &Path, contents: &str, expected_hash: Option<&str>) -> Result<()> {
+    if let Some(parent) = cache_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(cache_path, contents)?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(contents.as_bytes());
+    let file_hash = hex::encode(hasher.finalize());
+    let sidecar = format!("{}\n{}\n", file_hash, expected_hash.unwrap_or(""));
+    std::fs::write(cache_hash_path(cache_path), sidecar)?;
+    Ok(())
+}
+
+/// Validate a cached JSON entry against its sidecar and, when provided, the
+/// expected index hash. Returns false for a missing/foreign sidecar or a
+/// modified payload so the caller re-fetches.
+fn cache_entry_valid(cache_path: &Path, expected_hash: Option<&str>) -> bool {
+    let Ok(sidecar) = std::fs::read_to_string(cache_hash_path(cache_path)) else {
+        return false;
+    };
+    let mut lines = sidecar.lines();
+    let file_hash = lines.next().unwrap_or("");
+    let recorded_expected = lines.next().unwrap_or("");
+
+    if expected_hash.is_some_and(|expected| recorded_expected != expected) {
+        return false;
+    }
+
+    let Ok(bytes) = std::fs::read(cache_path) else {
+        return false;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    hex::encode(hasher.finalize()) == file_hash
 }
 
 /// Validate a package name for safe use in file paths
@@ -302,6 +370,10 @@ impl IndexSync {
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
             // Enforce TLS 1.2+ (reqwest default, but explicit for security)
             .min_tls_version(reqwest::tls::Version::TLS_1_2)
+            // Bound connection setup and the overall request so a stalled
+            // mirror cannot hang the sync indefinitely.
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(120))
             .build()
             .map_err(Error::Http)?;
 
@@ -309,6 +381,9 @@ impl IndexSync {
         let mut verifier = SignatureVerifier::new()?;
         for key in &security_policy.additional_keys {
             verifier.add_public_key(key)?;
+        }
+        if security_policy.require_signature {
+            verifier = verifier.with_max_age(security_policy.max_signature_age);
         }
 
         Ok(Self {
@@ -415,60 +490,26 @@ impl IndexSync {
             }
         };
 
-        let signed_at = manifest.signed_at.unwrap_or(0);
+        // Translate the (possibly legacy) manifest into the canonical signed
+        // form and let the shared verifier handle decoding, signature checking
+        // and freshness (its max age is configured from the security policy).
+        let signed = SignedManifest {
+            version: 1,
+            index_sha256: manifest.formula_sha256().unwrap_or("").to_string(),
+            signed_at: manifest.signed_at.unwrap_or(0),
+            index_version: manifest.index_version.clone(),
+            formula_count: manifest.formula_count() as usize,
+            cask_count: Some(manifest.cask_count() as usize),
+            signature: signature.clone(),
+        };
 
-        // Check signature age
-        if self.security_policy.require_signature {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-
-            let age = now.saturating_sub(signed_at);
-            if age > self.security_policy.max_signature_age {
-                return Err(Error::SignatureExpired(
-                    age,
-                    self.security_policy.max_signature_age,
-                ));
-            }
-        }
-
-        // Build signed data string (must match sign_index.py format and the
-        // shared canonical formatter). Use accessor methods to support both old
-        // and new manifest formats.
-        let index_sha256 = manifest.formula_sha256().unwrap_or("");
-        let signed_data = crate::signature::canonical_signed_string(
-            1,
-            index_sha256,
-            signed_at,
-            &manifest.index_version,
-            manifest.formula_count() as usize,
-            manifest.cask_count() as usize,
-        );
-
-        // Parse and verify signature
-        let signature_bytes = hex::decode(signature)
-            .map_err(|e| Error::SignatureInvalid(format!("Invalid signature hex: {}", e)))?;
-
-        let sig = ed25519_dalek::Signature::from_slice(&signature_bytes)
-            .map_err(|e| Error::SignatureInvalid(format!("Invalid signature format: {}", e)))?;
-
-        // Try verification with the verifier (which has all trusted keys)
-        use ed25519_dalek::Verifier;
-        let verified = self
-            .verifier
-            .public_keys()
-            .iter()
-            .any(|key| key.verify(signed_data.as_bytes(), &sig).is_ok());
-
-        if !verified {
-            return Err(Error::SignatureInvalid(
+        if self.verifier.verify_manifest(&signed)? {
+            Ok(())
+        } else {
+            Err(Error::SignatureInvalid(
                 "Signature verification failed".to_string(),
-            ));
+            ))
         }
-
-        info!("Manifest signature verified successfully");
-        Ok(())
     }
 
     /// Download and install the index
@@ -515,8 +556,7 @@ impl IndexSync {
         // Decompress
         debug!("Decompressing index ({} bytes)", compressed.len());
         let decoder = zstd::Decoder::new(Cursor::new(compressed))?;
-        let mut decompressed = Vec::new();
-        decoder.take(MAX_DECOMPRESSED_INDEX_SIZE).read_to_end(&mut decompressed)?;
+        let decompressed = read_all_capped(decoder, MAX_DECOMPRESSED_INDEX_SIZE)?;
 
         // Write to temp file then rename (atomic)
         let db_path = db_path.as_ref();
@@ -570,8 +610,7 @@ impl IndexSync {
         // Decompress to temp file
         debug!("Decompressing cask index ({} bytes)", compressed.len());
         let decoder = zstd::Decoder::new(Cursor::new(&*compressed))?;
-        let mut decompressed = Vec::new();
-        decoder.take(MAX_DECOMPRESSED_INDEX_SIZE).read_to_end(&mut decompressed)?;
+        let decompressed = read_all_capped(decoder, MAX_DECOMPRESSED_INDEX_SIZE)?;
 
         // Write to temp file
         let temp_path = db_path.as_ref().with_extension("casks.db.tmp");
@@ -658,8 +697,7 @@ impl IndexSync {
 
         // Decompress
         let decoder = zstd::Decoder::new(Cursor::new(compressed))?;
-        let mut json_bytes = Vec::new();
-        decoder.take(MAX_DECOMPRESSED_INDEX_SIZE).read_to_end(&mut json_bytes)?;
+        let json_bytes = read_all_capped(decoder, MAX_DECOMPRESSED_INDEX_SIZE)?;
 
         // Parse
         let formula: Formula = serde_json::from_slice(&json_bytes)?;
@@ -745,30 +783,22 @@ impl IndexSync {
             .join("formulas")
             .join(format!("{}.json", safe_name));
 
-        // Check cache
-        if let Some(hash) = expected_hash {
-            if cache_path.exists() {
-                let cached = std::fs::read_to_string(&cache_path)?;
-                let mut hasher = Sha256::new();
-                hasher.update(cached.as_bytes());
-                let cached_hash = hex::encode(hasher.finalize());
-
-                if cached_hash == hash {
-                    debug!("Using cached formula for {}", name);
-                    return Ok(serde_json::from_str(&cached)?);
-                }
-            }
+        // Check cache. The entry is only trusted when it was written for the
+        // same expected index hash and its bytes still match the recorded
+        // digest. The old check hashed the re-serialized pretty JSON and
+        // compared it to the server's raw JSON hash, so it never matched.
+        if expected_hash.is_some() && cache_entry_valid(&cache_path, expected_hash) {
+            let cached = std::fs::read_to_string(&cache_path)?;
+            debug!("Using cached formula for {}", name);
+            return Ok(serde_json::from_str(&cached)?);
         }
 
         // Fetch fresh
         let formula = self.fetch_formula(name).await?;
 
         // Cache it
-        if let Some(parent) = cache_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(&formula)?;
-        std::fs::write(&cache_path, &json)?;
+        write_cache_entry(&cache_path, &json, expected_hash)?;
 
         Ok(formula)
     }
@@ -824,8 +854,7 @@ impl IndexSync {
 
         // Decompress
         let decoder = zstd::Decoder::new(Cursor::new(compressed))?;
-        let mut json_bytes = Vec::new();
-        decoder.take(MAX_DECOMPRESSED_INDEX_SIZE).read_to_end(&mut json_bytes)?;
+        let json_bytes = read_all_capped(decoder, MAX_DECOMPRESSED_INDEX_SIZE)?;
 
         // Parse
         let cask: Cask = serde_json::from_slice(&json_bytes)?;
@@ -868,32 +897,58 @@ impl IndexSync {
         let safe_token = token.replace('/', "-");
         let cache_path = self.cache_dir.join("casks").join(format!("{}.json", safe_token));
 
-        // Check cache
-        if let Some(hash) = expected_hash {
-            if cache_path.exists() {
-                let cached = std::fs::read_to_string(&cache_path)?;
-                let mut hasher = Sha256::new();
-                hasher.update(cached.as_bytes());
-                let cached_hash = hex::encode(hasher.finalize());
-
-                if cached_hash == hash {
-                    debug!("Using cached cask for {}", token);
-                    return Ok(serde_json::from_str(&cached)?);
-                }
-            }
+        // Check cache (see `fetch_formula_cached` for the validation rationale).
+        if expected_hash.is_some() && cache_entry_valid(&cache_path, expected_hash) {
+            let cached = std::fs::read_to_string(&cache_path)?;
+            debug!("Using cached cask for {}", token);
+            return Ok(serde_json::from_str(&cached)?);
         }
 
         // Fetch fresh
         let cask = self.fetch_cask(token).await?;
 
         // Cache it
-        if let Some(parent) = cache_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(&cask)?;
-        std::fs::write(&cache_path, &json)?;
+        write_cache_entry(&cache_path, &json, expected_hash)?;
 
         Ok(cask)
+    }
+
+    /// Try each repo naming convention, branch and directory combination for a
+    /// tap file, returning the body of the first one that exists.
+    ///
+    /// Homebrew taps use the convention `user/homebrew-repo`, but some use
+    /// `user/repo` directly.
+    async fn fetch_tap_file(
+        &self,
+        tap_user: &str,
+        tap_repo: &str,
+        name: &str,
+        kind: &str,
+        dir_names: &[&str],
+    ) -> Result<Option<String>> {
+        let repo_patterns = [format!("homebrew-{}", tap_repo), tap_repo.to_string()];
+
+        for repo_name in &repo_patterns {
+            for branch in &["main", "master"] {
+                for dir_name in dir_names {
+                    let url = format!(
+                        "https://raw.githubusercontent.com/{}/{}/{}/{}/{}.rb",
+                        tap_user, repo_name, branch, dir_name, name
+                    );
+
+                    debug!("Trying to fetch tap {} from {}", kind, url);
+
+                    let response = self.client.get(&url).send().await?;
+
+                    if response.status().is_success() {
+                        return Ok(Some(response.text().await?));
+                    }
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     /// Fetch a cask from a third-party tap by downloading and parsing
@@ -909,42 +964,19 @@ impl IndexSync {
         validate_tap_component("repo", tap_repo)?;
         validate_package_name(name)?;
 
-        // Try different repository naming conventions and branches
-        // Homebrew taps use the convention: user/homebrew-repo
-        // But some taps may use user/repo directly
-        let repo_patterns = vec![
-            format!("homebrew-{}", tap_repo), // Standard: homebrew-repo
-            tap_repo.to_string(),             // Fallback: repo directly
-        ];
+        // Casks live in a `Casks` directory (rarely `HomebrewCasks`).
+        let content = self
+            .fetch_tap_file(tap_user, tap_repo, name, "cask", &["Casks", "HomebrewCasks"])
+            .await?
+            .ok_or_else(|| {
+                Error::CaskNotFound(format!(
+                    "{}/{} cask '{}' not found on GitHub",
+                    tap_user, tap_repo, name
+                ))
+            })?;
 
-        // Casks live in a `Casks` directory (rarely `HomebrewCasks`)
-        let dir_names = vec!["Casks", "HomebrewCasks"];
-
-        for repo_name in &repo_patterns {
-            for branch in &["main", "master"] {
-                for dir_name in &dir_names {
-                    let url = format!(
-                        "https://raw.githubusercontent.com/{}/{}/{}/{}/{}.rb",
-                        tap_user, repo_name, branch, dir_name, name
-                    );
-
-                    debug!("Trying to fetch tap cask from {}", url);
-
-                    let response = self.client.get(&url).send().await?;
-
-                    if response.status().is_success() {
-                        let content = response.text().await?;
-                        let tap_name = format!("{}/{}", tap_user, tap_repo);
-                        return crate::ruby_cask::parse_ruby_cask(&content, &tap_name, name);
-                    }
-                }
-            }
-        }
-
-        Err(Error::CaskNotFound(format!(
-            "{}/{} cask '{}' not found on GitHub",
-            tap_user, tap_repo, name
-        )))
+        let tap_name = format!("{}/{}", tap_user, tap_repo);
+        crate::ruby_cask::parse_ruby_cask(&content, &tap_name, name)
     }
 
     /// Validate that a tap's GitHub repository exists.
@@ -984,42 +1016,25 @@ impl IndexSync {
         validate_tap_component("repo", tap_repo)?;
         validate_package_name(name)?;
 
-        // Try different repository naming conventions and branches
-        // Homebrew taps use the convention: user/homebrew-repo
-        // But some taps may use user/repo directly
-        let repo_patterns = vec![
-            format!("homebrew-{}", tap_repo), // Standard: homebrew-repo
-            tap_repo.to_string(),             // Fallback: repo directly
-        ];
+        // Formula files live in a `Formula` directory (rarely `HomebrewFormula`).
+        let content = self
+            .fetch_tap_file(
+                tap_user,
+                tap_repo,
+                name,
+                "formula",
+                &["Formula", "HomebrewFormula"],
+            )
+            .await?
+            .ok_or_else(|| {
+                Error::FormulaNotFound(format!(
+                    "{}/{} formula '{}' not found on GitHub",
+                    tap_user, tap_repo, name
+                ))
+            })?;
 
-        // Try different directory names (Formula vs HomebrewFormula)
-        let dir_names = vec!["Formula", "HomebrewFormula"];
-
-        for repo_name in &repo_patterns {
-            for branch in &["main", "master"] {
-                for dir_name in &dir_names {
-                    let url = format!(
-                        "https://raw.githubusercontent.com/{}/{}/{}/{}/{}.rb",
-                        tap_user, repo_name, branch, dir_name, name
-                    );
-
-                    debug!("Trying to fetch tap formula from {}", url);
-
-                    let response = self.client.get(&url).send().await?;
-
-                    if response.status().is_success() {
-                        let content = response.text().await?;
-                        let tap_name = format!("{}/{}", tap_user, tap_repo);
-                        return crate::ruby_formula::parse_ruby_formula(&content, &tap_name, name);
-                    }
-                }
-            }
-        }
-
-        Err(Error::FormulaNotFound(format!(
-            "{}/{} formula '{}' not found on GitHub",
-            tap_user, tap_repo, name
-        )))
+        let tap_name = format!("{}/{}", tap_user, tap_repo);
+        crate::ruby_formula::parse_ruby_formula(&content, &tap_name, name)
     }
 }
 
