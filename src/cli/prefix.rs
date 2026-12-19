@@ -6,8 +6,24 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use stout_state::Paths;
+
+/// Expand a leading `~` to the user's home directory and canonicalize other
+/// paths when possible. Unlike `Path::strip_prefix("~")` alone, a bare `~`
+/// expands to the home directory rather than to `home.join("")`.
+fn expand_path(path: PathBuf) -> Result<PathBuf> {
+    let home = dirs::home_dir();
+    if path == Path::new("~") {
+        return home.context("Could not determine home directory");
+    }
+    if let Ok(rest) = path.strip_prefix("~") {
+        return Ok(home
+            .context("Could not determine home directory")?
+            .join(rest));
+    }
+    Ok(path.canonicalize().unwrap_or(path))
+}
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -80,15 +96,7 @@ async fn run_create(path: PathBuf, force: bool) -> Result<()> {
     );
 
     // Expand path
-    let path = if path.starts_with("~") {
-        let home = dirs::home_dir().context("Could not determine home directory")?;
-        let stripped = path
-            .strip_prefix("~")
-            .expect("path starts with ~ so strip_prefix should succeed");
-        home.join(stripped)
-    } else {
-        path.canonicalize().unwrap_or(path)
-    };
+    let path = expand_path(path)?;
 
     // Check if path exists
     if path.exists() && !force {
@@ -190,15 +198,7 @@ async fn run_list() -> Result<()> {
 }
 
 async fn run_remove(path: PathBuf, remove_packages: bool, force: bool) -> Result<()> {
-    let path = if path.starts_with("~") {
-        let home = dirs::home_dir().context("Could not determine home directory")?;
-        let stripped = path
-            .strip_prefix("~")
-            .expect("path starts with ~ so strip_prefix should succeed");
-        home.join(stripped)
-    } else {
-        path.canonicalize().unwrap_or(path)
-    };
+    let path = expand_path(path)?;
 
     if !path.exists() {
         // Just unregister
@@ -221,6 +221,21 @@ async fn run_remove(path: PathBuf, remove_packages: bool, force: bool) -> Result
     }
 
     if remove_packages {
+        // Destructive: only ever delete a directory that stout itself created.
+        // The marker is written by `prefix create`; without it a typo (or `~`)
+        // must never turn into a recursive delete of a user directory.
+        if !path.join(".stout-prefix").exists() {
+            bail!(
+                "Refusing to delete {}: not a stout prefix (missing .stout-prefix marker). \
+                 Use --force (without --packages) to only unregister it.",
+                path.display()
+            );
+        }
+        if let Some(home) = dirs::home_dir() {
+            if path == home || path == Path::new("/") {
+                bail!("Refusing to delete {}", path.display());
+            }
+        }
         println!(
             "\n{} prefix and packages at {}...\n",
             style("Removing").red().bold(),
@@ -244,17 +259,7 @@ async fn run_remove(path: PathBuf, remove_packages: bool, force: bool) -> Result
 
 async fn run_info(path: Option<PathBuf>) -> Result<()> {
     let path = match path {
-        Some(p) => {
-            if p.starts_with("~") {
-                let home = dirs::home_dir().context("Could not determine home directory")?;
-                let stripped = p
-                    .strip_prefix("~")
-                    .expect("path starts with ~ so strip_prefix should succeed");
-                home.join(stripped)
-            } else {
-                p.canonicalize().unwrap_or(p)
-            }
-        }
+        Some(p) => expand_path(p)?,
         None => default_prefix()?,
     };
 
@@ -307,15 +312,7 @@ async fn run_info(path: Option<PathBuf>) -> Result<()> {
 }
 
 async fn run_default(path: PathBuf) -> Result<()> {
-    let path = if path.starts_with("~") {
-        let home = dirs::home_dir().context("Could not determine home directory")?;
-        let stripped = path
-            .strip_prefix("~")
-            .expect("path starts with ~ so strip_prefix should succeed");
-        home.join(stripped)
-    } else {
-        path.canonicalize().unwrap_or(path)
-    };
+    let path = expand_path(path)?;
 
     if !path.exists() {
         bail!("Prefix does not exist: {}", path.display());

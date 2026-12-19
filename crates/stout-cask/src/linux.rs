@@ -4,7 +4,7 @@ use crate::download::ArtifactType;
 use crate::error::{Error, Result};
 use crate::install::CaskInstallOptions;
 use crate::state::InstalledArtifact;
-use crate::{validate_archive_members, validate_token, verify_extracted_tree, TempDirGuard};
+use crate::{validate_archive_members, validate_token, verify_extracted_tree};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,6 +51,9 @@ fn install_appimage_sync(
     options: &CaskInstallOptions,
 ) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     let token = &cask.token;
+    // Token becomes a filename below; validate at this public entry point too
+    // (the archive path validates separately).
+    validate_token(token)?;
 
     // Determine install location
     let appimage_dir = dirs::data_dir()
@@ -61,8 +64,16 @@ fn install_appimage_sync(
 
     let dest = appimage_dir.join(format!("{}.AppImage", token));
 
-    // Copy AppImage
-    if dest.exists() && options.force {
+    // Copy AppImage. `fs::copy` truncates, so refuse to clobber an existing
+    // installation unless --force was requested.
+    if dest.exists() {
+        if !options.force {
+            return Err(Error::InstallFailed(format!(
+                "{} is already installed at {} (use --force to overwrite)",
+                token,
+                dest.display()
+            )));
+        }
         std::fs::remove_file(&dest)?;
     }
 
@@ -126,11 +137,13 @@ fn install_from_archive_sync(
     // Validate token to prevent path traversal
     validate_token(token)?;
 
-    let temp_dir = std::env::temp_dir().join(format!("stout-{}", token));
-    std::fs::create_dir_all(&temp_dir)?;
-
-    // Use RAII guard for automatic cleanup
-    let _guard = TempDirGuard(temp_dir.clone());
+    // A unique, 0700 temp directory avoids the predictable-name attack where
+    // another local user pre-creates `stout-<token>` with files that would then
+    // be picked up and installed (or executed).
+    let temp = tempfile::Builder::new()
+        .prefix(&format!("stout-{}-", token))
+        .tempdir()?;
+    let temp_dir = temp.path().to_path_buf();
 
     // Reject hostile member names before extracting anything.
     match artifact_type {
@@ -202,7 +215,14 @@ fn install_from_archive_sync(
         std::fs::create_dir_all(&bin_dir)?;
 
         let dest = bin_dir.join(token);
-        if dest.exists() && options.force {
+        if dest.exists() {
+            if !options.force {
+                return Err(Error::InstallFailed(format!(
+                    "{} already exists at {} (use --force to overwrite)",
+                    token,
+                    dest.display()
+                )));
+            }
             std::fs::remove_file(&dest)?;
         }
 
@@ -315,13 +335,10 @@ fn extract_desktop_file(appimage_path: &Path, token: &str) -> Result<()> {
     // Run the AppImage inside a per-token directory: `--appimage-extract`
     // always writes to `./squashfs-root`, so a shared global cwd would let
     // concurrent installs clobber each other.
-    let temp_dir = std::env::temp_dir().join(format!("stout-desktop-{}", token));
-    if temp_dir.exists() {
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-    std::fs::create_dir_all(&temp_dir)?;
-    // Clean up only this token's directory when done.
-    let _guard = TempDirGuard(temp_dir.clone());
+    let temp = tempfile::Builder::new()
+        .prefix(&format!("stout-desktop-{}-", token))
+        .tempdir()?;
+    let temp_dir = temp.path().to_path_buf();
 
     // Try to extract using --appimage-extract (works with most AppImages)
     let output = Command::new(appimage_path)

@@ -28,7 +28,8 @@ pub async fn run(args: Args) -> Result<()> {
         .get(&args.formula)
         .ok_or_else(|| anyhow::anyhow!("Formula '{}' is not installed", args.formula))?;
 
-    let install_path = paths.cellar.join(&args.formula).join(&pkg.version);
+    let version = stout_state::version_string(&pkg.version, pkg.revision);
+    let install_path = paths.cellar.join(&args.formula).join(&version);
 
     if !install_path.exists() {
         bail!("Cellar path does not exist: {}", install_path.display());
@@ -38,7 +39,7 @@ pub async fn run(args: Args) -> Result<()> {
         "{} Linking {} {}",
         style("==>").blue().bold(),
         style(&args.formula).cyan(),
-        style(&pkg.version).dim()
+        style(&version).dim()
     );
 
     if args.dry_run {

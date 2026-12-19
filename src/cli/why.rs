@@ -178,7 +178,10 @@ fn find_dependency_paths(
             .last()
             .expect("current_path should always have at least one element");
 
-        if visited.contains(current) && !find_all {
+        // Keep a global visited set even for `--all`. Revisiting converging
+        // nodes enumerates exponentially many duplicate paths on a DAG, while
+        // the set of requested root causes is reached either way.
+        if visited.contains(current) {
             continue;
         }
         visited.insert(current.clone());

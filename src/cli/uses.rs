@@ -141,13 +141,16 @@ fn find_recursive_dependents(
     while let Some(current) = queue.pop_front() {
         let dependents = db.get_dependents(&current, dep_types)?;
         for dep in dependents {
-            if visited.insert(dep.formula.clone())
-                && (!only_installed || installed.is_installed(&dep.formula))
-            {
-                all_dependents.push(Dependent {
-                    formula: dep.formula.clone(),
-                    dep_type: dep.dep_type,
-                });
+            // Always traverse, even through an uninstalled intermediate: it
+            // can still depend on installed packages further up the chain.
+            // Only the *output* is filtered by `--installed`.
+            if visited.insert(dep.formula.clone()) {
+                if !only_installed || installed.is_installed(&dep.formula) {
+                    all_dependents.push(Dependent {
+                        formula: dep.formula.clone(),
+                        dep_type: dep.dep_type,
+                    });
+                }
                 queue.push_back(dep.formula.clone());
             }
         }

@@ -187,7 +187,20 @@ impl MirrorClient {
             .strip_prefix("file://")
             .ok_or_else(|| Error::Manifest("Invalid file:// URL".to_string()))?;
 
-        fsutil::safe_join(Path::new(base), relative)
+        let root = Path::new(base);
+        let joined = fsutil::safe_join(root, relative)?;
+
+        // `safe_join` is lexical, so a symlink planted inside a local mirror
+        // could still redirect the read outside the root. Re-check after
+        // resolving the existing path.
+        if let (Ok(root_canon), Ok(path_canon)) = (root.canonicalize(), joined.canonicalize()) {
+            if !path_canon.starts_with(&root_canon) {
+                return Err(Error::UnsafePath(format!(
+                    "path escapes mirror root via symlink: {relative}"
+                )));
+            }
+        }
+        Ok(joined)
     }
 
     /// Check if a formula is in the mirror

@@ -269,18 +269,39 @@ pub fn link_package(
                     // Already correctly linked
                     linked.push(opt_link);
                 } else {
-                    // Remove stale link and recreate
-                    debug!("Removing stale opt link: {}", opt_link.display());
-                    std::fs::remove_file(&opt_link)?;
-                    create_symlink(&opt_link, &relative)?;
-                    linked.push(opt_link);
+                    // Only replace a link that belongs to this package (a stale
+                    // link from a previous version). A link owned by another
+                    // package is a conflict and is only replaced with
+                    // `overwrite`.
+                    let resolved = parent_of(&opt_link)?.join(&link_target);
+                    let same_package = install_path
+                        .parent()
+                        .map(|pkg_dir| resolved.starts_with(pkg_dir))
+                        .unwrap_or(false);
+                    if same_package || overwrite {
+                        debug!("Removing stale opt link: {}", opt_link.display());
+                        std::fs::remove_file(&opt_link)?;
+                        create_symlink(&opt_link, &relative)?;
+                        linked.push(opt_link);
+                    } else {
+                        warn!(
+                            "Skipping opt link {}: points to {} (use --force to replace)",
+                            opt_link.display(),
+                            link_target.display()
+                        );
+                    }
                 }
-            } else {
-                // Not a symlink (regular file), remove and create symlink
+            } else if overwrite {
+                // Not a symlink (regular file): only replace when forced.
                 debug!("Replacing opt link: {}", opt_link.display());
                 std::fs::remove_file(&opt_link)?;
                 create_symlink(&opt_link, &relative)?;
                 linked.push(opt_link);
+            } else {
+                warn!(
+                    "Skipping opt link {}: a regular file already exists (use --force to replace)",
+                    opt_link.display()
+                );
             }
         } else {
             create_symlink(&opt_link, &relative)?;
@@ -339,13 +360,23 @@ pub fn unlink_package(
         }
     }
 
-    // Remove opt link
+    // Remove opt link, but only if it still points at *this* version. During
+    // an upgrade the link already points at the new keg, and uninstalling an
+    // old version must not remove it (or a user's regular file that happens to
+    // share the name).
     let opt_dir = prefix.join("opt");
     if let Some(name) = install_path.parent().and_then(|p| p.file_name()) {
         let opt_link = opt_dir.join(name);
-        if opt_link.symlink_metadata().is_ok() {
-            std::fs::remove_file(&opt_link)?;
-            unlinked.push(opt_link);
+        if let Ok(link_target) = std::fs::read_link(&opt_link) {
+            let resolved = parent_of(&opt_link)?.join(&link_target);
+            let points_to_us = match (resolved.canonicalize(), install_path.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => resolved == install_path,
+            };
+            if points_to_us {
+                std::fs::remove_file(&opt_link)?;
+                unlinked.push(opt_link);
+            }
         }
     }
 

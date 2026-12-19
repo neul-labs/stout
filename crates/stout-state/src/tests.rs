@@ -434,6 +434,38 @@ fn test_paths_managed_paths_includes_cask_artifact_paths() {
 }
 
 #[test]
+fn test_paths_managed_paths_rejects_untrusted_state_entries() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    // A crafted cask artifact path and formula name must never become
+    // recursive chown targets.
+    let casks_json = serde_json::json!({
+        "casks": {
+            "evil": {
+                "version": "1",
+                "installed_at": "2026-08-08T00:00:00Z",
+                "artifact_path": "/etc",
+                "auto_updates": false,
+                "artifacts": []
+            }
+        }
+    });
+    std::fs::create_dir_all(paths.stout_dir.join("state")).unwrap();
+    std::fs::write(paths.stout_dir.join("casks.json"), casks_json.to_string()).unwrap();
+
+    let mut installed = InstalledPackages::default();
+    installed.add("../../etc", "1.0", 0, true);
+    installed.save(&paths).unwrap();
+
+    let managed = paths.managed_paths();
+    assert!(managed.iter().all(|p| p != std::path::Path::new("/etc")));
+    assert!(!managed
+        .iter()
+        .any(|p| p.to_string_lossy().contains("../../")));
+}
+
+#[test]
 fn test_paths_package_path() {
     let tmp = tempdir().unwrap();
     let prefix = tmp.path().join("homebrew");

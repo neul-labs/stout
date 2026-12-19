@@ -2,7 +2,29 @@
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+/// True when `s` is usable as a single path component beneath a trusted root.
+fn is_safe_component(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('\0')
+        && !Path::new(s).is_absolute()
+}
+
+/// True when `path` is strictly inside `root` and contains no `.`/`..`
+/// components. A path equal to `root` is rejected so recursive operations can
+/// never be pointed at an entire shared directory.
+fn is_strictly_inside(path: &Path, root: &Path) -> bool {
+    if !path.starts_with(root) || path == root {
+        return false;
+    }
+    path.components()
+        .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+}
 
 /// Directories owned by root as a matter of OS policy. Their ownership is
 /// expected and must never be "fixed", nor used to suggest a recursive chown.
@@ -103,21 +125,49 @@ impl Paths {
         // Formula installs live in the Cellar, keyed by package/version in state
         if let Ok(installed) = crate::installed::InstalledPackages::load(self) {
             for (name, pkg) in installed.iter() {
+                // Names/versions come from mutable state. Never turn a crafted
+                // `../..` or absolute value into a recursive chown target.
+                if !is_safe_component(name) || !is_safe_component(&pkg.version) {
+                    continue;
+                }
                 // Use the composed bare-version+revision name so rehydrated
                 // (`_N`) kegs are found rather than a nonexistent bare path.
                 let version = crate::version_string(&pkg.version, pkg.revision);
+                if !is_safe_component(&version) {
+                    continue;
+                }
                 paths.push(self.package_path(name, &version));
             }
         }
 
-        // Cask artifacts are recorded in casks.json with an artifact_path
+        // Cask artifacts are recorded in casks.json with an artifact_path.
+        // Only accept paths that are *inside* a directory stout legitimately
+        // manages. Anything else (e.g. "/etc" injected into the state file)
+        // must never reach `chown -R`.
+        let allowed_roots: Vec<PathBuf> = [
+            Some(self.prefix.clone()),
+            Some(self.stout_dir.clone()),
+            dirs::home_dir(),
+            Some(PathBuf::from("/Applications")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
         let casks_file = self.stout_dir.join("casks.json");
         if let Ok(contents) = std::fs::read_to_string(&casks_file) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) {
                 if let Some(casks) = value.get("casks").and_then(|c| c.as_object()) {
                     for cask in casks.values() {
                         if let Some(artifact) = cask.get("artifact_path").and_then(|p| p.as_str()) {
-                            paths.push(PathBuf::from(artifact));
+                            let artifact = PathBuf::from(artifact);
+                            if artifact.is_absolute()
+                                && allowed_roots
+                                    .iter()
+                                    .any(|root| is_strictly_inside(&artifact, root))
+                            {
+                                paths.push(artifact);
+                            }
                         }
                     }
                 }
@@ -140,7 +190,9 @@ impl Paths {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for path in self.managed_paths() {
-            if is_os_owned_root(&path) {
+            // Only absolute paths can be safely passed to `chown` (a relative
+            // one could begin with `-`, and BSD chown has no `--`).
+            if !path.is_absolute() || is_os_owned_root(&path) {
                 continue;
             }
             let owned_by_root = std::fs::metadata(&path)
@@ -301,7 +353,13 @@ impl Default for Paths {
             .map(|h| h.join(".stout"))
             .unwrap_or_else(|| PathBuf::from(".stout"));
 
-        let prefix = detect_homebrew_prefix();
+        // Honour the global `--prefix` / `STOUT_PREFIX` override. Reject
+        // relative paths and `/` so a stray value cannot make stout operate on
+        // the filesystem root.
+        let prefix = std::env::var_os("STOUT_PREFIX")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p != Path::new("/"))
+            .unwrap_or_else(detect_homebrew_prefix);
         let cellar = prefix.join("Cellar");
 
         Self {

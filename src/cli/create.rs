@@ -65,6 +65,7 @@ async fn create_formula(args: Args) -> Result<()> {
         Some(n) => n.clone(),
         None => extract_name_from_url(&args.url)?,
     };
+    validate_output_name(&name)?;
 
     // Extract version from URL if not provided
     let version = match &args.version {
@@ -131,6 +132,7 @@ async fn create_cask(args: Args) -> Result<()> {
         Some(n) => n.clone(),
         None => extract_name_from_url(&args.url)?,
     };
+    validate_output_name(&name)?;
 
     // Extract version from URL if not provided
     let version = match &args.version {
@@ -320,6 +322,29 @@ async fn calculate_sha256(url: &str) -> Result<String> {
     Ok(hash)
 }
 
+/// Reject names that would escape `--output` or produce an invalid filename.
+fn validate_output_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '+'))
+    {
+        bail!("Invalid package name for output file: {:?}", name);
+    }
+    Ok(())
+}
+
+/// Escape a value for interpolation into a double-quoted Ruby string.
+fn escape_ruby(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
 fn generate_formula(
     name: &str,
     _version: &str,
@@ -330,10 +355,12 @@ fn generate_formula(
     license: Option<&str>,
 ) -> String {
     let class_name = to_class_name(name);
-    // Use provided values or clear placeholders that must be filled in
-    let desc = desc.unwrap_or("REPLACE: Add a one-line description of this software");
-    let homepage = homepage.unwrap_or("REPLACE: https://example.com");
-    let license = license.unwrap_or("REPLACE: e.g., MIT, Apache-2.0");
+    // Use provided values or clear placeholders that must be filled in.
+    // Escape them: these strings are interpolated into Ruby source.
+    let desc = escape_ruby(desc.unwrap_or("REPLACE: Add a one-line description of this software"));
+    let homepage = escape_ruby(homepage.unwrap_or("REPLACE: https://example.com"));
+    let license = escape_ruby(license.unwrap_or("REPLACE: e.g., MIT, Apache-2.0"));
+    let url = escape_ruby(url);
 
     format!(
         r#"class {class_name} < Formula
@@ -392,8 +419,13 @@ fn generate_cask(
     app_name: &str,
     homepage: Option<&str>,
 ) -> String {
-    // Use provided homepage or clear placeholder
-    let homepage = homepage.unwrap_or("REPLACE: https://example.com");
+    // Use provided homepage or clear placeholder. Escape every interpolated
+    // value: a newline or quote would otherwise inject arbitrary Ruby code.
+    let homepage = escape_ruby(homepage.unwrap_or("REPLACE: https://example.com"));
+    let token = escape_ruby(token);
+    let version = escape_ruby(version);
+    let url = escape_ruby(url);
+    let app_name = escape_ruby(app_name);
 
     // Determine likely artifact type from URL
     let artifact_type = if url.ends_with(".dmg") {
@@ -449,12 +481,14 @@ end
 fn to_class_name(name: &str) -> String {
     // Convert kebab-case or snake_case to PascalCase
     name.split(['-', '_'])
-        .map(|word| {
+        .filter_map(|word| {
+            // Keep only identifier characters so the generated Ruby class name
+            // is always syntactically valid.
+            let word: String = word.chars().filter(|c| c.is_alphanumeric()).collect();
             let mut chars = word.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(first) => first.to_uppercase().chain(chars).collect(),
-            }
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect::<String>())
         })
         .collect()
 }

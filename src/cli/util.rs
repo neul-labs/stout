@@ -5,9 +5,14 @@ use anyhow::{Context, Result};
 /// Get the remote HEAD SHA without cloning (uses `git ls-remote`).
 pub(crate) fn get_remote_head_sha(url: &str, branch: &Option<String>) -> Result<String> {
     let branch = branch.as_deref().unwrap_or("HEAD");
+    // The URL and branch come from formula metadata. Reject option-like values
+    // and terminate option parsing so they cannot be interpreted as git flags.
+    if url.starts_with('-') || branch.starts_with('-') {
+        anyhow::bail!("refusing unsafe git URL/branch");
+    }
 
     let output = std::process::Command::new("git")
-        .args(["ls-remote", url, branch])
+        .args(["ls-remote", "--", url, branch])
         .output()
         .context("git ls-remote failed")?;
 

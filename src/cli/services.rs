@@ -248,18 +248,26 @@ async fn run_service(name: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         for plist in &service_files {
+            // `launchctl start` takes a job *label*, not a plist path. The
+            // label is conventionally the plist filename stem.
+            let label = plist
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if label.is_empty() {
+                continue;
+            }
             let output = std::process::Command::new("launchctl")
-                .args(["start"])
-                .arg(plist)
+                .args(["start", &label])
                 .output()?;
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                eprintln!("{} {}", style("Warning:").yellow(), stderr);
+                eprintln!("{} {}", style("Warning:").yellow(), stderr.trim());
             }
         }
 
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -353,6 +361,7 @@ pub fn stop_package_service(name: &str, install_path: &std::path::Path) -> bool 
 
     #[cfg(target_os = "macos")]
     {
+        let mut stopped_any = false;
         for plist in &service_files {
             let output = std::process::Command::new("launchctl")
                 .args(["unload", "-w"])
@@ -360,7 +369,7 @@ pub fn stop_package_service(name: &str, install_path: &std::path::Path) -> bool 
                 .output();
 
             match output {
-                Ok(o) if o.status.success() => {}
+                Ok(o) if o.status.success() => stopped_any = true,
                 Ok(o) => {
                     let stderr = String::from_utf8_lossy(&o.stderr);
                     eprintln!("  {} {}", style("Warning:").yellow(), stderr.trim());
@@ -375,8 +384,10 @@ pub fn stop_package_service(name: &str, install_path: &std::path::Path) -> bool 
                 }
             }
         }
-        println!("  {} Stopped service for {}", style("✓").green(), name);
-        true
+        if stopped_any {
+            println!("  {} Stopped service for {}", style("✓").green(), name);
+        }
+        stopped_any
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -426,7 +437,9 @@ fn get_service_status(name: &str) -> ServiceStatus {
                     let pid = parts[0];
                     let status = parts[1];
                     let label = parts[2];
-                    if label.contains(name) {
+                    // Match the final label component exactly, so `foo` does
+                    // not match `foobar` or `homebrew.mxcl.foobar`.
+                    if label == name || label.rsplit('.').next() == Some(name) {
                         let running = pid != "-";
                         let loaded = true;
                         let schedulable = status == "0" && !running;

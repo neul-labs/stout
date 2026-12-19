@@ -166,7 +166,7 @@ fn import_brew_casks(paths: &Paths, dry_run: bool, overwrite: bool) -> Result<()
     }
 
     let cask_state_path = paths.stout_dir.join("casks.json");
-    let mut cask_state = InstalledCasks::load(&cask_state_path).unwrap_or_default();
+    let mut cask_state = InstalledCasks::load(&cask_state_path)?;
 
     crate::output::say(format!("\n{}...", style("Scanning Homebrew casks").cyan()));
 

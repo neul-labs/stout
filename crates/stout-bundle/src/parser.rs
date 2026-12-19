@@ -311,6 +311,15 @@ end
         Ok(brewfile)
     }
 
+    /// Escape a value interpolated into a double-quoted Brewfile string.
+    fn escape_brewfile(value: &str) -> String {
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\r', "\\r")
+            .replace('\n', "\\n")
+    }
+
     /// Generate a Brewfile from the current state
     pub fn generate(
         taps: &[String],
@@ -323,7 +332,7 @@ end
         if !taps.is_empty() {
             output.push_str("# Taps\n");
             for tap in taps {
-                output.push_str(&format!("tap \"{}\"\n", tap));
+                output.push_str(&format!("tap \"{}\"\n", Self::escape_brewfile(tap)));
             }
             output.push('\n');
         }
@@ -333,7 +342,7 @@ end
         if !requested.is_empty() {
             output.push_str("# Formulas\n");
             for (name, _) in requested {
-                output.push_str(&format!("brew \"{}\"\n", name));
+                output.push_str(&format!("brew \"{}\"\n", Self::escape_brewfile(name)));
             }
             output.push('\n');
         }
@@ -342,7 +351,7 @@ end
         if !casks.is_empty() {
             output.push_str("# Casks\n");
             for cask in casks {
-                output.push_str(&format!("cask \"{}\"\n", cask));
+                output.push_str(&format!("cask \"{}\"\n", Self::escape_brewfile(cask)));
             }
             output.push('\n');
         }

@@ -614,6 +614,32 @@ fn test_extract_rejects_symlink_chain_escape() {
         .symlink_metadata()
         .is_err());
 }
+
+#[test]
+fn test_unlink_keeps_opt_link_pointing_at_newer_version() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let prefix = tmp.path().join("prefix");
+
+    for version in ["1.0.0", "2.0.0"] {
+        let bin = cellar.join("wget").join(version).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("wget"), version).unwrap();
+    }
+
+    let old = cellar.join("wget/1.0.0");
+    let new = cellar.join("wget/2.0.0");
+    link_package(&old, &prefix, true).unwrap();
+    link_package(&new, &prefix, true).unwrap();
+
+    // Unlinking the old keg must not remove the opt link that now points at
+    // the new version.
+    unlink_package(&old, &prefix).unwrap();
+    let opt_link = prefix.join("opt/wget");
+    let target = std::fs::read_link(&opt_link).unwrap();
+    assert!(target.ends_with("Cellar/wget/2.0.0"));
+}
+
 #[test]
 fn test_extract_rejects_hardlink_escape() {
     let tmp = tempdir().unwrap();
