@@ -9,6 +9,7 @@ use reqwest::{Client, Url};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock as StdRwLock};
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -108,6 +109,8 @@ fn is_transient_error(error: &Error) -> bool {
                 || msg.contains("timed out")
                 || msg.contains("connection")
                 || msg.contains("truncated")
+                // A validator change mid-download is retried from zero.
+                || msg.contains("remote artifact changed")
         }
         _ => false,
     }
@@ -115,6 +118,75 @@ fn is_transient_error(error: &Error) -> bool {
 
 /// Cached OAuth token and its expiry (`None` when the server omits one).
 type TokenCache = Arc<RwLock<HashMap<String, (String, Option<Instant>)>>>;
+
+/// Suffix for the in-progress download file kept across retry attempts.
+fn partial_path(dest: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    dest.with_file_name(format!(
+        ".{name}.{}.{}.stout-part",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+/// Sidecar holding the validators (`ETag`, `Last-Modified`) for a partial file.
+fn partial_meta_path(partial: &Path) -> PathBuf {
+    let mut name = partial.as_os_str().to_os_string();
+    name.push(".meta");
+    PathBuf::from(name)
+}
+
+fn read_partial_validators(partial: &Path) -> (Option<String>, Option<String>) {
+    let Ok(text) = std::fs::read_to_string(partial_meta_path(partial)) else {
+        return (None, None);
+    };
+    let mut lines = text.lines();
+    let etag = lines.next().and_then(|l| {
+        let l = l.trim();
+        (!l.is_empty()).then(|| l.to_string())
+    });
+    let last_modified = lines.next().and_then(|l| {
+        let l = l.trim();
+        (!l.is_empty()).then(|| l.to_string())
+    });
+    (etag, last_modified)
+}
+
+fn write_partial_validators(partial: &Path, etag: Option<&str>, last_modified: Option<&str>) {
+    if etag.is_none() && last_modified.is_none() {
+        let _ = std::fs::remove_file(partial_meta_path(partial));
+        return;
+    }
+    let contents = format!(
+        "{}\n{}\n",
+        etag.unwrap_or_default(),
+        last_modified.unwrap_or_default()
+    );
+    let _ = std::fs::write(partial_meta_path(partial), contents);
+}
+
+fn remove_partial(partial: &Path) {
+    let _ = std::fs::remove_file(partial);
+    let _ = std::fs::remove_file(partial_meta_path(partial));
+}
+
+/// Parse `Content-Range: bytes <start>-<end>/<total|*>`.
+fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
+    let value = value.strip_prefix("bytes ")?;
+    let (range, total) = value.split_once('/')?;
+    let (start, _end) = range.split_once('-')?;
+    let start = start.trim().parse().ok()?;
+    let total = if total.trim() == "*" {
+        None
+    } else {
+        Some(total.trim().parse().ok()?)
+    };
+    Some((start, total))
+}
 
 /// Download client for bottles
 #[derive(Clone)]
@@ -323,19 +395,17 @@ impl DownloadClient {
     }
 
     /// Download a bottle, returning the path to the downloaded file
+    #[allow(clippy::too_many_arguments)]
     pub async fn download_bottle(
         &self,
         name: &str,
         version: &str,
+        revision: u32,
         platform: &str,
         url: &str,
         expected_sha256: &str,
         progress: Option<&ProgressReporter>,
     ) -> Result<PathBuf> {
-        // Revision is not part of the current public API; default to 0. A stale
-        // same-version bottle is still caught by checksum verification below.
-        let revision = 0u32;
-
         // Fail closed when the metadata carries no checksum. A bottle without
         // one cannot be authenticated, and silently accepting it would defeat
         // the rest of the verification chain.
@@ -380,7 +450,7 @@ impl DownloadClient {
                 // the cache; reuse it instead of re-reading the bottle.
                 debug!("Using cached bottle for {} (recorded digest)", name);
                 return Ok(path);
-            } else if crate::verify::verify_sha256(&path, expected_sha256).is_ok() {
+            } else if crate::verify::verify_sha256_cached(&path, expected_sha256).is_ok() {
                 // Backfill the sidecar so the next hit does not have to hash
                 // the file again.
                 if let Err(e) = self.cache.record_verified_hash(&path, expected_sha256) {
@@ -472,6 +542,7 @@ impl DownloadClient {
         self.download_bottle(
             &spec.name,
             &spec.version,
+            spec.revision,
             &spec.platform,
             &spec.url,
             &spec.sha256,
@@ -571,11 +642,27 @@ impl FileDownloader {
         // would only add delay before the same error is reported. Resolve the
         // source here so an unconfined path fails before any work is done.
         match resolve_local_source(req.url) {
-            Ok(Some(_)) => return self.download_once(&req).await,
+            Ok(Some(_)) => return self.download_once(&req, None).await,
             Ok(None) => {}
             Err(e) => return Err(e),
         }
 
+        // Keep one partial file for the whole retry loop so a truncated
+        // transfer resumes instead of restarting. It is removed on success
+        // (renamed into place) and on terminal failure.
+        let partial = partial_path(req.dest);
+        let result = self.download_http_with_retries(&req, &partial).await;
+        if result.is_err() {
+            remove_partial(&partial);
+        }
+        result
+    }
+
+    async fn download_http_with_retries(
+        &self,
+        req: &FileDownload<'_>,
+        partial: &Path,
+    ) -> Result<PathBuf> {
         let mut last_error: Option<Error> = None;
         for attempt in 1..=MAX_DOWNLOAD_ATTEMPTS {
             if attempt > 1 {
@@ -590,7 +677,7 @@ impl FileDownloader {
                 sleep(backoff).await;
             }
 
-            match self.download_once(&req).await {
+            match self.download_once(req, Some(partial)).await {
                 Ok(path) => return Ok(path),
                 Err(e) => {
                     if is_transient_error(&e) && attempt < MAX_DOWNLOAD_ATTEMPTS {
@@ -608,7 +695,11 @@ impl FileDownloader {
         }))
     }
 
-    async fn download_once(&self, req: &FileDownload<'_>) -> Result<PathBuf> {
+    async fn download_once(
+        &self,
+        req: &FileDownload<'_>,
+        partial: Option<&Path>,
+    ) -> Result<PathBuf> {
         debug!(
             "Downloading {} from {}",
             req.label,
@@ -618,6 +709,10 @@ impl FileDownloader {
         if let Some(source) = resolve_local_source(req.url)? {
             return self.copy_local(req, &source).await;
         }
+
+        let partial = partial.ok_or_else(|| {
+            Error::DownloadFailed(format!("no partial path for download of {}", req.url))
+        })?;
 
         // Refuse plaintext HTTP to a remote host before any bytes leave the
         // machine. Redirect hops are re-checked by the client's policy.
@@ -629,27 +724,120 @@ impl FileDownloader {
         })?;
         ensure_secure_url(&url)?;
 
+        let resume_from = std::fs::metadata(partial).map(|m| m.len()).unwrap_or(0);
+        let (stored_etag, stored_last_modified) = read_partial_validators(partial);
+
         let mut request = self.client.get(url);
         if let Some(token) = req.bearer_token {
             request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
         }
+        if resume_from > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={resume_from}-"));
+            // If the validator changed, the server must send the whole body
+            // instead of appending to bytes from a different artifact version.
+            if let Some(validator) = stored_etag.as_deref().or(stored_last_modified.as_deref()) {
+                request = request.header(reqwest::header::IF_RANGE, validator);
+            }
+        }
+
         let response = request.send().await?;
-        if !response.status().is_success() {
+        let status = response.status();
+        if !status.is_success() {
+            // A range past the end of the file means the partial is useless;
+            // drop it so the retry starts from zero.
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_from > 0 {
+                remove_partial(partial);
+            }
             return Err(Error::DownloadFailed(format!(
                 "HTTP {} {}: {}",
-                response.status().as_u16(),
-                response.status().canonical_reason().unwrap_or("Unknown"),
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("Unknown"),
                 req.url
             )));
         }
 
-        let total_size = response.content_length().unwrap_or(0);
+        let response_etag = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let response_last_modified = response
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        let resuming = status == reqwest::StatusCode::PARTIAL_CONTENT && resume_from > 0;
+
+        // If the server honours the range but the validator changed, the
+        // partial belongs to a different artifact. Restart instead of
+        // producing a mixed file.
+        let validator_changed = resuming
+            && ((stored_etag.is_some() && response_etag != stored_etag)
+                || (stored_etag.is_none()
+                    && stored_last_modified.is_some()
+                    && response_last_modified != stored_last_modified));
+        if validator_changed {
+            remove_partial(partial);
+            return Err(Error::DownloadFailed(format!(
+                "{}: remote artifact changed while resuming (validator mismatch)",
+                req.url
+            )));
+        }
+
+        let (start_offset, total_size) = if resuming {
+            let content_range = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    Error::DownloadFailed(format!(
+                        "{}: 206 response without a valid Content-Range",
+                        req.url
+                    ))
+                })?;
+            let (start, total) = parse_content_range(content_range).ok_or_else(|| {
+                Error::DownloadFailed(format!(
+                    "{}: malformed Content-Range `{content_range}`",
+                    req.url
+                ))
+            })?;
+            if start != resume_from {
+                remove_partial(partial);
+                return Err(Error::DownloadFailed(format!(
+                    "{}: server resumed at byte {start}, expected {resume_from}",
+                    req.url
+                )));
+            }
+            // Without a total from the server, derive it from the remaining
+            // body length. A missing Content-Length leaves it unknown.
+            let total = total.or_else(|| {
+                response
+                    .content_length()
+                    .map(|remaining| resume_from + remaining)
+            });
+            (resume_from, total.unwrap_or(0))
+        } else {
+            // A 200 response means the server ignored the range: start over.
+            if resume_from > 0 {
+                remove_partial(partial);
+            }
+            (0, response.content_length().unwrap_or(0))
+        };
+
         if total_size > req.max_bytes {
+            remove_partial(partial);
             return Err(Error::DownloadFailed(format!(
                 "{} is {} bytes, exceeding the {} byte limit",
                 req.url, total_size, req.max_bytes
             )));
         }
+
+        write_partial_validators(
+            partial,
+            response_etag.as_deref(),
+            response_last_modified.as_deref(),
+        );
 
         let parent = req
             .dest
@@ -657,19 +845,42 @@ impl FileDownloader {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent).map_err(Error::Io)?;
-        let tmp = tempfile::NamedTempFile::new_in(parent).map_err(Error::Io)?;
 
         // Write through a tokio file so chunk writes (and the final fsync) run
         // on the blocking pool instead of parking a runtime worker while the
         // download semaphore permit is held.
-        let std_file = tmp.as_file().try_clone().map_err(Error::Io)?;
-        let mut file = tokio::fs::File::from_std(std_file);
+        let mut file = if start_offset > 0 {
+            tokio::fs::OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(partial)
+                .await
+                .map_err(Error::Io)?
+        } else {
+            tokio::fs::File::create(partial).await.map_err(Error::Io)?
+        };
 
         let pb = req.progress.map(|p| p.new_download(req.label, total_size));
-        let mut stream = response.bytes_stream();
         let mut hasher = Sha256::new();
-        let mut downloaded: u64 = 0;
+        let mut downloaded = start_offset;
 
+        // A resumed file must still be hashed over the bytes already on disk:
+        // the final checksum covers the complete artifact.
+        if start_offset > 0 {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let read = file.read(&mut buf).await.map_err(Error::Io)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buf[..read]);
+            }
+            if let Some(ref pb) = pb {
+                pb.set_position(start_offset);
+            }
+        }
+
+        let mut stream = response.bytes_stream();
         loop {
             let next = tokio::time::timeout(Duration::from_secs(120), stream.next())
                 .await
@@ -678,6 +889,7 @@ impl FileDownloader {
             let chunk = chunk?;
             downloaded += chunk.len() as u64;
             if downloaded > req.max_bytes {
+                remove_partial(partial);
                 return Err(Error::DownloadFailed(format!(
                     "download of {} exceeded the {} byte limit",
                     req.url, req.max_bytes
@@ -697,7 +909,7 @@ impl FileDownloader {
         drop(file);
 
         let actual_sha256 = hex::encode(hasher.finalize());
-        self.finish(req, tmp, actual_sha256, downloaded, total_size, pb)
+        self.finish_partial(req, partial, actual_sha256, downloaded, total_size, pb)
             .await
     }
 
@@ -789,39 +1001,7 @@ impl FileDownloader {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
 
-        if total_size > 0 && downloaded != total_size {
-            return Err(Error::DownloadFailed(format!(
-                "{}: truncated download (expected {} bytes, got {})",
-                req.label, total_size, downloaded
-            )));
-        }
-
-        match req.expected_sha256 {
-            // An empty expected hash means the metadata was malformed. Never
-            // silently accept the body in that case.
-            Some("") => {
-                return Err(Error::DownloadFailed(format!(
-                    "{}: empty expected sha256",
-                    req.label
-                )))
-            }
-            Some(expected) if expected != "no_check" => {
-                if actual_sha256 != expected {
-                    return Err(Error::ChecksumMismatch {
-                        path: req.url.to_string(),
-                        expected: expected.to_string(),
-                        actual: actual_sha256,
-                    });
-                }
-            }
-            // `Some("no_check")` is an explicit opt-out: the caller verifies
-            // the file itself (or intentionally accepts it), so do not warn.
-            Some(_) => {}
-            None => warn!(
-                "No checksum available for {} ({}); accepting download with sha256 {}",
-                req.label, req.url, actual_sha256
-            ),
-        }
+        Self::verify_download(req, &actual_sha256, downloaded, total_size)?;
 
         // NamedTempFile is 0600; network artifacts should be readable. Local
         // copies keep the private mode: widening a copied file's permissions
@@ -854,6 +1034,99 @@ impl FileDownloader {
 
         Ok(req.dest.to_path_buf())
     }
+
+    /// Verify, then atomically move the partial file into place.
+    async fn finish_partial(
+        &self,
+        req: &FileDownload<'_>,
+        partial: &Path,
+        actual_sha256: String,
+        downloaded: u64,
+        total_size: u64,
+        pb: Option<DownloadProgress>,
+    ) -> Result<PathBuf> {
+        if let Err(e) = Self::verify_download(req, &actual_sha256, downloaded, total_size) {
+            // Never let a bad partial file survive to poison a later resume.
+            remove_partial(partial);
+            return Err(e);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(partial, std::fs::Permissions::from_mode(0o644))
+                .map_err(Error::Io)?;
+        }
+
+        std::fs::rename(partial, req.dest).map_err(Error::Io)?;
+        let _ = std::fs::remove_file(partial_meta_path(partial));
+
+        if req.sync_to_disk {
+            let parent = req
+                .dest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(dir) = std::fs::File::open(&parent) {
+                    let _ = dir.sync_all();
+                }
+            })
+            .await;
+        }
+
+        if let Some(pb) = pb {
+            pb.finish();
+        }
+
+        Ok(req.dest.to_path_buf())
+    }
+
+    /// Reject truncated bodies and checksum mismatches.
+    fn verify_download(
+        req: &FileDownload<'_>,
+        actual_sha256: &str,
+        downloaded: u64,
+        total_size: u64,
+    ) -> Result<()> {
+        if total_size > 0 && downloaded != total_size {
+            return Err(Error::DownloadFailed(format!(
+                "{}: truncated download (expected {} bytes, got {})",
+                req.label, total_size, downloaded
+            )));
+        }
+
+        match req.expected_sha256 {
+            // An empty expected hash means the metadata was malformed. Never
+            // silently accept the body in that case.
+            Some("") => Err(Error::DownloadFailed(format!(
+                "{}: empty expected sha256",
+                req.label
+            ))),
+            Some(expected) if expected != "no_check" => {
+                if !actual_sha256.eq_ignore_ascii_case(expected) {
+                    Err(Error::ChecksumMismatch {
+                        path: req.url.to_string(),
+                        expected: expected.to_string(),
+                        actual: actual_sha256.to_string(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+            // `Some("no_check")` is an explicit opt-out: the caller verifies
+            // the file itself (or intentionally accepts it), so do not warn.
+            Some(_) => Ok(()),
+            None => {
+                warn!(
+                    "No checksum available for {} ({}); accepting download with sha256 {}",
+                    req.label, req.url, actual_sha256
+                );
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Specification for a bottle to download
@@ -861,6 +1134,9 @@ impl FileDownloader {
 pub struct BottleSpec {
     pub name: String,
     pub version: String,
+    /// Homebrew formula revision. Part of the download cache identity so two
+    /// rebuilds of the same version never collide.
+    pub revision: u32,
     pub platform: String,
     pub url: String,
     pub sha256: String,

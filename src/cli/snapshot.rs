@@ -6,7 +6,7 @@ use console::style;
 use std::io::{self, Read};
 use stout_bundle::{Snapshot, SnapshotManager};
 use stout_cask::InstalledCasks;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::{InstalledPackages, Paths, Tap, TapManager};
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -162,6 +162,11 @@ async fn run_create(args: CreateArgs) -> Result<()> {
         }
     }
 
+    // Add taps with their URLs and pin state, not just names.
+    for tap in TapManager::load(&paths)?.list() {
+        snapshot.add_tap(&tap.name, Some(&tap.url), tap.pinned);
+    }
+
     // Save snapshot
     let path = manager.save(&snapshot)?;
 
@@ -283,6 +288,57 @@ async fn run_show(args: ShowArgs) -> Result<()> {
         }
     }
 
+    // Taps
+    if !snapshot.taps.is_empty() {
+        crate::outln!("{} ({}):", style("Taps").bold(), snapshot.taps.len());
+        for tap in &snapshot.taps {
+            crate::outln!(
+                "  {} {}{}",
+                style("●").dim(),
+                tap.name,
+                tap.url
+                    .as_deref()
+                    .map(|url| format!(" ({url})"))
+                    .unwrap_or_default()
+            );
+        }
+        crate::outln!();
+    }
+
+    // App Store apps
+    if !snapshot.mas.is_empty() {
+        crate::outln!(
+            "{} ({}):",
+            style("Mac App Store").bold(),
+            snapshot.mas.len()
+        );
+        for app in &snapshot.mas {
+            crate::outln!("  {} {} ({})", style("●").dim(), app.name, app.id);
+        }
+        crate::outln!();
+    }
+
+    // Whalebrew tools
+    if !snapshot.whalebrew.is_empty() {
+        crate::outln!(
+            "{} ({}):",
+            style("Whalebrew").bold(),
+            snapshot.whalebrew.len()
+        );
+        for tool in &snapshot.whalebrew {
+            crate::outln!("  {} {}", style("●").dim(), tool.name);
+        }
+        crate::outln!();
+    }
+
+    // Editor extensions
+    if !snapshot.vscode.is_empty() {
+        crate::outln!("{} ({}):", style("VS Code").bold(), snapshot.vscode.len());
+        for extension in &snapshot.vscode {
+            crate::outln!("  {} {}", style("●").dim(), extension.name);
+        }
+    }
+
     Ok(())
 }
 
@@ -313,12 +369,30 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
         }
     }
 
-    if formulas_to_restore.is_empty() && casks_to_restore.is_empty() {
+    // Restore tap definitions before packages so tap-qualified names resolve.
+    let tap_manager = TapManager::load(&paths)?;
+    let mut taps_to_add: Vec<&stout_bundle::TapSnapshot> = Vec::new();
+    for tap in &snapshot.taps {
+        if tap_manager.get(&tap.name).is_none() {
+            taps_to_add.push(tap);
+        }
+    }
+
+    report_unrestorable(&snapshot);
+
+    if formulas_to_restore.is_empty() && casks_to_restore.is_empty() && taps_to_add.is_empty() {
         crate::outln!(
             "{} All packages in snapshot are already installed.",
             style("✓").green()
         );
         return Ok(());
+    }
+
+    if !taps_to_add.is_empty() {
+        crate::outln!("\n{}:", style("Taps to add").bold());
+        for tap in &taps_to_add {
+            crate::outln!("  {} {}", style("+").green(), tap.name);
+        }
     }
 
     // Show what would be installed
@@ -339,6 +413,27 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
     if args.dry_run {
         crate::outln!("\n{}", style("Dry run - no changes made.").yellow());
         return Ok(());
+    }
+
+    if !taps_to_add.is_empty() {
+        crate::outln!("\n{}...", style("Adding taps").cyan());
+        TapManager::update_async(&paths, |manager| {
+            for tap in &taps_to_add {
+                if manager.contains(&tap.name) {
+                    continue;
+                }
+                let url = tap
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| super::bundle::default_tap_url(&tap.name));
+                manager.add(Tap {
+                    name: tap.name.clone(),
+                    url,
+                    pinned: tap.pinned,
+                });
+            }
+        })
+        .await?;
     }
 
     // Actually restore by routing through the real install path.
@@ -374,6 +469,28 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
     );
 
     Ok(())
+}
+
+/// Tell the user about snapshot entries stout cannot recreate, instead of
+/// silently dropping them. Only mas/vscode/whalebrew are affected.
+fn report_unrestorable(snapshot: &Snapshot) {
+    let mut missing = Vec::new();
+    if !snapshot.mas.is_empty() {
+        missing.push(format!("{} App Store apps", snapshot.mas.len()));
+    }
+    if !snapshot.whalebrew.is_empty() {
+        missing.push(format!("{} Whalebrew tools", snapshot.whalebrew.len()));
+    }
+    if !snapshot.vscode.is_empty() {
+        missing.push(format!("{} VS Code extensions", snapshot.vscode.len()));
+    }
+    if !missing.is_empty() {
+        crate::outln!(
+            "\n{} Snapshot also records {}; stout does not install these.",
+            style("!").yellow(),
+            missing.join(", ")
+        );
+    }
 }
 
 async fn run_delete(args: DeleteArgs) -> Result<()> {

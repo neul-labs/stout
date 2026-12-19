@@ -261,6 +261,7 @@ fn test_bottle_spec_creation() {
     let spec = BottleSpec {
         name: "wget".to_string(),
         version: "1.24.5".to_string(),
+        revision: 0,
         platform: "arm64_sonoma".to_string(),
         url: "https://ghcr.io/v2/homebrew/core/wget/blobs/sha256:abc123".to_string(),
         sha256: "abc123def456".to_string(),
@@ -278,6 +279,7 @@ fn test_bottle_spec_clone() {
     let spec = BottleSpec {
         name: "curl".to_string(),
         version: "8.0.0".to_string(),
+        revision: 0,
         platform: "x86_64_linux".to_string(),
         url: "https://example.com/bottle.tar.gz".to_string(),
         sha256: "deadbeef".to_string(),
@@ -398,6 +400,245 @@ mod file_downloader {
         (format!("http://{addr}/artifact"), handle)
     }
 
+    struct ScriptedResponse {
+        status: u16,
+        body: Vec<u8>,
+        declared: Option<usize>,
+        headers: Vec<(String, String)>,
+    }
+
+    /// Serve scripted responses while recording each request's `Range` header.
+    async fn spawn_scripted_server(
+        responses: Vec<ScriptedResponse>,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&ranges);
+        let handle = tokio::spawn(async move {
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let read = socket.read(&mut buf).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..read]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&request);
+                let range = request
+                    .lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("range:"))
+                    .map(|line| line["range:".len()..].trim().to_string())
+                    .unwrap_or_default();
+                recorded.lock().unwrap().push(range);
+
+                let len = response.declared.unwrap_or(response.body.len());
+                let mut header = format!(
+                    "HTTP/1.1 {} OK\r\nContent-Length: {len}\r\n",
+                    response.status
+                );
+                for (name, value) in &response.headers {
+                    header.push_str(&format!("{name}: {value}\r\n"));
+                }
+                header.push_str("Connection: close\r\n\r\n");
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(&response.body).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+        (
+            format!("http://{addr}/artifact"),
+            handle,
+            Arc::clone(&ranges),
+        )
+    }
+
+    fn resp(status: u16, body: &[u8], declared: Option<usize>) -> ScriptedResponse {
+        ScriptedResponse {
+            status,
+            body: body.to_vec(),
+            declared,
+            headers: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_download_resumes_with_range() {
+        let data = b"0123456789abcdefghij".to_vec();
+        let half = 8;
+        let sha = sha256_bytes(&data);
+
+        let mut first = resp(200, &data[..half], Some(data.len()));
+        first.headers.push(("ETag".into(), "\"v1\"".into()));
+        let mut second = resp(206, &data[half..], Some(data.len() - half));
+        second.headers.push(("ETag".into(), "\"v1\"".into()));
+        second.headers.push((
+            "Content-Range".into(),
+            format!("bytes {half}-{}/{}", data.len() - 1, data.len()),
+        ));
+
+        let (url, server, ranges) = spawn_scripted_server(vec![first, second]).await;
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("artifact.bin");
+
+        FileDownloader::new()
+            .unwrap()
+            .download(FileDownload {
+                label: "test",
+                url: &url,
+                dest: &dest,
+                expected_sha256: Some(&sha),
+                max_bytes: 1024,
+                progress: None,
+                bearer_token: None,
+                sync_to_disk: true,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        let ranges = ranges.lock().unwrap().clone();
+        assert_eq!(ranges[0], "", "first attempt must not send Range");
+        assert_eq!(ranges[1], format!("bytes={half}-"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn range_request_that_gets_full_body_restarts_cleanly() {
+        let data = b"0123456789abcdefghij".to_vec();
+        let half = 8;
+        let sha = sha256_bytes(&data);
+
+        let first = resp(200, &data[..half], Some(data.len()));
+        // The server ignores the range and returns the whole artifact.
+        let second = resp(200, &data, None);
+
+        let (url, server, ranges) = spawn_scripted_server(vec![first, second]).await;
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("artifact.bin");
+
+        FileDownloader::new()
+            .unwrap()
+            .download(FileDownload {
+                label: "test",
+                url: &url,
+                dest: &dest,
+                expected_sha256: Some(&sha),
+                max_bytes: 1024,
+                progress: None,
+                bearer_token: None,
+                sync_to_disk: true,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        assert_eq!(ranges.lock().unwrap()[1], format!("bytes={half}-"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn changed_validator_restarts_from_zero() {
+        let data = b"0123456789abcdefghij".to_vec();
+        let half = 8;
+        let sha = sha256_bytes(&data);
+
+        let mut first = resp(200, &data[..half], Some(data.len()));
+        first.headers.push(("ETag".into(), "\"v1\"".into()));
+        // The resumed response says the artifact changed, then the retry gets
+        // the complete new body from byte zero.
+        let mut second = resp(206, &data[half..], Some(data.len() - half));
+        second.headers.push(("ETag".into(), "\"v2\"".into()));
+        second.headers.push((
+            "Content-Range".into(),
+            format!("bytes {half}-{}/{}", data.len() - 1, data.len()),
+        ));
+        let mut third = resp(200, &data, None);
+        third.headers.push(("ETag".into(), "\"v2\"".into()));
+
+        let (url, server, ranges) = spawn_scripted_server(vec![first, second, third]).await;
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("artifact.bin");
+
+        FileDownloader::new()
+            .unwrap()
+            .download(FileDownload {
+                label: "test",
+                url: &url,
+                dest: &dest,
+                expected_sha256: Some(&sha),
+                max_bytes: 1024,
+                progress: None,
+                bearer_token: None,
+                sync_to_disk: true,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), data);
+        let ranges = ranges.lock().unwrap().clone();
+        assert_eq!(
+            ranges,
+            vec!["".to_string(), format!("bytes={half}-"), "".to_string()]
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checksum_mismatch_clears_partial_state() {
+        let data = b"0123456789abcdefghij".to_vec();
+        let half = 8;
+
+        let first = resp(200, &data[..half], Some(data.len()));
+        let mut second = resp(206, &data[half..], Some(data.len() - half));
+        second.headers.push((
+            "Content-Range".into(),
+            format!("bytes {half}-{}/{}", data.len() - 1, data.len()),
+        ));
+
+        let (url, server, _ranges) = spawn_scripted_server(vec![first, second]).await;
+        let tmp = tempdir().unwrap();
+        let dest = tmp.path().join("artifact.bin");
+
+        let err = FileDownloader::new()
+            .unwrap()
+            .download(FileDownload {
+                label: "test",
+                url: &url,
+                dest: &dest,
+                expected_sha256: Some(&"0".repeat(64)),
+                max_bytes: 1024,
+                progress: None,
+                bearer_token: None,
+                sync_to_disk: true,
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, Error::ChecksumMismatch { .. }));
+        assert!(!dest.exists());
+        // No resume state may survive a checksum failure.
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(leftovers.is_empty(), "leftover files: {leftovers:?}");
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn downloads_and_verifies_a_file() {
         let data = b"cask artifact bytes";
@@ -467,7 +708,7 @@ mod file_downloader {
         let client = DownloadClient::new(cache, 1).unwrap();
 
         let path = client
-            .download_bottle("pkg", "1.0.0", "linux", &url, &sha, None)
+            .download_bottle("pkg", "1.0.0", 0, "linux", &url, &sha, None)
             .await
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), data);
@@ -475,10 +716,46 @@ mod file_downloader {
 
         // Second call must hit the cache and not open another connection.
         let cached = client
-            .download_bottle("pkg", "1.0.0", "linux", &url, &sha, None)
+            .download_bottle("pkg", "1.0.0", 0, "linux", &url, &sha, None)
             .await
             .unwrap();
         assert_eq!(cached, path);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bottle_download_keys_cache_by_revision() {
+        let data = b"revisioned bottle";
+        let sha = sha256_bytes(data);
+        let (url, server) =
+            spawn_server(vec![(200, data.to_vec(), None), (200, data.to_vec(), None)]).await;
+
+        let tmp = tempdir().unwrap();
+        let cache = DownloadCache::new(tmp.path());
+        let client = DownloadClient::new(cache, 1).unwrap();
+
+        let first = client
+            .download_bottle("pkg", "1.0.0", 0, "linux", &url, &sha, None)
+            .await
+            .unwrap();
+        let rebuilt = client
+            .download_bottle("pkg", "1.0.0", 1, "linux", &url, &sha, None)
+            .await
+            .unwrap();
+
+        // Same name/version/sha but different revision must not share a cache
+        // entry, so the rebuild is downloaded instead of reusing revision 0.
+        assert_ne!(first, rebuilt);
+        assert!(first
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains(".r0."));
+        assert!(rebuilt
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains(".r1."));
         server.await.unwrap();
     }
 
@@ -523,6 +800,7 @@ async fn bottle_download_rejects_missing_checksum() {
         .download_bottle(
             "wget",
             "1.0.0",
+            0,
             "x86_64_linux",
             "http://127.0.0.1:9/does-not-exist",
             "",
@@ -551,6 +829,7 @@ async fn zero_concurrency_client_still_downloads() {
     let spec = crate::client::BottleSpec {
         name: "jq".to_string(),
         version: "1.7".to_string(),
+        revision: 0,
         platform: "x86_64_linux".to_string(),
         url: format!("file://{}", source.display()),
         sha256: digest,
@@ -782,7 +1061,7 @@ async fn unverified_cache_entry_is_not_trusted() {
         .unwrap()
         .allow_unverified(true);
     let path = client
-        .download_bottle("jq", "1.7", "x86_64_linux", &url, "", None)
+        .download_bottle("jq", "1.7", 0, "x86_64_linux", &url, "", None)
         .await
         .unwrap();
 

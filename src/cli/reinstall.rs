@@ -7,8 +7,8 @@ use console::style;
 use std::sync::Arc;
 use stout_fetch::{DownloadCache, DownloadClient, ProgressReporter};
 use stout_index::Database;
-use stout_install::{extract_bottle_pending_checked, link_package, relocate_bottle, unlink_package};
-use stout_state::{version_string, InstalledPackages};
+use stout_install::{extract_bottle_pending_checked, relocate_bottle};
+use stout_state::{compare_package_versions, version_string, InstalledPackages};
 
 /// The state mutation owed for one package, applied in a single locked update
 /// after the (slow) download/build/link work has completed.
@@ -76,8 +76,18 @@ pub async fn run(args: Args) -> Result<()> {
         // Fetch formula, authenticating its JSON against the signed index hash.
         let formula = super::pipeline::fetch_indexed_formula(&db, &sync, name).await?;
 
-        // Warn if formula version differs from installed version
-        if formula.version != old_pkg.version && !old_pkg.is_head_install() {
+        // Warn if the index formula is newer than what is installed, honoring
+        // revision and version_scheme (a scheme bump is always newer).
+        if !old_pkg.is_head_install()
+            && compare_package_versions(
+                old_pkg.version_scheme,
+                &old_pkg.version,
+                old_pkg.revision,
+                formula.version_scheme,
+                &formula.version,
+                formula.revision,
+            ) == std::cmp::Ordering::Less
+        {
             crate::outln!(
                 "  {} Formula version {} differs from installed {} - will reinstall to newer version",
                 style("!").yellow(),
@@ -222,16 +232,18 @@ pub async fn run(args: Args) -> Result<()> {
             .unwrap_or(&formula.version)
             .to_string();
 
-        // Only after the new keg exists do we remove the old links. A failed
+        // Only after the new keg exists do we replace the old links. A failed
         // fetch/build above therefore leaves the package fully usable.
         if old_install_path.exists() {
-            crate::outln!("  {} Unlinking old version...", style("•").dim());
-            let _ = unlink_package(&old_install_path, &paths.prefix);
+            crate::outln!("  {} Relinking...", style("•").dim());
+        } else {
+            crate::outln!("  {} Linking...", style("•").dim());
         }
-
-        // Link new version — use overwrite since we own this package
-        crate::outln!("  {} Linking...", style("•").dim());
-        let result = match link_package(&install_path, &paths.prefix, true) {
+        let result = match super::pipeline::relink_package(
+            &old_install_path,
+            &install_path,
+            &paths.prefix,
+        ) {
             Ok(result) => result,
             Err(e) => {
                 // A version bump extracted into a new keg; remove it so a link
@@ -250,22 +262,7 @@ pub async fn run(args: Args) -> Result<()> {
                         }
                     }
                 }
-                // Restore the previous keg's links so a link failure does not
-                // leave the package completely unlinked.
-                if old_install_path.exists() {
-                    match link_package(&old_install_path, &paths.prefix, true) {
-                        Ok(_) => crate::errln!(
-                            "  {} Restored links for the previous version",
-                            style("!").yellow()
-                        ),
-                        Err(restore_err) => crate::errln!(
-                            "  {} Failed to restore previous links: {}",
-                            style("!").yellow(),
-                            restore_err
-                        ),
-                    }
-                }
-                return Err(e.into());
+                return Err(e);
             }
         };
         if !result.overwritten.is_empty() {
@@ -277,17 +274,15 @@ pub async fn run(args: Args) -> Result<()> {
         }
 
         // Write receipt
-        let runtime_deps = super::pipeline::runtime_dependencies(&db, &formula);
-
         let from_source = reinstall_as_head
             || args.build_from_source
             || formula.bottle_for_platform(&platform).is_none();
-        super::pipeline::write_install_receipt(
+        super::pipeline::record_install(
+            &db,
             &install_path,
             &formula,
             old_pkg.requested,
             from_source,
-            runtime_deps,
         )?;
 
         // Update installed state under the lock, storing the *bare* version with
@@ -320,6 +315,7 @@ pub async fn run(args: Args) -> Result<()> {
                     formula.revision,
                     old_pkg.requested,
                 );
+                state.set_version_scheme(name, formula.version_scheme);
                 // Store bottle SHA256 for future reinstall optimization
                 if let Some(sha) = bottle_sha256 {
                     if let Some(pkg) = state.packages.get_mut(name) {

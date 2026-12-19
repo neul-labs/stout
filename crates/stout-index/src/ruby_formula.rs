@@ -48,12 +48,14 @@ pub fn parse_ruby_formula(content: &str, tap: &str, name: &str) -> Result<Formul
     let homepage = extract_quoted(&top, "homepage");
     let license_val = extract_quoted(&top, "license");
     let revision = extract_revision(&top);
+    let version_scheme = extract_version_scheme(&top);
     let caveats = extract_caveats(content);
 
     Ok(Formula {
         name: name.to_string(),
         version,
         revision,
+        version_scheme,
         desc,
         homepage,
         license: license_val,
@@ -72,6 +74,26 @@ pub fn parse_ruby_formula(content: &str, tap: &str, name: &str) -> Result<Formul
 /// Extract revision number (defaults to 0).
 fn extract_revision(content: &str) -> u32 {
     let pattern = "revision ";
+    content
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                return None;
+            }
+            if let Some(pos) = trimmed.find(pattern) {
+                let after = trimmed[pos + pattern.len()..].trim();
+                after.split_whitespace().next().and_then(|n| n.parse().ok())
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+}
+
+/// Extract the `version_scheme` stanza (defaults to 0).
+fn extract_version_scheme(content: &str) -> u32 {
+    let pattern = "version_scheme ";
     content
         .lines()
         .find_map(|line| {
@@ -643,6 +665,17 @@ end
         assert!(bottles.contains_key("arm64_sequoia"));
         assert!(bottles.contains_key("arm64_sonoma"));
         assert!(bottles.contains_key("arm64_linux"));
+    }
+
+    #[test]
+    fn test_extract_version_scheme() {
+        assert_eq!(extract_version_scheme("version_scheme 1"), 1);
+        assert_eq!(extract_version_scheme("  version_scheme 2 "), 2);
+        assert_eq!(extract_version_scheme("# version_scheme 3"), 0);
+        assert_eq!(
+            extract_version_scheme(r#"url "https://example.com/pkg-1.0.tar.gz""#),
+            0
+        );
     }
 
     #[test]

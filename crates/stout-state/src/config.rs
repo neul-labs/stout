@@ -45,13 +45,15 @@ pub struct InstallConfig {
 pub struct SecurityConfig {
     /// Require valid Ed25519 signatures on index updates.
     ///
-    /// Defaults to `false` until the upstream index server publishes signed
-    /// manifests; flip this (and `allow_unsigned`) once it does.
+    /// Defaults to `true`. Verification never depends on the build profile;
+    /// it can only be disabled explicitly through this setting or the
+    /// `STOUT_ALLOW_UNSIGNED=1` development escape hatch.
     #[serde(default = "default_require_signature")]
     pub require_signature: bool,
     /// Allow unsigned indexes (for development/testing).
     ///
-    /// Defaults to `true` for the same reason as `require_signature`.
+    /// This also permits non-HTTPS index URLs, so it must stay off outside
+    /// development. Defaults to `false`.
     #[serde(default = "default_allow_unsigned")]
     pub allow_unsigned: bool,
     /// Maximum age of signature in seconds before rejecting
@@ -94,13 +96,28 @@ fn default_parallel() -> u32 {
 }
 
 fn default_require_signature() -> bool {
-    // TODO: Enable signature requirement once index server implements signing
-    false
+    true
 }
 
 fn default_allow_unsigned() -> bool {
-    // TODO: Set to false once index server implements signing
-    true
+    false
+}
+
+/// Whether the explicit development escape hatch is enabled.
+///
+/// `STOUT_ALLOW_UNSIGNED=1` (or `true`/`yes`/`on`) forces unsigned index mode,
+/// overriding the configuration file. It is intentionally spelled out rather
+/// than inferred from the build profile so a shipped debug binary stays
+/// secure.
+fn allow_unsigned_from_env() -> bool {
+    std::env::var("STOUT_ALLOW_UNSIGNED")
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
 }
 
 fn default_max_signature_age() -> u64 {
@@ -136,14 +153,23 @@ impl Default for SecurityConfig {
 }
 
 impl SecurityConfig {
-    /// Convert to stout-index SecurityPolicy
+    /// Convert to stout-index SecurityPolicy.
+    ///
+    /// `STOUT_ALLOW_UNSIGNED=1` is an explicit development escape hatch that
+    /// forces permissive mode regardless of the configuration file. Signatures
+    /// are never disabled implicitly (for example by a debug build).
     pub fn to_security_policy(&self) -> stout_index::SecurityPolicy {
-        stout_index::SecurityPolicy {
+        let mut policy = stout_index::SecurityPolicy {
             require_signature: self.require_signature,
             max_signature_age: self.max_signature_age,
             additional_keys: self.additional_trusted_keys.clone(),
             allow_unsigned: self.allow_unsigned,
+        };
+        if allow_unsigned_from_env() {
+            policy.require_signature = false;
+            policy.allow_unsigned = true;
         }
+        policy
     }
 }
 

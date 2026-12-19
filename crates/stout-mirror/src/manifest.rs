@@ -196,6 +196,9 @@ pub struct PackageInfo {
     pub version: String,
     #[serde(default)]
     pub revision: u32,
+    /// Homebrew version scheme used to order versions across renumbering.
+    #[serde(default)]
+    pub version_scheme: u32,
     pub json_path: String,
     #[serde(default)]
     pub bottles: HashMap<String, BottleInfo>,
@@ -243,6 +246,7 @@ mod tests {
     fn pkg(version: &str) -> PackageInfo {
         PackageInfo {
             version: version.to_string(),
+            version_scheme: 0,
             revision: 0,
             json_path: "formulas/data/j/jq.json.zst".to_string(),
             bottles: HashMap::new(),

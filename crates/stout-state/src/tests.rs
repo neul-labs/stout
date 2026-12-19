@@ -66,6 +66,17 @@ fn test_config_load_nonexistent_returns_default() {
 }
 
 #[test]
+fn test_config_security_defaults_require_signatures() {
+    let config = Config::default();
+    assert!(config.security.require_signature);
+    assert!(!config.security.allow_unsigned);
+
+    let policy = config.security.to_security_policy();
+    assert!(policy.require_signature);
+    assert!(!policy.allow_unsigned);
+}
+
+#[test]
 fn test_config_serialization() {
     let config = Config::default();
     let toml_str = toml::to_string_pretty(&config).unwrap();

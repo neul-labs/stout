@@ -29,6 +29,9 @@ pub struct InstalledPackage {
     /// SHA256 of the installed bottle (for reinstall optimization)
     #[serde(default)]
     pub bottle_sha256: Option<String>,
+    /// Homebrew version scheme the installed version was published under.
+    #[serde(default)]
+    pub version_scheme: u32,
 }
 
 fn default_installed_by() -> String {
@@ -208,6 +211,7 @@ impl InstalledPackages {
             let head_sha = existing.as_ref().and_then(|p| p.head_sha.clone());
             let is_head = existing.as_ref().map(|p| p.is_head).unwrap_or(false);
             let bottle_sha256 = existing.as_ref().and_then(|p| p.bottle_sha256.clone());
+            let version_scheme = existing.as_ref().map(|p| p.version_scheme).unwrap_or(0);
 
             // HEAD kegs are named `HEAD-<sha>` (or a plain version); keep the
             // recorded HEAD version rather than splitting it as a release.
@@ -229,6 +233,7 @@ impl InstalledPackages {
                     head_sha,
                     is_head,
                     bottle_sha256,
+                    version_scheme,
                 },
             );
         }
@@ -390,6 +395,13 @@ impl InstalledPackages {
         }
     }
 
+    /// Record the Homebrew version scheme associated with the installed version.
+    pub fn set_version_scheme(&mut self, name: &str, version_scheme: u32) {
+        if let Some(pkg) = self.packages.get_mut(name) {
+            pkg.version_scheme = version_scheme;
+        }
+    }
+
     /// Add or update a package with full metadata (used by import/sync)
     #[allow(clippy::too_many_arguments)]
     pub fn add_imported(
@@ -402,8 +414,13 @@ impl InstalledPackages {
         installed_at: &str,
         dependencies: Vec<String>,
     ) {
-        // Preserve pinned status if updating existing package
-        let pinned = self.packages.get(name).map(|p| p.pinned).unwrap_or(false);
+        // Preserve pinned status and version scheme if updating an existing
+        // package. Callers that know the new scheme set it explicitly.
+        let (pinned, version_scheme) = self
+            .packages
+            .get(name)
+            .map(|p| (p.pinned, p.version_scheme))
+            .unwrap_or((false, 0));
         self.packages.insert(
             name.to_string(),
             InstalledPackage {
@@ -417,6 +434,7 @@ impl InstalledPackages {
                 head_sha: None,
                 is_head: version.starts_with("HEAD"),
                 bottle_sha256: None,
+                version_scheme,
             },
         );
     }
@@ -446,6 +464,7 @@ impl InstalledPackages {
                 head_sha: Some(full_sha.to_string()),
                 is_head: true,
                 bottle_sha256: None,
+                version_scheme: 0,
             },
         );
     }

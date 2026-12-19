@@ -37,20 +37,21 @@ HTTP URLs are automatically upgraded to HTTPS.
 
 ## Index Integrity
 
-### Ed25519 Signatures (opt-in)
+### Ed25519 Signatures
 
-Stout can verify Ed25519-signed index manifests:
+Stout verifies Ed25519-signed index manifests:
 
 - The verifier and embedded public key ship with Stout
-- Signatures are checked when `require_signature = true`
+- Signatures are required by default (`require_signature = true`), in every
+  build profile including debug builds
 - Signed manifests are rejected if they are older than `max_signature_age`
 
-!!! warning "Not enforced by default"
-    The public index does not publish signed manifests yet, so the default
-    configuration (`require_signature = false`, `allow_unsigned = true`)
-    accepts unsigned indexes. In this mode, index integrity relies on HTTPS
-    and the SHA-256 checksums in the manifest. Enable signatures once your
-    index publishes them.
+!!! warning "Unsigned indexes are an explicit opt-in"
+    If your index does not publish signed manifests yet, unsigned mode must be
+    enabled explicitly with `allow_unsigned = true` or by setting
+    `STOUT_ALLOW_UNSIGNED=1`. Stout warns loudly on every run while this mode is
+    active, because index metadata (including bottle URLs and checksums) is then
+    unauthenticated. Never use it for production installs.
 
 ### Signature Verification
 
@@ -153,11 +154,12 @@ allow_unsigned = false
 max_signature_age = 604800
 ```
 
-!!! note "Signatures are currently opt-in"
-    The defaults are `require_signature = false` and `allow_unsigned = true`
-    because the public index is not signed yet. Set both to the strict values
-    above once your index publishes signed manifests. Until then, integrity is
-    protected by HTTPS and SHA-256 checksums.
+!!! note "Strict by default"
+    The defaults are `require_signature = true` and `allow_unsigned = false`.
+    To use an index that does not publish signed manifests, opt in explicitly
+    with `allow_unsigned = true` or `STOUT_ALLOW_UNSIGNED=1`; Stout will warn
+    on every run. This also permits non-HTTPS index URLs, so keep it off outside
+    development.
 
 ---
 

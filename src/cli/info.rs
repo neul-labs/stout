@@ -44,6 +44,7 @@ pub async fn run(args: Args) -> Result<()> {
                 name: formula.name.clone(),
                 version: formula.version.clone(),
                 revision: formula.revision,
+                version_scheme: formula.version_scheme,
                 desc: formula.desc.clone(),
                 homepage: formula.homepage.clone(),
                 license: formula.license.clone(),

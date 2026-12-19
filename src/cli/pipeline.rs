@@ -5,10 +5,10 @@ use std::path::Path;
 use stout_fetch::BottleSpec;
 use stout_index::{Database, Formula, IndexSync};
 use stout_install::{
-    write_receipt, BuildConfig, BuildResult, HeadBuildConfig, HeadBuildResult, HeadBuilder,
-    InstallReceipt, RuntimeDependency, SourceBuilder,
+    link_package, unlink_package, write_receipt, BuildConfig, BuildResult, HeadBuildConfig,
+    HeadBuildResult, HeadBuilder, InstallReceipt, LinkResult, RuntimeDependency, SourceBuilder,
 };
-use stout_state::Paths;
+use stout_state::{Config, Paths};
 
 /// Compiler/job settings for source and HEAD builds.
 #[derive(Default, Clone)]
@@ -37,6 +37,79 @@ pub fn runtime_dependencies(db: &Database, formula: &Formula) -> Vec<RuntimeDepe
                 })
         })
         .collect()
+}
+
+/// Write the install receipt for `formula`, resolving its runtime dependency
+/// versions against the index first.
+///
+/// All install/upgrade/reinstall phases use this so receipt contents and error
+/// handling cannot drift between commands.
+pub fn record_install(
+    db: &Database,
+    install_path: &Path,
+    formula: &Formula,
+    requested: bool,
+    from_source: bool,
+) -> Result<()> {
+    let runtime_deps = runtime_dependencies(db, formula);
+    write_install_receipt(install_path, formula, requested, from_source, runtime_deps)
+}
+
+/// Replace the links of `old_install` with those of `new_install`.
+///
+/// The old version is unlinked only after the new keg exists. If linking the
+/// new keg fails, the old links are restored so the package is not left
+/// partially unlinked. Callers still own the new keg: a failure should drop or
+/// remove it.
+pub fn relink_package(old_install: &Path, new_install: &Path, prefix: &Path) -> Result<LinkResult> {
+    if old_install.exists() {
+        unlink_package(old_install, prefix)
+            .with_context(|| format!("unlink old version {}", old_install.display()))?;
+    }
+
+    match link_package(new_install, prefix, true) {
+        Ok(result) => Ok(result),
+        Err(e) => {
+            if old_install.exists() {
+                if let Err(restore) = link_package(old_install, prefix, true) {
+                    tracing::warn!(
+                        "Failed to restore links for {}: {}",
+                        old_install.display(),
+                        restore
+                    );
+                }
+            }
+            Err(e).with_context(|| format!("link new version {}", new_install.display()))
+        }
+    }
+}
+
+/// Refresh the index, reopen it, and re-fetch `name` bound to the fresh signed
+/// hash. Used by install and upgrade after detecting stale formula JSON.
+pub async fn refresh_and_refetch_formula(
+    name: &str,
+    config: &Config,
+    paths: &Paths,
+    sync: &IndexSync,
+) -> Result<(Database, Formula)> {
+    super::mirror_bundle::refresh_index(config, paths)
+        .await
+        .context("Auto-update failed. Try running 'stout update' manually.")?;
+    refetch_indexed_formula(name, paths, sync).await
+}
+
+/// Reopen the (possibly replaced) index and re-fetch `name` bound to the fresh
+/// signed hash.
+pub async fn refetch_indexed_formula(
+    name: &str,
+    paths: &Paths,
+    sync: &IndexSync,
+) -> Result<(Database, Formula)> {
+    let db = Database::open(paths.index_db()).context("Failed to re-open index after update")?;
+    let formula = fetch_indexed_formula(&db, sync, name)
+        .await
+        .with_context(|| format!("Failed to re-fetch formula {name}"))?;
+    Ok((db, formula))
 }
 
 /// Fetch a formula and authenticate its JSON against the hash recorded in the
@@ -106,7 +179,8 @@ pub fn bottle_spec(
 ) -> Option<BottleSpec> {
     let spec = |url: String, sha256: String| BottleSpec {
         name: name.to_string(),
-        version: version.to_string(),
+        version: stout_state::bare_version(version).to_string(),
+        revision: formula.revision,
         platform: platform.to_string(),
         url,
         sha256,
@@ -259,5 +333,27 @@ end
         let formula = stout_index::parse_ruby_formula(src, "user/tap", "foo").unwrap();
         assert!(formula.bottles.contains_key("arm64_sonoma"));
         assert!(bottle_spec(&formula, "foo", "1.2.3", "arm64_sonoma").is_none());
+    }
+
+    #[test]
+    fn bottle_spec_carries_revision_and_normalizes_the_version() {
+        let src = r#"
+class Foo < Formula
+  url "https://example.com/foo-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  version "1.2.3"
+  revision 2
+  bottle do
+    sha256 cellar: :any, arm64_sonoma: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    url "https://example.com/foo-1.2.3.arm64_sonoma.bottle.tar.gz"
+  end
+end
+"#;
+        let formula = stout_index::parse_ruby_formula(src, "user/tap", "foo").unwrap();
+        // The caller may pass an already-suffixed version; the cache keys the
+        // revision separately, so the spec must carry the bare version.
+        let spec = bottle_spec(&formula, "foo", "1.2.3_2", "arm64_sonoma").unwrap();
+        assert_eq!(spec.version, "1.2.3");
+        assert_eq!(spec.revision, 2);
     }
 }

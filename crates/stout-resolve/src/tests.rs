@@ -176,6 +176,7 @@ fn make_formula_info(name: &str, version: &str) -> FormulaInfo {
         name: name.to_string(),
         version: version.to_string(),
         revision: 0,
+        version_scheme: 0,
         desc: None,
         homepage: None,
         license: None,

@@ -9,6 +9,10 @@ pub struct FormulaInfo {
     pub name: String,
     pub version: String,
     pub revision: u32,
+    /// Homebrew version scheme. A higher scheme is always newer than a lower
+    /// one, even if its version string sorts earlier.
+    #[serde(default)]
+    pub version_scheme: u32,
     pub desc: Option<String>,
     pub homepage: Option<String>,
     pub license: Option<String>,
@@ -25,6 +29,9 @@ pub struct Formula {
     pub name: String,
     pub version: String,
     pub revision: u32,
+    /// Homebrew version scheme (see [`FormulaInfo::version_scheme`]).
+    #[serde(default)]
+    pub version_scheme: u32,
     pub desc: Option<String>,
     pub homepage: Option<String>,
     pub license: Option<String>,
@@ -256,6 +263,8 @@ pub struct HomebrewFormula {
     pub homepage: Option<String>,
     pub license: Option<String>,
     pub revision: u32,
+    #[serde(default)]
+    pub version_scheme: u32,
     pub versions: HomebrewVersions,
     #[serde(default)]
     pub urls: HomebrewUrls,
@@ -363,6 +372,7 @@ impl From<HomebrewFormula> for Formula {
             name: hb.name,
             version,
             revision: hb.revision,
+            version_scheme: hb.version_scheme,
             desc: hb.desc,
             homepage: hb.homepage,
             license: hb.license,

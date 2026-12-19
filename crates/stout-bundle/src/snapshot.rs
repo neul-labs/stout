@@ -36,9 +36,86 @@ pub struct Snapshot {
     #[serde(default)]
     pub pinned: Vec<String>,
 
-    /// Active taps
+    /// Active taps, including their URLs.
     #[serde(default)]
-    pub taps: Vec<String>,
+    pub taps: Vec<TapSnapshot>,
+
+    /// App Store apps (`mas` entries).
+    #[serde(default)]
+    pub mas: Vec<MasSnapshot>,
+
+    /// Whalebrew container tools.
+    #[serde(default)]
+    pub whalebrew: Vec<WhalebrewSnapshot>,
+
+    /// Editor extensions (`vscode` entries).
+    #[serde(default)]
+    pub vscode: Vec<VscodeSnapshot>,
+}
+
+/// Tap in a snapshot.
+///
+/// Older snapshots stored only the tap name as a string; deserialization still
+/// accepts that form, while new snapshots record the URL and pin state too.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TapSnapshot {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+}
+
+impl<'de> Deserialize<'de> for TapSnapshot {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Name(String),
+            Entry {
+                name: String,
+                #[serde(default)]
+                url: Option<String>,
+                #[serde(default)]
+                pinned: bool,
+            },
+        }
+
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Name(name) => TapSnapshot {
+                name,
+                url: None,
+                pinned: false,
+            },
+            Repr::Entry { name, url, pinned } => TapSnapshot { name, url, pinned },
+        })
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// App Store app in a snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MasSnapshot {
+    pub name: String,
+    pub id: u64,
+}
+
+/// Whalebrew tool in a snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhalebrewSnapshot {
+    pub name: String,
+}
+
+/// Editor extension in a snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VscodeSnapshot {
+    pub name: String,
 }
 
 /// Formula in a snapshot
@@ -73,6 +150,18 @@ impl Snapshot {
         for cask in &self.casks {
             validate_restore_name("cask", &cask.token, false)?;
         }
+        for tap in &self.taps {
+            validate_restore_name("tap", &tap.name, true)?;
+        }
+        for app in &self.mas {
+            validate_restore_name("mas app", &app.name, false)?;
+        }
+        for tool in &self.whalebrew {
+            validate_restore_name("whalebrew tool", &tool.name, true)?;
+        }
+        for extension in &self.vscode {
+            validate_restore_name("vscode extension", &extension.name, true)?;
+        }
         Ok(())
     }
 
@@ -87,6 +176,9 @@ impl Snapshot {
             casks: Vec::new(),
             pinned: Vec::new(),
             taps: Vec::new(),
+            mas: Vec::new(),
+            whalebrew: Vec::new(),
+            vscode: Vec::new(),
         }
     }
 
@@ -105,6 +197,37 @@ impl Snapshot {
         self.casks.push(CaskSnapshot {
             token: token.to_string(),
             version: version.to_string(),
+        });
+    }
+
+    /// Add a tap, including its URL and pin state.
+    pub fn add_tap(&mut self, name: &str, url: Option<&str>, pinned: bool) {
+        self.taps.push(TapSnapshot {
+            name: name.to_string(),
+            url: url.map(str::to_string),
+            pinned,
+        });
+    }
+
+    /// Add an App Store app.
+    pub fn add_mas(&mut self, name: &str, id: u64) {
+        self.mas.push(MasSnapshot {
+            name: name.to_string(),
+            id,
+        });
+    }
+
+    /// Add a Whalebrew tool.
+    pub fn add_whalebrew(&mut self, name: &str) {
+        self.whalebrew.push(WhalebrewSnapshot {
+            name: name.to_string(),
+        });
+    }
+
+    /// Add an editor extension.
+    pub fn add_vscode(&mut self, name: &str) {
+        self.vscode.push(VscodeSnapshot {
+            name: name.to_string(),
         });
     }
 
@@ -320,6 +443,60 @@ mod tests {
         assert_eq!(snapshot.formula_count(), 2);
         assert_eq!(snapshot.cask_count(), 1);
         assert_eq!(snapshot.requested_formulas(), vec!["jq"]);
+    }
+
+    #[test]
+    fn legacy_taps_as_strings_still_deserialize() {
+        let snapshot: Snapshot = serde_json::from_str(
+            r#"{
+                "name": "old",
+                "created_at": "2024-01-01T00:00:00Z",
+                "stout_version": "0.3.0",
+                "taps": ["user/tap"]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(snapshot.taps.len(), 1);
+        assert_eq!(snapshot.taps[0].name, "user/tap");
+        assert_eq!(snapshot.taps[0].url, None);
+        assert!(!snapshot.taps[0].pinned);
+    }
+
+    #[test]
+    fn extended_state_roundtrips() {
+        let dir = tempdir().unwrap();
+        let manager = SnapshotManager::new(dir.path());
+
+        let mut snapshot = Snapshot::new("full", None);
+        snapshot.add_formula("jq", "1.7.1", 0, true);
+        snapshot.add_cask("firefox", "130.0");
+        snapshot.add_tap("user/tap", Some("https://example.com/tap"), true);
+        snapshot.add_mas("Xcode", 497799835);
+        snapshot.add_whalebrew("whalebrew/wget");
+        snapshot.add_vscode("ms-python.python");
+
+        manager.save(&snapshot).unwrap();
+        let loaded = manager.load("full").unwrap();
+
+        assert_eq!(loaded.taps[0].name, "user/tap");
+        assert_eq!(
+            loaded.taps[0].url.as_deref(),
+            Some("https://example.com/tap")
+        );
+        assert!(loaded.taps[0].pinned);
+        assert_eq!(loaded.mas[0].id, 497799835);
+        assert_eq!(loaded.whalebrew[0].name, "whalebrew/wget");
+        assert_eq!(loaded.vscode[0].name, "ms-python.python");
+    }
+
+    #[test]
+    fn flag_like_unmanaged_entries_are_rejected() {
+        let mut snapshot = Snapshot::new("evil", None);
+        snapshot.add_mas("--force", 1);
+        assert!(matches!(
+            snapshot.validate(),
+            Err(Error::InvalidSnapshotPackage(_))
+        ));
     }
 
     #[test]

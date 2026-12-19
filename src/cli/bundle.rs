@@ -154,7 +154,7 @@ fn parse_brewfile(path: &Path, trust: bool) -> Result<Brewfile> {
 }
 
 /// Derive a Homebrew-style raw base URL for a `user/repo` tap name.
-fn default_tap_url(name: &str) -> String {
+pub(crate) fn default_tap_url(name: &str) -> String {
     match name.split_once('/') {
         Some((user, repo)) => format!(
             "https://raw.githubusercontent.com/{}/homebrew-{}/main",

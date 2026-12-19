@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 use stout_audit::compare_versions;
 use stout_cask::InstalledCasks;
 use stout_index::{Database, IndexSync};
-use stout_state::{version_string, InstalledPackages};
+use stout_state::{compare_package_versions, version_string, InstalledPackages};
 
 use crate::cli::util::get_remote_head_sha;
 
@@ -24,6 +24,10 @@ pub struct FormulaUpdate {
     /// being pulled in as a dependency.
     #[serde(skip)]
     pub requested: bool,
+    /// Version scheme of the index version, recorded when the upgrade is
+    /// applied so the next comparison does not report it as outdated.
+    #[serde(skip)]
+    pub version_scheme: u32,
 }
 
 /// An installed cask with a newer version in the index.
@@ -72,16 +76,27 @@ pub fn formula_updates(
         };
 
         // Compare effective versions (bare version + `_N` revision) so a
-        // rebuild of the same base version is detected too.
+        // rebuild of the same base version is detected too. The version scheme
+        // takes precedence: a bumped scheme is newer no matter how the version
+        // strings order.
         let installed_version = version_string(&pkg.version, pkg.revision);
         let current_version = version_string(&info.version, info.revision);
-        if compare_versions(&installed_version, &current_version) == Ordering::Less {
+        if compare_package_versions(
+            pkg.version_scheme,
+            &pkg.version,
+            pkg.revision,
+            info.version_scheme,
+            &info.version,
+            info.revision,
+        ) == Ordering::Less
+        {
             updates.push(FormulaUpdate {
                 name: name.clone(),
                 installed_version,
                 current_version,
                 pinned: pkg.pinned,
                 requested: pkg.requested,
+                version_scheme: info.version_scheme,
             });
         }
     }

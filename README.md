@@ -377,8 +377,8 @@ parallel_downloads = 4
 parallel_installs = 4
 
 [security]
-require_signature = false
-allow_unsigned = true
+require_signature = true
+allow_unsigned = false
 max_signature_age = 604800
 additional_trusted_keys = []
 
