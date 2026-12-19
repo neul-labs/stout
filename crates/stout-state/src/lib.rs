@@ -45,18 +45,21 @@ pub use caskroom::{
     write_install_metadata, InstalledBrewCask,
 };
 pub use cellar::{
-    count_cellar_packages, parse_brew_receipt, scan_cellar, scan_cellar_package, timestamp_to_iso,
-    BrewReceipt, BrewRuntimeDep, CellarPackage,
+    count_cellar_packages, parse_brew_receipt, scan_cellar, scan_cellar_detailed,
+    scan_cellar_package, timestamp_to_iso, BrewReceipt, BrewRuntimeDep, CellarPackage,
 };
 pub use config::{unknown_keys, Config, SyncConfig};
 pub use error::{Error, Result};
 pub use history::{HistoryAction, HistoryEntry, PackageHistory};
 pub use installed::{InstalledPackage, InstalledPackages};
 pub use io::{
-    sync_dir, write_atomic, write_atomic_unsynced, StateLock, DEFAULT_LOCK_TIMEOUT, STALE_LOCK_AGE,
+    sync_dir, write_atomic, write_atomic_private, write_atomic_unsynced, StateLock,
+    DEFAULT_LOCK_TIMEOUT, STALE_LOCK_AGE,
 };
 pub use lockfile::{LockedPackage, Lockfile};
 pub use paths::{detect_homebrew_prefix, is_safe_component, Paths};
 pub use tap::{Tap, TapManager};
 pub use time::{now_rfc3339, now_timestamp, now_unix_secs, rfc3339_from_unix};
-pub use version::{bare_version, compare_versions, split_version_revision, version_string};
+pub use version::{
+    bare_version, compare_bare_versions, compare_versions, split_version_revision, version_string,
+};

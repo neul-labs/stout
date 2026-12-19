@@ -74,7 +74,7 @@ impl TapManager {
     /// Write the taps without acquiring the lock (the caller must hold it).
     fn save_unlocked(&self, paths: &Paths) -> Result<()> {
         let contents = toml::to_string_pretty(self)?;
-        crate::io::write_atomic(Self::state_file(paths), contents)
+        crate::io::write_atomic_private(Self::state_file(paths), contents)
     }
 
     /// Load the taps while holding the state lock, returning the guard
@@ -92,7 +92,8 @@ impl TapManager {
     ///
     /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
     /// for the same paths.
-    pub fn save_locked(&self, paths: &Paths, _lock: &crate::io::StateLock) -> Result<()> {
+    pub fn save_locked(&self, paths: &Paths, lock: &crate::io::StateLock) -> Result<()> {
+        lock.ensure_guards(Self::state_file(paths))?;
         self.save_unlocked(paths)
     }
 

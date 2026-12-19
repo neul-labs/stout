@@ -104,7 +104,8 @@ impl PackageHistory {
     ///
     /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
     /// for the same paths.
-    pub fn save_locked(&self, paths: &Paths, _lock: &crate::io::StateLock) -> Result<()> {
+    pub fn save_locked(&self, paths: &Paths, lock: &crate::io::StateLock) -> Result<()> {
+        lock.ensure_guards(paths.history_file())?;
         self.save_unlocked(paths)
     }
 

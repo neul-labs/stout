@@ -558,22 +558,25 @@ pub async fn uninstall_cask(
 
     forget_receipts(&installed.pkg_receipts, &directives.pkgutil, &mut report);
 
+    // Remove the Caskroom entry (including our metadata) *before* the state
+    // update: the Caskroom is the source of truth, so if this fails we must
+    // abort while the cask is still recorded as installed rather than report
+    // success and leave the entry to be resurrected by the next `load`.
+    //
+    // A failure of the state update afterwards is self-healing: the Caskroom
+    // entry is gone, so reconcile-on-load drops the stale cache entry instead
+    // of reviving it.
+    stout_state::caskroom::unregister_cask_from_caskroom(&paths.prefix, &key, &installed.version)
+        .map_err(|e| {
+        Error::UninstallFailed(format!("failed to remove {} from the Caskroom: {}", key, e))
+    })?;
+
     // Remove from state under the lock, re-reading first so concurrent cask
     // state changes are preserved.
     InstalledCasks::update_async(paths, |state| {
         state.remove(&key);
     })
     .await?;
-
-    // Remove the Caskroom entry (including our metadata) only after the state
-    // update succeeds, so a failure cannot orphan the install record.
-    if let Err(e) = stout_state::caskroom::unregister_cask_from_caskroom(
-        &paths.prefix,
-        &key,
-        &installed.version,
-    ) {
-        tracing::debug!("Failed to unregister {} from Caskroom: {}", key, e);
-    }
 
     if zap {
         debug!(
@@ -1048,6 +1051,42 @@ mod tests {
             "Caskroom entry should be removed"
         );
         assert!(!InstalledCasks::load(&paths).unwrap().is_installed(token));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn uninstall_fails_when_the_caskroom_entry_cannot_be_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = stout_state::Paths::new(tmp.path().join("stout"), tmp.path().join("prefix"));
+        let token = "stout-test-locked";
+
+        let token_dir = stout_state::caskroom::caskroom_path(&paths.prefix).join(token);
+        std::fs::create_dir_all(token_dir.join("1.0")).unwrap();
+        std::fs::create_dir_all(paths.prefix.join("bin")).unwrap();
+        let binary = paths.prefix.join("bin").join(token);
+        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
+
+        // A cask is only "installed" while its Caskroom entry exists, so make
+        // that entry impossible to remove.
+        std::fs::set_permissions(&token_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let mut definition = cask(vec![artifact("binary", token)]);
+        definition.token = token.to_string();
+
+        let err = uninstall_cask(token, &paths, false, Some(&definition))
+            .await
+            .expect_err("a failed Caskroom removal must not report success");
+        assert!(
+            err.to_string().contains("Caskroom"),
+            "unexpected error: {err}"
+        );
+
+        // The failure must not have been recorded as a successful uninstall:
+        // the cask is still installed, so it can be retried.
+        std::fs::set_permissions(&token_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(InstalledCasks::load(&paths).unwrap().is_installed(token));
     }
 
     #[cfg(target_os = "macos")]

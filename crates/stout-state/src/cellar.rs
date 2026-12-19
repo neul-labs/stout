@@ -100,15 +100,34 @@ pub fn parse_brew_receipt(path: &Path) -> Result<BrewReceipt> {
     })
 }
 
+/// Result of a Cellar scan.
+#[derive(Debug, Default)]
+pub struct CellarScan {
+    /// Packages that were read successfully.
+    pub packages: Vec<CellarPackage>,
+    /// Package directory names that exist but could not be scanned.
+    ///
+    /// A caller that reconciles state against the Cellar must keep these
+    /// entries: failing to read a keg is not evidence that it is gone.
+    pub unreadable: Vec<String>,
+}
+
 /// Scan the Cellar directory and return all discovered packages.
 ///
 /// For each package, selects the linked version (if any) or the latest version.
 pub fn scan_cellar(cellar: &Path) -> Result<Vec<CellarPackage>> {
+    Ok(scan_cellar_detailed(cellar)?.packages)
+}
+
+/// Like [`scan_cellar`], but also reports package directories that could not
+/// be read instead of silently omitting them.
+pub fn scan_cellar_detailed(cellar: &Path) -> Result<CellarScan> {
     if !cellar.exists() {
-        return Ok(Vec::new());
+        return Ok(CellarScan::default());
     }
 
     let mut packages = Vec::new();
+    let mut unreadable = Vec::new();
 
     let entries = std::fs::read_dir(cellar)?;
     for entry in entries {
@@ -141,13 +160,20 @@ pub fn scan_cellar(cellar: &Path) -> Result<Vec<CellarPackage>> {
                 debug!("No versions found for {}", name);
             }
             Err(e) => {
+                // The package directory is present but unreadable (for example
+                // a root-owned keg). Treating it as absent would make
+                // reconcile-on-load delete its state, including `pinned`.
                 warn!("Failed to scan {}: {}", name, e);
+                unreadable.push(name);
             }
         }
     }
 
     packages.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(packages)
+    Ok(CellarScan {
+        packages,
+        unreadable,
+    })
 }
 
 /// Scan a single package in the Cellar by name.

@@ -342,6 +342,11 @@ fn scrub_old_versions(
                     format_bytes(size)
                 );
             } else {
+                // Unlink first: a symlink for a file that exists in this old
+                // keg but not in the current one would otherwise be left
+                // dangling after the keg is gone.
+                stout_install::unlink_package(version_entry.path(), &paths.prefix)
+                    .with_context(|| format!("failed to unlink {}/{}", pkg_name, version))?;
                 stout_install::remove_package(&paths.cellar, &pkg_name, &version)?;
                 crate::outln!(
                     "  {} Removed old version: {}/{} ({})",

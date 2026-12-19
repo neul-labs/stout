@@ -48,6 +48,16 @@ pub fn version_string(version: &str, revision: u32) -> String {
     }
 }
 
+/// Compare two versions ignoring their Homebrew revision suffix.
+///
+/// Homebrew encodes a rebuild as a `_N` suffix. An advisory that names the
+/// bare version (`1.2.3`) covers every rebuild of it (`1.2.3_1`), so equality
+/// checks against advisory ranges must use this ordering rather than
+/// `compare_versions`, which ranks revisions above their base.
+pub fn compare_bare_versions(v1: &str, v2: &str) -> std::cmp::Ordering {
+    compare_versions(bare_version(v1), bare_version(v2))
+}
+
 /// Compare two version strings.
 ///
 /// Returns `Ordering::Less` if `v1 < v2`, `Equal` if they are equivalent, and
@@ -357,6 +367,23 @@ mod tests {
         assert_eq!(version_string("1.2.3", 1), "1.2.3_1");
         assert_eq!(version_string("1.2.3_1", 1), "1.2.3_1");
         assert_eq!(version_string("1.2.3_1", 0), "1.2.3");
+    }
+
+    #[test]
+    fn compare_bare_versions_ignores_revision() {
+        assert_eq!(
+            compare_bare_versions("1.2.3_1", "1.2.3"),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            compare_bare_versions("1.2.3_2", "1.2.3_1"),
+            std::cmp::Ordering::Equal
+        );
+        // The revision still ranks when compared normally.
+        assert_eq!(
+            compare_versions("1.2.3_1", "1.2.3"),
+            std::cmp::Ordering::Greater
+        );
     }
 
     #[test]

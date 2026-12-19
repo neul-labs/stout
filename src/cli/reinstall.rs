@@ -229,6 +229,22 @@ pub async fn run(args: Args) -> Result<()> {
         let result = match link_package(&install_path, &paths.prefix, true) {
             Ok(result) => result,
             Err(e) => {
+                // A version bump extracted into a new keg; remove it so a link
+                // failure does not orphan a keg in the Cellar. When the path is
+                // the same version the (re)extracted keg is the only copy left
+                // (commit() already dropped the backup), so keep it.
+                if install_path != old_install_path {
+                    if let Err(remove_err) = std::fs::remove_dir_all(&install_path) {
+                        if remove_err.kind() != std::io::ErrorKind::NotFound {
+                            crate::errln!(
+                                "  {} Failed to remove new keg {}: {}",
+                                style("!").yellow(),
+                                install_path.display(),
+                                remove_err
+                            );
+                        }
+                    }
+                }
                 // Restore the previous keg's links so a link failure does not
                 // leave the package completely unlinked.
                 if old_install_path.exists() {

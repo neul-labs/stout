@@ -214,7 +214,9 @@ impl InstalledCasks {
     ///
     /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
     /// for the same paths.
-    pub fn save_locked(&self, paths: &Paths, _lock: &stout_state::StateLock) -> Result<()> {
+    pub fn save_locked(&self, paths: &Paths, lock: &stout_state::StateLock) -> Result<()> {
+        lock.ensure_guards(Self::state_file(paths))
+            .map_err(|e| Error::State(e.to_string()))?;
         self.save_unlocked(paths)
     }
 
