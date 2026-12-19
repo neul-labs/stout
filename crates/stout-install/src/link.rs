@@ -70,6 +70,10 @@ fn create_link_dirs(dir: &Path, prefix: &Path, install_path: &Path, overwrite: b
             Ok(meta) if meta.file_type().is_symlink() => {
                 let link_target = std::fs::read_link(&current)?;
                 let resolved = parent_of(&current)?.join(&link_target);
+                let mergeable = current
+                    .strip_prefix(prefix)
+                    .map(is_mergeable_path)
+                    .unwrap_or(false);
                 if is_same_package_target(&resolved, install_path) || overwrite {
                     debug!(
                         "Replacing directory symlink {} -> {}",
@@ -78,6 +82,19 @@ fn create_link_dirs(dir: &Path, prefix: &Path, install_path: &Path, overwrite: b
                     );
                     std::fs::remove_file(&current)?;
                     create_dirs(&current, overwrite)?;
+                } else if mergeable {
+                    // Legacy whole-directory linkage into another keg: turn it
+                    // into a real directory both packages can share.
+                    let resolved_real = stout_util::path::resolve_real_path(&resolved);
+                    let cellar = stout_util::path::resolve_real_path(&cellar_of(install_path));
+                    if resolved_real.starts_with(&cellar) {
+                        materialize_directory_symlink(&current, &resolved)?;
+                    } else {
+                        return Err(crate::error::Error::LinkFailed(format!(
+                            "refusing to create directory through symlink: {}",
+                            current.display()
+                        )));
+                    }
                 } else {
                     return Err(crate::error::Error::LinkFailed(format!(
                         "refusing to create directory through symlink: {}",
@@ -120,8 +137,144 @@ fn create_symlink(target: &Path, source: &Path) -> Result<bool> {
 
 /// Directories to link from Cellar to prefix
 const LINK_DIRS: &[&str] = &[
-    "bin", "sbin", "lib", "include", "share", "etc", "var", "opt",
+    "bin",
+    "sbin",
+    "lib",
+    "include",
+    "share",
+    "etc",
+    "var",
+    "opt",
+    "Frameworks",
 ];
+
+/// Directories whose top-level entries are linked as a whole (one symlink per
+/// entry) rather than file by file.
+///
+/// Bundle directories such as `.framework` are versioned trees that must stay
+/// together; linking their internals would scatter symlinks across the prefix
+/// and break `@rpath`/bundle-relative lookups.
+const WHOLE_ENTRY_DIRS: &[&str] = &["Frameworks"];
+
+/// Directories that many formulae contribute to. When the prefix already has a
+/// directory *symlink* here (legacy whole-directory linkage into another keg),
+/// it is materialized into a real directory of per-file links so additional
+/// packages can merge their files in without writing through the link.
+const MERGEABLE_DIRS: &[&str] = &[
+    "share/locale",
+    "share/man",
+    "share/aclocal",
+    "share/pkgconfig",
+    "share/info",
+    "lib/pkgconfig",
+    "lib/cmake",
+];
+
+/// Whether `relative` (below the prefix) is a shared/mergeable directory or an
+/// ancestor of one.
+fn is_mergeable_path(relative: &Path) -> bool {
+    MERGEABLE_DIRS.iter().any(|dir| {
+        let dir = Path::new(dir);
+        relative == dir || dir.starts_with(relative)
+    })
+}
+
+/// Entries that must never be linked into the prefix.
+fn should_skip_link(top_dir: &str, relative: &Path, is_dir: bool) -> bool {
+    // macOS application bundles and their contents are installed as a unit by
+    // casks, never linked into a formula prefix.
+    if relative
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().ends_with(".app"))
+    {
+        return true;
+    }
+    if relative.components().any(|c| c.as_os_str() == ".DS_Store") {
+        return true;
+    }
+    let Some(name) = relative.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if is_dir && name.ends_with(".app") {
+        return true;
+    }
+    if !is_dir && (name.ends_with(".pyc") || name.ends_with(".pyo")) {
+        return true;
+    }
+    // `share/info/dir` is the generated global info index; a keg's copy would
+    // collide with the index stout manages.
+    top_dir == "share" && relative == Path::new("info/dir")
+}
+
+/// Whether `entry` is a symlink pointing into a *different* keg.
+///
+/// Bottles sometimes ship links such as `lib/libfoo.dylib ->
+/// ../../bar/1.0/lib/libfoo.dylib`. Linking those into the prefix would make one
+/// package depend on another package's Cellar layout; the dependent's own link
+/// is the one that matters.
+fn is_cross_keg_symlink(entry: &Path, install_path: &Path) -> bool {
+    let Ok(link) = std::fs::read_link(entry) else {
+        return false;
+    };
+    let resolved = if link.is_absolute() {
+        link
+    } else {
+        match entry.parent() {
+            Some(parent) => parent.join(&link),
+            None => return false,
+        }
+    };
+    let resolved = stout_util::path::resolve_real_path(&resolved);
+    let cellar = stout_util::path::resolve_real_path(&cellar_of(install_path));
+    let keg = stout_util::path::resolve_real_path(install_path);
+    resolved.starts_with(&cellar) && !resolved.starts_with(&keg)
+}
+
+/// The Cellar directory that contains `install_path` (`<cellar>/<name>/<version>`).
+fn cellar_of(install_path: &Path) -> PathBuf {
+    install_path
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| install_path.to_path_buf())
+}
+
+/// Replace a directory symlink with a real directory whose files link back
+/// into the old target.
+///
+/// The old target is normally another keg in the Cellar; recreating its links
+/// keeps that package available in the prefix while leaving a real directory
+/// that a new package can merge into.
+fn materialize_directory_symlink(link: &Path, target: &Path) -> Result<()> {
+    debug!(
+        "Materializing shared directory symlink {} -> {}",
+        link.display(),
+        target.display()
+    );
+    std::fs::remove_file(link)?;
+    std::fs::create_dir_all(link)?;
+    link_tree(target, link)
+}
+
+/// Recreate the contents of `source` as directory tree `dest` containing
+/// relative symlinks back into `source`.
+fn link_tree(source: &Path, dest: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let source_path = entry.path();
+        let target = dest.join(entry.file_name());
+        let file_type = source_path.symlink_metadata()?.file_type();
+        if file_type.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            link_tree(&source_path, &target)?;
+        } else {
+            let relative =
+                pathdiff::diff_paths(&source_path, dest).unwrap_or_else(|| source_path.clone());
+            create_symlink(&target, &relative)?;
+        }
+    }
+    Ok(())
+}
 
 use crate::extract::create_dir_all_force;
 
@@ -177,6 +330,19 @@ pub fn link_package(
         let target_dir = prefix.join(dir);
         create_link_dirs(&target_dir, prefix, install_path, overwrite)?;
 
+        if WHOLE_ENTRY_DIRS.contains(dir) {
+            link_whole_entries(
+                dir,
+                &source_dir,
+                &target_dir,
+                install_path,
+                overwrite,
+                &mut linked,
+                &mut overwritten,
+            )?;
+            continue;
+        }
+
         // Link files only: directories are created for real, never linked as
         // wholes.
         for entry in walkdir(&source_dir, false)? {
@@ -188,6 +354,18 @@ pub fn link_package(
                     source_dir.display()
                 ))
             })?;
+            let is_dir = entry
+                .symlink_metadata()
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false);
+            if should_skip_link(dir, relative, is_dir) {
+                debug!("Skipping {} by link strategy", entry.display());
+                continue;
+            }
+            if is_cross_keg_symlink(&entry, install_path) {
+                debug!("Skipping cross-keg symlink {}", entry.display());
+                continue;
+            }
             let target = target_dir.join(relative);
 
             // Create parent directories for nested files
@@ -398,6 +576,92 @@ pub fn link_package(
     })
 }
 
+/// Link every top-level entry of a whole-entry directory (for example each
+/// `*.framework` below `Frameworks/`) as a single relative symlink.
+#[allow(clippy::too_many_arguments)]
+fn link_whole_entries(
+    dir: &str,
+    source_dir: &Path,
+    target_dir: &Path,
+    install_path: &Path,
+    overwrite: bool,
+    linked: &mut Vec<PathBuf>,
+    overwritten: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(source_dir)? {
+        let entry = entry?.path();
+        let Some(name) = entry.file_name() else {
+            continue;
+        };
+        let relative = Path::new(&name);
+        if should_skip_link(dir, relative, entry.is_dir()) {
+            debug!("Skipping {} by link strategy", entry.display());
+            continue;
+        }
+        let target = target_dir.join(name);
+
+        if target.symlink_metadata().is_ok() {
+            let file_type = target.symlink_metadata()?.file_type();
+            if file_type.is_symlink() {
+                let link_target = std::fs::read_link(&target)?;
+                let resolved = parent_of(&target)?.join(&link_target);
+                let matches = match (resolved.canonicalize(), entry.canonicalize()) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => resolved == entry,
+                };
+                if matches {
+                    linked.push(target);
+                    continue;
+                }
+                if is_same_package_target(&resolved, install_path) || overwrite {
+                    std::fs::remove_file(&target)?;
+                } else {
+                    warn!(
+                        "Skipping {}: symlink points to {} instead of {}",
+                        target.display(),
+                        link_target.display(),
+                        entry.display()
+                    );
+                    continue;
+                }
+                if overwrite && !is_same_package_target(&resolved, install_path) {
+                    overwritten.push(target.clone());
+                }
+            } else if overwrite {
+                if file_type.is_dir() {
+                    std::fs::remove_dir_all(&target)?;
+                } else {
+                    std::fs::remove_file(&target)?;
+                }
+                overwritten.push(target.clone());
+            } else {
+                warn!(
+                    "Skipping {}: already exists (not a symlink)",
+                    target.display()
+                );
+                continue;
+            }
+        }
+
+        let relative_source =
+            pathdiff::diff_paths(&entry, target_dir).unwrap_or_else(|| entry.clone());
+        debug!(
+            "Linking {} -> {}",
+            target.display(),
+            relative_source.display()
+        );
+        if create_symlink(&target, &relative_source)? {
+            linked.push(target);
+        } else {
+            warn!(
+                "Skipping {}: link was created concurrently for another package",
+                target.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Unlink a package
 pub fn unlink_package(
     install_path: impl AsRef<Path>,
@@ -420,6 +684,11 @@ pub fn unlink_package(
             continue;
         }
 
+        if WHOLE_ENTRY_DIRS.contains(dir) {
+            unlink_whole_entries(dir, &source_dir, &target_dir, &mut unlinked)?;
+            continue;
+        }
+
         for entry in walkdir(&source_dir, true)? {
             let entry = entry?;
             let relative = entry.strip_prefix(&source_dir).map_err(|_| {
@@ -429,6 +698,13 @@ pub fn unlink_package(
                     source_dir.display()
                 ))
             })?;
+            let is_dir = entry
+                .symlink_metadata()
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false);
+            if should_skip_link(dir, relative, is_dir) {
+                continue;
+            }
             let target = target_dir.join(relative);
 
             if let Ok(link_target) = std::fs::read_link(&target) {
@@ -470,6 +746,43 @@ pub fn unlink_package(
     }
 
     Ok(unlinked)
+}
+
+/// Remove the whole-entry links created by [`link_whole_entries`], but only
+/// those that still point at this keg.
+fn unlink_whole_entries(
+    dir: &str,
+    source_dir: &Path,
+    target_dir: &Path,
+    unlinked: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let entries = match std::fs::read_dir(source_dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        let entry = entry?.path();
+        let Some(name) = entry.file_name() else {
+            continue;
+        };
+        if should_skip_link(dir, Path::new(&name), entry.is_dir()) {
+            continue;
+        }
+        let target = target_dir.join(name);
+        if let Ok(link_target) = std::fs::read_link(&target) {
+            let resolved = parent_of(&target)?.join(&link_target);
+            let points_to_us = match (resolved.canonicalize(), entry.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => resolved == entry,
+            };
+            if points_to_us {
+                debug!("Unlinking {}", target.display());
+                std::fs::remove_file(&target)?;
+                unlinked.push(target);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Simple directory walker that yields entries without following symlinks.

@@ -4,7 +4,9 @@
 //! for faster installation times.
 
 use crate::error::Result;
-use crate::extract::{extract_bottle_pending_checked, relocate_bottle, PendingBottle};
+use crate::extract::{
+    extract_bottle_pending_checked, relocate_bottle_with_manifest, PendingBottle, RelocationReport,
+};
 use crate::link::{link_package, LinkResult};
 #[cfg(test)]
 use std::collections::HashSet;
@@ -49,9 +51,12 @@ pub struct PackageInstallResult {
     pub linked_files: Vec<PathBuf>,
     /// Files that were overwritten due to conflicts
     pub overwritten_files: Vec<PathBuf>,
+    /// Files rewritten during placeholder relocation.
+    pub relocation: RelocationReport,
 }
 
 /// Parallel installer for multiple packages
+#[derive(Clone)]
 pub struct ParallelInstaller {
     config: ParallelConfig,
     extract_semaphore: Arc<Semaphore>,
@@ -76,12 +81,72 @@ impl ParallelInstaller {
         }
     }
 
+    /// Maximum number of bottles extracted concurrently.
+    pub fn max_concurrent_extractions(&self) -> usize {
+        self.config.max_concurrent_extractions.max(1)
+    }
+
+    /// Extract a single bottle, applying manifest hints and relocation.
+    pub async fn extract_bottle_with_manifest(
+        &self,
+        bottle: BottleInfo,
+        manifest: Option<stout_fetch::BottleManifest>,
+        cellar: &Path,
+        prefix: &Path,
+    ) -> Result<PendingBottle> {
+        let _permit = self
+            .extract_semaphore
+            .acquire()
+            .await
+            .map_err(|e| crate::error::Error::Other(format!("Semaphore error: {}", e)))?;
+
+        let name = bottle.name.clone();
+        let expected_name = name.clone();
+        let expected_version = bottle.version.clone();
+        let bottle_path = bottle.bottle_path.clone();
+        let cellar = cellar.to_path_buf();
+        let prefix = prefix.to_path_buf();
+
+        let pending = tokio::task::spawn_blocking(move || {
+            let mut pending = extract_bottle_pending_checked(
+                &bottle_path,
+                &cellar,
+                &expected_name,
+                &expected_version,
+            )?;
+            let report = relocate_bottle_with_manifest(pending.path(), &prefix, manifest.as_ref())?;
+            pending.set_relocation(report);
+            Ok::<_, crate::error::Error>(pending)
+        })
+        .await
+        .map_err(|e| crate::error::Error::Other(format!("Task join error: {}", e)))??;
+
+        debug!("Extracted {} to {}", name, pending.path().display());
+        Ok(pending)
+    }
+
     /// Extract multiple bottles in parallel
     ///
     /// Returns a vector of (name, install_path) pairs in the same order as input
     pub async fn extract_bottles(
         &self,
         bottles: Vec<BottleInfo>,
+        cellar: &Path,
+        prefix: &Path,
+    ) -> Result<Vec<(String, PendingBottle)>> {
+        let manifests = vec![None; bottles.len()];
+        self.extract_bottles_with_manifests(bottles, manifests, cellar, prefix)
+            .await
+    }
+
+    /// Extract multiple bottles in parallel using per-bottle manifest hints.
+    ///
+    /// `manifests` is aligned with `bottles`; `None` selects the full-keg
+    /// relocation scan for that bottle. Returns results in input order.
+    pub async fn extract_bottles_with_manifests(
+        &self,
+        bottles: Vec<BottleInfo>,
+        manifests: Vec<Option<stout_fetch::BottleManifest>>,
         cellar: &Path,
         prefix: &Path,
     ) -> Result<Vec<(String, PendingBottle)>> {
@@ -111,6 +176,7 @@ impl ParallelInstaller {
             let prefix = prefix.clone();
             let semaphore = Arc::clone(&semaphore);
             let failed = Arc::clone(&failed);
+            let manifest = manifests.get(idx).cloned().flatten();
 
             join_set.spawn(async move {
                 // Acquire semaphore permit
@@ -136,7 +202,7 @@ impl ParallelInstaller {
                 let prefix_clone = prefix.clone();
 
                 let pending = tokio::task::spawn_blocking(move || {
-                    let pending = extract_bottle_pending_checked(
+                    let mut pending = extract_bottle_pending_checked(
                         &bottle_path,
                         &cellar_clone,
                         &expected_name,
@@ -145,7 +211,12 @@ impl ParallelInstaller {
                     // Relocate Homebrew placeholders to actual paths. On
                     // failure `pending` is dropped, removing the freshly
                     // extracted keg and restoring any replaced version.
-                    relocate_bottle(pending.path(), &prefix_clone)?;
+                    let report = relocate_bottle_with_manifest(
+                        pending.path(),
+                        &prefix_clone,
+                        manifest.as_ref(),
+                    )?;
+                    pending.set_relocation(report);
                     Ok::<_, crate::error::Error>(pending)
                 })
                 .await
@@ -210,6 +281,19 @@ impl ParallelInstaller {
         cellar: &Path,
         prefix: &Path,
     ) -> Vec<Result<PendingBottle>> {
+        let manifests = vec![None; bottles.len()];
+        self.extract_bottles_individually_with_manifests(bottles, manifests, cellar, prefix)
+            .await
+    }
+
+    /// Extract bottles individually using per-bottle manifest hints.
+    pub async fn extract_bottles_individually_with_manifests(
+        &self,
+        bottles: Vec<BottleInfo>,
+        manifests: Vec<Option<stout_fetch::BottleManifest>>,
+        cellar: &Path,
+        prefix: &Path,
+    ) -> Vec<Result<PendingBottle>> {
         info!(
             "Extracting {} bottles with {} concurrent workers (independent)",
             bottles.len(),
@@ -227,6 +311,7 @@ impl ParallelInstaller {
             let cellar = cellar.clone();
             let prefix = prefix.clone();
             let semaphore = Arc::clone(&semaphore);
+            let manifest = manifests.get(idx).cloned().flatten();
 
             join_set.spawn(async move {
                 let result = async {
@@ -239,13 +324,18 @@ impl ParallelInstaller {
                     let expected_version = bottle.version.clone();
                     let bottle_path = bottle.bottle_path.clone();
                     let pending = tokio::task::spawn_blocking(move || {
-                        let pending = extract_bottle_pending_checked(
+                        let mut pending = extract_bottle_pending_checked(
                             &bottle_path,
                             &cellar,
                             &expected_name,
                             &expected_version,
                         )?;
-                        relocate_bottle(pending.path(), &prefix)?;
+                        let report = relocate_bottle_with_manifest(
+                            pending.path(),
+                            &prefix,
+                            manifest.as_ref(),
+                        )?;
+                        pending.set_relocation(report);
                         Ok::<_, crate::error::Error>(pending)
                     })
                     .await
@@ -426,8 +516,23 @@ impl ParallelInstaller {
         cellar: &Path,
         prefix: &Path,
     ) -> Result<Vec<PackageInstallResult>> {
+        let manifests = vec![None; bottles.len()];
+        self.install_bottles_with_manifests(bottles, manifests, cellar, prefix)
+            .await
+    }
+
+    /// Install multiple packages in parallel using per-bottle manifest hints.
+    pub async fn install_bottles_with_manifests(
+        &self,
+        bottles: Vec<BottleInfo>,
+        manifests: Vec<Option<stout_fetch::BottleManifest>>,
+        cellar: &Path,
+        prefix: &Path,
+    ) -> Result<Vec<PackageInstallResult>> {
         // Phase 1: Extract all bottles in parallel
-        let extracted = self.extract_bottles(bottles, cellar, prefix).await?;
+        let extracted = self
+            .extract_bottles_with_manifests(bottles, manifests, cellar, prefix)
+            .await?;
 
         // Phase 2: Link all packages in parallel
         let link_infos: Vec<LinkInfo> = extracted
@@ -456,12 +561,14 @@ impl ParallelInstaller {
             .zip(linked)
             .map(|((name, pending), (_, link_result))| {
                 let install_path = pending.path().to_path_buf();
+                let relocation = pending.relocation().clone();
                 pending.commit();
                 PackageInstallResult {
                     name,
                     install_path,
                     linked_files: link_result.linked,
                     overwritten_files: link_result.overwritten,
+                    relocation,
                 }
             })
             .collect();

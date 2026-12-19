@@ -689,7 +689,8 @@ impl SourceIndex {
             .unwrap_or_else(|| stout_index::DEFAULT_INDEX_URL.to_string());
 
         stout_util::install_crypto_provider();
-        let client = reqwest::Client::builder()
+        let client = stout_util::client_builder()
+            .map_err(|e| Error::Config(e.to_string()))?
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(30))
             .timeout(std::time::Duration::from_secs(3600))

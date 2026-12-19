@@ -43,6 +43,9 @@ pub enum Error {
     #[error("Untrusted key: the signing key is not in the trusted keys list")]
     UntrustedKey,
 
+    #[error("HTTP configuration error: {0}")]
+    Config(String),
+
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 }

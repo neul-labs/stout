@@ -265,12 +265,12 @@ impl VulnDatabase {
         // cache directory while hashing it. This avoids buffering the whole
         // (potentially multi-GiB) artifact in memory.
         stout_util::install_crypto_provider();
-        let client = reqwest::Client::builder()
+        let client = stout_util::client_builder()
+            .map_err(|e| Error::Config(e.to_string()))?
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(120))
             .user_agent(concat!("stout-audit/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .build()?;
         let mut response = client.get(&db_url).send().await?;
         if !response.status().is_success() {
             return Err(Error::Network(response.error_for_status().unwrap_err()));

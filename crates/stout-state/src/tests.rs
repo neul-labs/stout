@@ -18,7 +18,9 @@ fn test_config_default() {
     // Check default values
     assert!(config.index.base_url.contains("neul-labs/stout-index"));
 
-    assert_eq!(config.install.parallel_downloads, 4);
+    // Download concurrency is auto-tuned from the CPU count within a bounded
+    // range; cask installs keep the measured-safe fixed default.
+    assert!((4..=16).contains(&config.install.parallel_downloads));
     assert_eq!(config.install.parallel_installs, 4);
 
     assert!(config.sync.sync_on_update);
@@ -33,7 +35,7 @@ fn test_index_config_default() {
 #[test]
 fn test_install_config_default() {
     let config = InstallConfig::default();
-    assert_eq!(config.parallel_downloads, 4);
+    assert!((4..=16).contains(&config.parallel_downloads));
     assert_eq!(config.parallel_installs, 4);
 }
 
@@ -62,7 +64,7 @@ fn test_config_load_nonexistent_returns_default() {
     let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
 
     let config = Config::load(&paths).unwrap();
-    assert_eq!(config.install.parallel_downloads, 4);
+    assert!((4..=16).contains(&config.install.parallel_downloads));
 }
 
 #[test]
@@ -119,7 +121,7 @@ base_url = "https://custom.example.com"
     // Specified value
     assert_eq!(config.index.base_url, "https://custom.example.com");
     // Should use defaults for unspecified values
-    assert_eq!(config.install.parallel_downloads, 4);
+    assert!((4..=16).contains(&config.install.parallel_downloads));
 }
 
 #[test]

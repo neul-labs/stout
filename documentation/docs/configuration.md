@@ -31,8 +31,8 @@ These are all the keys stout understands. A key that is absent keeps its default
 base_url = "https://raw.githubusercontent.com/neul-labs/stout-index/main"
 
 [install]
-# Concurrent bottle/cask downloads
-parallel_downloads = 4
+# Concurrent bottle/cask downloads (auto-tuned by default; override to pin)
+parallel_downloads = 16
 
 # Concurrent cask installations
 parallel_installs = 4
@@ -106,13 +106,13 @@ over `base_url`. See [Mirroring](mirroring.md).
 
 ```toml
 [install]
-parallel_downloads = 4
+parallel_downloads = 16
 parallel_installs = 4
 ```
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `parallel_downloads` | Concurrent downloads (also bounds cask resolution) | `4` |
+| `parallel_downloads` | Concurrent downloads (also bounds cask resolution) | `min(2 × CPUs, 16)`, at least `4` |
 | `parallel_installs` | Concurrent cask installations | `4` |
 
 ---
@@ -177,9 +177,34 @@ sync_on_update = false
 | `STOUT_ALLOW_ROOT` | Permit state-changing commands as root |
 | `STOUT_ALLOW_INSECURE_INDEX` | Second confirmation required by `stout update --insecure` |
 | `STOUT_BUILD_PATH` | Extra `PATH` entries for source builds |
+| `STOUT_CA_BUNDLE` | PEM CA bundle added to the trusted roots |
+| `SSL_CERT_FILE` | Fallback CA bundle when `STOUT_CA_BUNDLE` is unset |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` | Proxy for index, bottle, and cask downloads |
+| `NO_PROXY` | Comma-separated hosts that bypass the proxy |
 
 `STOUT_PREFIX` must be an absolute path other than `/`. These variables apply to
 a single invocation; persistent settings belong in `config.toml`.
+
+### Corporate proxies and custom CAs
+
+All HTTP clients used by stout share one configuration:
+
+- Proxy environment variables are honoured for every request. A malformed
+  proxy URL is a hard error rather than being ignored, so traffic never leaks
+  around a proxy the operator believes is in use.
+- `STOUT_CA_BUNDLE` points at a PEM bundle that is *added* to the normal trust
+  roots; it does not disable certificate verification. `SSL_CERT_FILE` is used
+  when `STOUT_CA_BUNDLE` is unset, matching curl/OpenSSL tooling.
+- An unreadable bundle, a bundle with no PEM certificates, or an otherwise
+  invalid value fails the command with an actionable error. Stout never falls
+  back silently to the public roots.
+
+```bash
+export HTTPS_PROXY=http://proxy.example:3128
+export NO_PROXY=localhost,127.0.0.1,.internal.example
+export STOUT_CA_BUNDLE=/etc/pki/ca-trust/source/anchors/corp-ca.pem
+stout install wget
+```
 
 ---
 

@@ -577,7 +577,9 @@ pub async fn run(args: Args) -> Result<()> {
     let mut affected_packages: Vec<String> = Vec::new();
 
     if !bottle_specs.is_empty() {
-        // Download all bottles in parallel
+        // Download and extraction overlap: each bottle is extracted as soon
+        // as its transfer completes. Manifests are prefetched by the pipeline
+        // and used for selective relocation.
         crate::outln!(
             "\n{} {} packages...",
             style("Downloading").cyan(),
@@ -588,29 +590,23 @@ pub async fn run(args: Args) -> Result<()> {
         let client = DownloadClient::new(cache, config.install.parallel_downloads as usize)?;
         let progress = Arc::new(ProgressReporter::new());
 
-        let bottle_paths = client
-            .download_bottles(bottle_specs, Arc::clone(&progress))
-            .await
-            .context("Failed to download bottles")?;
-
         // Upgrade all packages. Extraction (the expensive, CPU/IO-bound phase)
-        // runs in parallel via `ParallelInstaller`; the unlink/link
+        // runs as downloads finish via `ParallelInstaller`; the unlink/link
         // reconciliation stays sequential so one package's failure cannot abort
         // the rest of the upgrade.
         crate::outln!("\n{}...", style("Upgrading").cyan());
 
-        let bottle_infos: Vec<stout_install::BottleInfo> = formulas_to_upgrade
-            .iter()
-            .zip(bottle_paths.iter())
-            .map(|((candidate, _), bottle_path)| stout_install::BottleInfo {
-                name: candidate.name.clone(),
-                version: candidate.new_version.clone(),
-                bottle_path: bottle_path.clone(),
-            })
-            .collect();
-        let extractions = stout_install::ParallelInstaller::new()
-            .extract_bottles_individually(bottle_infos, &paths.cellar, &paths.prefix)
-            .await;
+        let installer = stout_install::ParallelInstaller::new();
+        let extractions = super::pipeline::download_and_extract_bottles(
+            &client,
+            bottle_specs,
+            &installer,
+            &paths.cellar,
+            &paths.prefix,
+            progress,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await;
 
         // Successful upgrades are persisted in one state update after the
         // loop: updating per package would rescan the Cellar and fsync the
@@ -620,8 +616,8 @@ pub async fn run(args: Args) -> Result<()> {
         for ((candidate, formula), extraction) in formulas_to_upgrade.iter().zip(extractions) {
             // Extraction and placeholder relocation already happened in
             // parallel. A failure rolled the keg back; report and continue.
-            let pending = match extraction {
-                Ok(pending) => pending,
+            let (pending, manifest) = match extraction {
+                Ok(bottle) => (bottle.pending, bottle.manifest),
                 Err(e) => {
                     crate::outln!(
                         "  {} {} - {}",
@@ -666,7 +662,9 @@ pub async fn run(args: Args) -> Result<()> {
             }
 
             // The new version is linked: keep the extraction (discarding any
-            // backup of a replaced keg) before touching the old keg.
+            // backup of a replaced keg) before touching the old keg. The
+            // relocation report is needed for the receipt after the commit.
+            let relocation = pending.relocation().clone();
             pending.commit();
 
             // Only now is the new version linked: remove the old keg. Doing
@@ -691,6 +689,8 @@ pub async fn run(args: Args) -> Result<()> {
                 formula,
                 candidate.explicitly_requested,
                 false,
+                Some(&relocation),
+                manifest.as_ref(),
             ) {
                 warn!("Failed to write receipt for {}: {}", candidate.name, e);
             }

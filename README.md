@@ -373,7 +373,7 @@ Configuration is read from `~/.stout/config.toml` (optional, hand-edited):
 base_url = "https://raw.githubusercontent.com/neul-labs/stout-index/main"
 
 [install]
-parallel_downloads = 4
+parallel_downloads = 16
 parallel_installs = 4
 
 [security]

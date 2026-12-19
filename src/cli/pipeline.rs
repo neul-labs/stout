@@ -1,12 +1,18 @@
 //! Shared install/build steps used by `install`, `upgrade`, and `reinstall`.
 
-use anyhow::{bail, Context, Result};
-use std::path::Path;
-use stout_fetch::BottleSpec;
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use stout_fetch::{
+    bottle_download_identity, BottleManifest, BottleSpec, DownloadClient, ProgressReporter,
+};
 use stout_index::{Database, Formula, IndexSync};
 use stout_install::{
-    link_package, unlink_package, write_receipt, BuildConfig, BuildResult, HeadBuildConfig,
-    HeadBuildResult, HeadBuilder, InstallReceipt, LinkResult, RuntimeDependency, SourceBuilder,
+    link_package, unlink_package, write_receipt, BottleInfo, BuildConfig, BuildResult,
+    HeadBuildConfig, HeadBuildResult, HeadBuilder, InstallReceipt, LinkResult, ParallelInstaller,
+    PendingBottle, RelocationReport, RuntimeDependency, SourceBuilder,
 };
 use stout_state::{Config, Paths};
 
@@ -50,9 +56,173 @@ pub fn record_install(
     formula: &Formula,
     requested: bool,
     from_source: bool,
+    relocation: Option<&RelocationReport>,
+    manifest: Option<&BottleManifest>,
 ) -> Result<()> {
     let runtime_deps = runtime_dependencies(db, formula);
-    write_install_receipt(install_path, formula, requested, from_source, runtime_deps)
+    write_install_receipt(
+        install_path,
+        formula,
+        requested,
+        from_source,
+        runtime_deps,
+        relocation,
+        manifest,
+    )
+}
+
+/// A downloaded and extracted bottle whose commit is still pending.
+pub struct ExtractedBottle {
+    /// Cached bottle archive, retained for post-install cleanup.
+    pub bottle_path: PathBuf,
+    pub pending: PendingBottle,
+    /// Manifest used for relocation, retained for the install receipt.
+    pub manifest: Option<BottleManifest>,
+}
+
+/// Download bottles and extract each one as soon as its transfer completes.
+///
+/// Downloads stream through a bounded channel while extraction runs on a
+/// bounded task set, so network transfer and CPU-bound extraction overlap
+/// without letting either side run unbounded. Results are returned in input
+/// order; a failed download or extraction only affects its own index. Dropping
+/// an `ExtractedBottle` without committing rolls its keg back.
+pub async fn download_and_extract_bottles(
+    client: &DownloadClient,
+    specs: Vec<BottleSpec>,
+    installer: &ParallelInstaller,
+    cellar: &Path,
+    prefix: &Path,
+    progress: Arc<ProgressReporter>,
+    cancel: Arc<AtomicBool>,
+) -> Vec<Result<ExtractedBottle>> {
+    let total = specs.len();
+    if total == 0 {
+        return Vec::new();
+    }
+
+    let capacity = installer.max_concurrent_extractions();
+    let mut downloads =
+        client.download_bottles_channel(specs.clone(), progress, Arc::clone(&cancel), capacity);
+
+    // Downloads are already running; fetching manifests now keeps that work
+    // overlapped without delaying the first extraction by a full download.
+    let manifests: Vec<Option<BottleManifest>> = if cancel.load(Ordering::Acquire) {
+        vec![None; total]
+    } else {
+        client
+            .fetch_bottle_manifests_parallel(&specs)
+            .await
+            .into_iter()
+            .map(|result| match result {
+                Ok(manifest) => manifest,
+                Err(e) => {
+                    tracing::debug!("Bottle manifest unavailable: {}", e);
+                    None
+                }
+            })
+            .collect()
+    };
+
+    let mut slots: Vec<Option<Result<ExtractedBottle>>> = (0..total).map(|_| None).collect();
+    let mut extractions = tokio::task::JoinSet::new();
+    let mut owners: HashMap<String, usize> = HashMap::new();
+
+    while let Some(event) = downloads.recv().await {
+        let index = event.index;
+        let path = match event.result {
+            Ok(path) => path,
+            Err(e) => {
+                slots[index] = Some(Err(e.into()));
+                continue;
+            }
+        };
+
+        if cancel.load(Ordering::Acquire) {
+            slots[index] = Some(Err(anyhow!("download cancelled")));
+            continue;
+        }
+
+        // Duplicate specs shared a transfer; extract only the first index so
+        // two workers never stage the same keg concurrently.
+        let identity = bottle_download_identity(&specs[index]);
+        if let Some(first) = owners.get(&identity) {
+            slots[index] = Some(Err(anyhow!(
+                "duplicate bottle request for {} (already handled as index {})",
+                specs[index].name,
+                first
+            )));
+            continue;
+        }
+        owners.insert(identity, index);
+
+        let bottle = BottleInfo {
+            name: specs[index].name.clone(),
+            version: specs[index].version.clone(),
+            bottle_path: path.clone(),
+        };
+        let manifest = manifests.get(index).cloned().flatten();
+        let installer = installer.clone();
+        let cellar = cellar.to_path_buf();
+        let prefix = prefix.to_path_buf();
+
+        extractions.spawn(async move {
+            let result = installer
+                .extract_bottle_with_manifest(bottle, manifest.clone(), &cellar, &prefix)
+                .await;
+            (index, result, path, manifest)
+        });
+
+        if extractions.len() >= capacity {
+            collect_extraction(&mut extractions, &mut slots).await;
+        }
+    }
+
+    while !extractions.is_empty() {
+        collect_extraction(&mut extractions, &mut slots).await;
+    }
+
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(index, slot)| {
+            slot.unwrap_or_else(|| {
+                Err(anyhow!(
+                    "bottle {} was not downloaded or extracted",
+                    specs[index].name
+                ))
+            })
+        })
+        .collect()
+}
+
+async fn collect_extraction(
+    extractions: &mut tokio::task::JoinSet<(
+        usize,
+        stout_install::Result<PendingBottle>,
+        PathBuf,
+        Option<BottleManifest>,
+    )>,
+    slots: &mut [Option<Result<ExtractedBottle>>],
+) {
+    let Some(joined) = extractions.join_next().await else {
+        return;
+    };
+    match joined {
+        Ok((index, Ok(pending), bottle_path, manifest)) => {
+            slots[index] = Some(Ok(ExtractedBottle {
+                bottle_path,
+                pending,
+                manifest,
+            }));
+        }
+        Ok((index, Err(e), _, _)) => {
+            slots[index] = Some(Err(e.into()));
+        }
+        Err(e) => {
+            tracing::warn!("Bottle extraction task failed: {}", e);
+        }
+    }
 }
 
 /// Replace the links of `old_install` with those of `new_install`.
@@ -205,12 +375,26 @@ pub fn write_install_receipt(
     on_request: bool,
     from_source: bool,
     runtime_deps: Vec<RuntimeDependency>,
+    relocation: Option<&RelocationReport>,
+    manifest: Option<&BottleManifest>,
 ) -> Result<()> {
-    let receipt = if from_source {
+    let mut receipt = if from_source {
         InstallReceipt::new_source(&formula.tap, on_request, runtime_deps)
     } else {
         InstallReceipt::new_bottle(&formula.tap, on_request, runtime_deps)
     };
+    receipt.set_source_version(stout_state::version_string(
+        &formula.version,
+        formula.revision,
+    ));
+    // built_prefix/padded_prefix come from the bottle manifest (sh.brew.tab)
+    // when one was available; leave them unset rather than guessing.
+    if let Some(manifest) = manifest {
+        receipt.set_manifest(manifest);
+    }
+    if let Some(report) = relocation {
+        receipt.set_relocation(report);
+    }
     write_receipt(install_path, &receipt).map_err(Into::into)
 }
 
@@ -317,6 +501,134 @@ pub async fn build_from_head(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use sha2::{Digest, Sha256};
+    use tempfile::tempdir;
+
+    fn make_bottle(name: &str, version: &str) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        let data = format!("#!/bin/sh\necho {name}\n");
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(
+                &mut header,
+                format!("{name}/{version}/bin/{name}"),
+                data.as_bytes(),
+            )
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn spec(name: &str, version: &str, path: &Path, bytes: &[u8]) -> BottleSpec {
+        BottleSpec {
+            name: name.to_string(),
+            version: version.to_string(),
+            revision: 0,
+            platform: "arm64_sonoma".to_string(),
+            url: format!("file://{}", path.display()),
+            sha256: hex::encode(Sha256::digest(bytes)),
+        }
+    }
+
+    async fn run(
+        tmp: &std::path::Path,
+        specs: Vec<BottleSpec>,
+        cancel: bool,
+    ) -> (std::path::PathBuf, Vec<Result<ExtractedBottle>>) {
+        let prefix = tmp.join("prefix");
+        std::fs::create_dir_all(prefix.join("Cellar")).unwrap();
+        let client =
+            DownloadClient::new(stout_fetch::DownloadCache::new(tmp.join("cache")), 2).unwrap();
+        let results = download_and_extract_bottles(
+            &client,
+            specs,
+            &ParallelInstaller::new(),
+            &prefix.join("Cellar"),
+            &prefix,
+            Arc::new(ProgressReporter::new()),
+            Arc::new(AtomicBool::new(cancel)),
+        )
+        .await;
+        (prefix, results)
+    }
+
+    #[tokio::test]
+    async fn failed_download_does_not_abort_other_extractions() {
+        let tmp = tempdir().unwrap();
+        stout_fetch::allow_local_source_root(tmp.path());
+
+        let good_bytes = make_bottle("good", "1.0");
+        let good_path = tmp.path().join("good.tar.gz");
+        std::fs::write(&good_path, &good_bytes).unwrap();
+
+        let missing = spec(
+            "missing",
+            "1.0",
+            &tmp.path().join("does-not-exist.tar.gz"),
+            b"x",
+        );
+        let good = spec("good", "1.0", &good_path, &good_bytes);
+
+        let (_prefix, results) = run(tmp.path(), vec![missing, good], false).await;
+        assert_eq!(results.len(), 2);
+        assert!(results[0].is_err());
+        let extracted = results[1].as_ref().unwrap();
+        let keg = extracted.pending.path().to_path_buf();
+        assert!(keg.exists());
+
+        // Dropping without commit rolls the successful keg back.
+        drop(results);
+        assert!(!keg.exists());
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_reported_per_item() {
+        let tmp = tempdir().unwrap();
+        stout_fetch::allow_local_source_root(tmp.path());
+        let bytes = make_bottle("foo", "1.0");
+        let path = tmp.path().join("foo.tar.gz");
+        std::fs::write(&path, &bytes).unwrap();
+        let specs = vec![
+            spec("foo", "1.0", &path, &bytes),
+            spec("foo", "1.0", &path, &bytes),
+        ];
+
+        let (prefix, results) = run(tmp.path(), specs, true).await;
+        assert_eq!(results.len(), 2);
+        for result in &results {
+            let error = result.as_ref().err().unwrap();
+            assert!(error.to_string().contains("cancelled"), "{error}");
+        }
+        assert!(!prefix.join("Cellar/foo").exists());
+    }
+
+    #[tokio::test]
+    async fn corrupt_bottle_fails_only_its_own_slot() {
+        let tmp = tempdir().unwrap();
+        stout_fetch::allow_local_source_root(tmp.path());
+
+        let good_bytes = make_bottle("good", "1.0");
+        let good_path = tmp.path().join("good.tar.gz");
+        std::fs::write(&good_path, &good_bytes).unwrap();
+
+        let corrupt_bytes = b"not a gzip stream".to_vec();
+        let corrupt_path = tmp.path().join("corrupt.tar.gz");
+        std::fs::write(&corrupt_path, &corrupt_bytes).unwrap();
+
+        let specs = vec![
+            spec("good", "1.0", &good_path, &good_bytes),
+            spec("corrupt", "1.0", &corrupt_path, &corrupt_bytes),
+        ];
+        let (prefix, results) = run(tmp.path(), specs, false).await;
+        assert!(results[0].is_ok());
+        assert!(results[1].is_err());
+        assert!(prefix.join("Cellar/corrupt").exists() == false);
+    }
 
     #[test]
     fn bottle_spec_ignores_bottles_without_a_url() {

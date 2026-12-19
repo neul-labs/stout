@@ -4,12 +4,12 @@ use crate::error::{Error, Result};
 use flate2::read::GzDecoder;
 use memchr::memmem;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use stout_util::extract::{
     extract_tar, reject_symlinked_ancestor, remove_existing, ExtractError, ExtractHook,
     ExtractLimits, ExtractOptions,
@@ -51,7 +51,6 @@ fn allowed_symlink_root(cellar: &Path) -> PathBuf {
         _ => cellar.to_path_buf(),
     }
 }
-
 
 /// Roll back a keg if extraction fails.
 ///
@@ -99,12 +98,23 @@ impl Drop for ExtractionRollback {
 pub struct PendingBottle {
     path: PathBuf,
     rollback: ExtractionRollback,
+    relocation: RelocationReport,
 }
 
 impl PendingBottle {
     /// Path to the extracted keg (`<cellar>/<name>/<version>`).
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Relocation report for this keg (empty until [`relocate_bottle`] runs).
+    pub fn relocation(&self) -> &RelocationReport {
+        &self.relocation
+    }
+
+    /// Record the relocation report for this keg.
+    pub fn set_relocation(&mut self, relocation: RelocationReport) {
+        self.relocation = relocation;
     }
 
     /// Keep the new keg and discard the previous version's backup.
@@ -172,6 +182,12 @@ fn extract_bottle_pending_impl(
         cellar.display()
     );
 
+    // Remove leftovers from an interrupted previous run before staging a new
+    // extraction. Entries owned by this process are skipped so parallel
+    // extractions in the same invocation never delete each other's work.
+    sweep_stale_extractions(cellar)?;
+
+    let staging = StagingDir::create(cellar)?;
     let file = File::open(bottle_path)?;
     let decoder = GzDecoder::new(file);
     // Symlinks may point outside the Cellar but must stay within the prefix.
@@ -180,53 +196,262 @@ fn extract_bottle_pending_impl(
         .with_symlink_root(&symlink_root);
 
     let mut hook = BottleHook {
+        root: staging.path(),
         cellar,
         expected,
         install_path: None,
         install_rel: None,
-        rollback: ExtractionRollback {
-            dest: None,
-            backup: None,
-            committed: false,
-        },
     };
 
-    extract_tar(decoder, cellar, &options, &mut hook)?;
+    extract_tar(decoder, staging.path(), &options, &mut hook)?;
 
-    let install_path = hook.install_path.take().ok_or_else(|| {
+    let staged_keg = hook.install_path.take().ok_or_else(|| {
         Error::InvalidBottle("Could not determine install path from bottle".to_string())
+    })?;
+    let install_rel = hook.install_rel.take().ok_or_else(|| {
+        Error::InvalidBottle("Could not determine keg path from bottle".to_string())
     })?;
 
     // Belt and braces: whatever the archive did, the keg root we are about to
-    // commit must be a real directory inside the Cellar, never a symlink.
-    match install_path.symlink_metadata() {
+    // commit must be a real directory inside the staging area, never a symlink.
+    match staged_keg.symlink_metadata() {
         Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
         _ => {
             return Err(Error::InvalidBottle(format!(
                 "bottle did not produce a real keg directory at {}",
-                install_path.display()
+                staged_keg.display()
             )))
         }
     }
 
-    // Extraction succeeded. The caller decides when to commit; dropping the
-    // pending bottle rolls the keg back instead.
-    info!("Extracted to {}", install_path.display());
+    // A completion marker proves the extraction finished before the keg is
+    // moved into the Cellar. A crash before this point leaves only a staging
+    // directory, which the next run sweeps.
+    write_completion_marker(staging.path(), &install_rel)?;
+
+    let dest = cellar.join(&install_rel);
+    let pkg_name = install_rel
+        .components()
+        .next()
+        .and_then(|c| match c {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .ok_or_else(|| Error::InvalidBottle("invalid keg path".to_string()))?;
+    let version = install_rel
+        .components()
+        .nth(1)
+        .and_then(|c| match c {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .ok_or_else(|| Error::InvalidBottle("invalid keg version".to_string()))?;
+
+    // Re-check the final location: the staging tree had no symlinked
+    // ancestors, but the Cellar is shared with previous installs.
+    reject_symlinked_ancestor(cellar, &[&pkg_name, &version])
+        .map_err(|e| Error::InvalidBottle(e.to_string()))?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut rollback = ExtractionRollback {
+        dest: None,
+        backup: None,
+        committed: false,
+    };
+
+    // Move an existing keg aside (restored on failure) instead of deleting it
+    // before the new keg is in place.
+    if dest.symlink_metadata().is_ok() {
+        let backup = dest.parent().unwrap_or(cellar).join(format!(
+            ".{}.stout-old-{}-{}",
+            version,
+            std::process::id(),
+            next_extraction_id()
+        ));
+        remove_existing(&backup)?;
+        debug!(
+            "Moving existing keg aside: {} -> {}",
+            dest.display(),
+            backup.display()
+        );
+        fs::rename(&dest, &backup)?;
+        rollback.backup = Some(backup);
+    }
+    rollback.dest = Some(dest.clone());
+
+    // Staging lives inside the Cellar, so this rename is atomic and cannot
+    // cross a filesystem boundary.
+    fs::rename(&staged_keg, &dest).map_err(|e| {
+        Error::Other(format!(
+            "failed to move completed keg {} into {}: {}",
+            staged_keg.display(),
+            dest.display(),
+            e
+        ))
+    })?;
+
+    // The staging directory (completion marker and now-empty name directory)
+    // is removed when `staging` drops.
+    info!("Extracted to {}", dest.display());
     Ok(PendingBottle {
-        path: install_path,
-        rollback: hook.rollback,
+        path: dest,
+        rollback,
+        relocation: RelocationReport::default(),
     })
 }
 
-/// Bottle-specific validation: establishes the `<name>/<version>` keg root,
-/// rejects entries outside it, and moves an existing keg aside so it can be
-/// restored if the shared extractor fails.
+/// Prefix for in-Cellar extraction staging directories.
+const STAGING_PREFIX: &str = ".stout-stage-";
+/// Marker written into a staging directory once extraction has completed.
+const STAGING_MARKER: &str = ".stout-complete";
+/// Infix of a previous keg moved aside while a new one is staged.
+const OLD_KEG_MARKER: &str = ".stout-old-";
+
+static EXTRACTION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn next_extraction_id() -> u64 {
+    EXTRACTION_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A staging directory that is removed on drop unless disarmed.
+struct StagingDir {
+    path: PathBuf,
+}
+
+impl StagingDir {
+    fn create(cellar: &Path) -> Result<Self> {
+        fs::create_dir_all(cellar)?;
+        let path = cellar.join(format!(
+            "{STAGING_PREFIX}{}-{}",
+            std::process::id(),
+            next_extraction_id()
+        ));
+        fs::create_dir(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        match fs::remove_dir_all(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(
+                "Failed to remove staging directory {}: {}",
+                self.path.display(),
+                e
+            ),
+        }
+    }
+}
+
+fn write_completion_marker(staging: &Path, install_rel: &Path) -> Result<()> {
+    let marker = staging.join(STAGING_MARKER);
+    let expected = install_rel.to_string_lossy();
+    let mut file = File::create(&marker)?;
+    file.write_all(expected.as_bytes())?;
+    file.sync_all()?;
+    let recorded = fs::read_to_string(&marker)?;
+    if recorded != expected {
+        return Err(Error::InvalidBottle(
+            "completion marker did not match the extracted keg".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn pid_from_artifact(name: &str, marker: &str) -> Option<u32> {
+    let (_, suffix) = name.split_once(marker)?;
+    suffix.split('-').next()?.parse().ok()
+}
+
+/// Remove staging directories and moved-aside kegs left by an interrupted run.
+///
+/// Artifacts owned by the current process are kept: during a parallel install
+/// this process legitimately has several staging directories and backups open.
+/// A crash leaves a fresh process, so its pid never matches the stale names.
+pub fn sweep_stale_extractions(cellar: &Path) -> Result<()> {
+    let current_pid = std::process::id();
+    let entries = match fs::read_dir(cellar) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn!("Skipping unreadable Cellar entry: {}", e);
+                continue;
+            }
+        };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+
+        if name.starts_with(STAGING_PREFIX) {
+            if pid_from_artifact(&name, STAGING_PREFIX) == Some(current_pid) {
+                continue;
+            }
+            debug!("Removing stale extraction staging {}", path.display());
+            remove_existing(&path)?;
+            continue;
+        }
+
+        if name.starts_with('.') || !path.is_dir() {
+            continue;
+        }
+
+        // Backups live beside the keg inside the package directory.
+        let children = match fs::read_dir(&path) {
+            Ok(children) => children,
+            Err(e) => {
+                warn!(
+                    "Skipping unreadable package directory {}: {}",
+                    path.display(),
+                    e
+                );
+                continue;
+            }
+        };
+        for child in children {
+            let child = match child {
+                Ok(child) => child,
+                Err(e) => {
+                    warn!("Skipping unreadable Cellar entry: {}", e);
+                    continue;
+                }
+            };
+            let child_name = child.file_name().to_string_lossy().into_owned();
+            if !child_name.contains(OLD_KEG_MARKER) {
+                continue;
+            }
+            if pid_from_artifact(&child_name, OLD_KEG_MARKER) == Some(current_pid) {
+                continue;
+            }
+            debug!("Removing stale keg backup {}", child.path().display());
+            remove_existing(&child.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Bottle-specific validation: establishes the `<name>/<version>` keg root and
+/// rejects entries outside it. The keg is built in a staging directory, so an
+/// interrupted extraction never produces something `scan_cellar` would treat
+/// as an installed package.
 struct BottleHook<'a> {
+    root: &'a Path,
     cellar: &'a Path,
     expected: Option<(&'a str, &'a str)>,
     install_path: Option<PathBuf>,
     install_rel: Option<PathBuf>,
-    rollback: ExtractionRollback,
 }
 
 impl ExtractHook for BottleHook<'_> {
@@ -269,32 +494,12 @@ impl ExtractHook for BottleHook<'_> {
                 }
             }
 
-            // Never install through a symlinked `name`/`version` path.
-            reject_symlinked_ancestor(self.cellar, &[&pkg_name, &version])?;
+            let rel_root = PathBuf::from(&*pkg_name).join(&*version);
+            // Never extract through a symlinked `name`/`version` path.
+            reject_symlinked_ancestor(self.root, &[&pkg_name, &version])?;
 
-            let dest_path = self.cellar.join(&*pkg_name).join(&*version);
-
-            // Move an existing keg aside (restored on failure) instead of
-            // deleting it before the new archive has been validated.
-            if dest_path.symlink_metadata().is_ok() {
-                let backup = dest_path.parent().unwrap_or(self.cellar).join(format!(
-                    ".{}.stout-old-{}",
-                    version,
-                    std::process::id()
-                ));
-                remove_existing(&backup)?;
-                debug!(
-                    "Moving existing keg aside: {} -> {}",
-                    dest_path.display(),
-                    backup.display()
-                );
-                std::fs::rename(&dest_path, &backup)?;
-                self.rollback.backup = Some(backup);
-            }
-            self.rollback.dest = Some(dest_path.clone());
-
-            self.install_rel = Some(PathBuf::from(&*pkg_name).join(&*version));
-            self.install_path = Some(dest_path);
+            self.install_rel = Some(rel_root.clone());
+            self.install_path = Some(self.root.join(rel_root));
         }
 
         // Every entry must live inside the keg root established by the first
@@ -309,7 +514,7 @@ impl ExtractHook for BottleHook<'_> {
             )));
         }
 
-        let dest = self.cellar.join(rel);
+        let dest = self.root.join(rel);
         let root = self.install_path.as_ref().expect("keg root set above");
 
         // Reject writes that would traverse a symlink out of the keg. This is
@@ -324,6 +529,22 @@ impl ExtractHook for BottleHook<'_> {
             return Err(ExtractError::Invalid(
                 "bottle keg root must not be a symlink".to_string(),
             ));
+        }
+
+        // Relative symlink targets are validated by the shared extractor
+        // against the staging tree, which sits one level deeper than the final
+        // keg. Re-validate against the final Cellar location so a link that is
+        // safe in staging cannot escape after the atomic move.
+        if entry.header().entry_type() == tar::EntryType::Symlink {
+            let target = entry.link_name()?.unwrap_or_default().into_owned();
+            let final_dest = self.cellar.join(rel);
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                final_dest.parent().unwrap_or(self.cellar).join(&target)
+            };
+            ensure_within_root(allowed_symlink_root(self.cellar).as_path(), &resolved)
+                .map_err(|e| ExtractError::UnsafePath(e.to_string()))?;
         }
 
         Ok(())
@@ -482,12 +703,77 @@ const SCAN_SKIP_EXTENSIONS: &[&str] = &[
     "gz", "bz2", "xz", "zst", "zip", "tar", "png", "jpg", "jpeg", "gif", "ico", "bmp", "tiff",
     "webp", "ttf", "otf", "woff", "woff2", "pyc", "pyo", "class", "jar", "db", "sqlite", "wasm",
 ];
-/// Relocate Homebrew placeholders in the extracted bottle
+/// Files touched by [`relocate_bottle`].
 ///
-/// Replaces @@HOMEBREW_PREFIX@@ and similar placeholders with actual paths
-pub fn relocate_bottle(install_path: impl AsRef<Path>, prefix: impl AsRef<Path>) -> Result<usize> {
+/// Paths are relative to the keg root, so they can be written into
+/// `INSTALL_RECEIPT.json` (and compared across machines) directly.
+#[derive(Debug, Default, Clone)]
+pub struct RelocationReport {
+    /// Files whose contents were rewritten (text placeholders and ELF/Mach-O
+    /// embedded strings).
+    pub changed_files: Vec<PathBuf>,
+    /// Mach-O files whose load commands were rewritten.
+    pub linkage_files: Vec<PathBuf>,
+}
+
+impl RelocationReport {
+    /// Number of files whose contents changed.
+    pub fn changed_count(&self) -> usize {
+        self.changed_files.len()
+    }
+
+    /// Whether relocation touched anything at all.
+    pub fn is_empty(&self) -> bool {
+        self.changed_files.is_empty() && self.linkage_files.is_empty()
+    }
+}
+
+/// Relocate Homebrew placeholders in the extracted bottle.
+///
+/// Replaces @@HOMEBREW_PREFIX@@ and similar placeholders with actual paths.
+/// Returns the relative paths that were changed so the caller can record them
+/// in the install receipt.
+pub fn relocate_bottle(
+    install_path: impl AsRef<Path>,
+    prefix: impl AsRef<Path>,
+) -> Result<RelocationReport> {
+    relocate_bottle_with_manifest(install_path, prefix, None)
+}
+
+/// Relocate a bottle using optional manifest hints.
+///
+/// When the manifest records that the bottle was built for `prefix` (or marks
+/// relocation as unnecessary), no file is read. When it lists the files that
+/// embed the build prefix, only those files are relocated; anything unexpected
+/// falls back to the full-keg scan so correctness never depends on the hint.
+pub fn relocate_bottle_with_manifest(
+    install_path: impl AsRef<Path>,
+    prefix: impl AsRef<Path>,
+    manifest: Option<&stout_fetch::BottleManifest>,
+) -> Result<RelocationReport> {
     let install_path = install_path.as_ref();
     let prefix = prefix.as_ref();
+    let prefix_str = prefix.to_string_lossy();
+
+    if let Some(manifest) = manifest {
+        if manifest.relocation_unnecessary(&prefix_str) {
+            debug!(
+                "Skipping relocation for {}: bottle was built for {}",
+                install_path.display(),
+                prefix_str
+            );
+            return Ok(RelocationReport::default());
+        }
+        if manifest.has_relocation_hints() {
+            return relocate_selected(install_path, prefix, manifest);
+        }
+    }
+
+    relocate_full(install_path, prefix)
+}
+
+/// Full-keg relocation used when no usable manifest is available.
+fn relocate_full(install_path: &Path, prefix: &Path) -> Result<RelocationReport> {
     let cellar = prefix.join("Cellar");
 
     let prefix_str = prefix.to_string_lossy();
@@ -495,7 +781,6 @@ pub fn relocate_bottle(install_path: impl AsRef<Path>, prefix: impl AsRef<Path>)
 
     // Walk all files, then process in parallel
     let files = walkdir(install_path)?;
-    let relocated_count = AtomicUsize::new(0);
 
     // Clean up orphaned relocation temp files from interrupted runs. Keep the
     // old suffix check too: earlier releases never produced it, but a stale
@@ -526,67 +811,285 @@ pub fn relocate_bottle(install_path: impl AsRef<Path>, prefix: impl AsRef<Path>)
     }
     let groups: Vec<Vec<PathBuf>> = groups.into_values().collect();
 
-    groups.par_iter().try_for_each(|group| -> Result<()> {
-        let Some(primary) = group.first() else {
-            return Ok(());
-        };
-
-        // Relocation failures must abort the install: a partially-relocated
-        // keg cannot be committed as a success.
-        let modified = if is_elf_binary(primary) {
-            relocate_elf_binary(primary, &prefix_str)?
-        } else if is_macho_binary(primary) {
-            #[cfg(target_os = "macos")]
-            {
-                relocate_macho_binary(primary, &prefix_str, &cellar_str)?
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                false
-            }
-        } else {
-            relocate_file(primary, &prefix_str, &cellar_str)?
-        };
-
-        if modified {
-            relocated_count.fetch_add(1, Ordering::Relaxed);
-        }
-
-        // If the representative's inode changed (atomic write,
-        // install_name_tool, codesign), the siblings still reference the old
-        // bytes. Recreate them as hardlinks to the relocated file.
-        for sibling in &group[1..] {
-            let same_inode = match (fs::metadata(primary), fs::metadata(sibling)) {
-                (Ok(a), Ok(b)) => a.ino() == b.ino(),
-                _ => false,
+    // Each entry is the set of names sharing an inode that changed, and whether
+    // the change came from Mach-O load-command rewriting.
+    let reports = groups
+        .par_iter()
+        .map(|group| -> Result<Option<(Vec<PathBuf>, bool)>> {
+            let Some(primary) = group.first() else {
+                return Ok(None);
             };
-            if same_inode {
-                continue;
+
+            // Relocation failures must abort the install: a partially-relocated
+            // keg cannot be committed as a success.
+            let is_macho = is_macho_binary(primary);
+            let modified = if is_elf_binary(primary) {
+                relocate_elf_binary(primary, &prefix_str)?
+            } else if is_macho {
+                #[cfg(target_os = "macos")]
+                {
+                    relocate_macho_binary(primary, &prefix_str, &cellar_str)?
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    false
+                }
+            } else {
+                relocate_file(primary, &prefix_str, &cellar_str)?
+            };
+
+            // If the representative's inode changed (atomic write,
+            // install_name_tool, codesign), the siblings still reference the
+            // old bytes. Recreate them as hardlinks to the relocated file.
+            for sibling in &group[1..] {
+                let same_inode = match (fs::metadata(primary), fs::metadata(sibling)) {
+                    (Ok(a), Ok(b)) => a.ino() == b.ino(),
+                    _ => false,
+                };
+                if same_inode {
+                    continue;
+                }
+                match fs::remove_file(sibling).and_then(|_| fs::hard_link(primary, sibling)) {
+                    Ok(()) => debug!(
+                        "Restored hardlink {} -> {}",
+                        sibling.display(),
+                        primary.display()
+                    ),
+                    Err(e) => warn!(
+                        "Failed to restore hardlink {} -> {}: {}",
+                        sibling.display(),
+                        primary.display(),
+                        e
+                    ),
+                }
             }
-            match fs::remove_file(sibling).and_then(|_| fs::hard_link(primary, sibling)) {
-                Ok(()) => debug!(
-                    "Restored hardlink {} -> {}",
-                    sibling.display(),
-                    primary.display()
-                ),
-                Err(e) => warn!(
-                    "Failed to restore hardlink {} -> {}: {}",
-                    sibling.display(),
-                    primary.display(),
-                    e
-                ),
+
+            Ok(modified.then(|| (group.clone(), is_macho)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut report = RelocationReport::default();
+    for (paths, is_macho) in reports.into_iter().flatten() {
+        for path in paths {
+            let relative = path
+                .strip_prefix(install_path)
+                .unwrap_or(path.as_path())
+                .to_path_buf();
+            report.changed_files.push(relative.clone());
+            if is_macho {
+                report.linkage_files.push(relative);
             }
         }
+    }
+    report.changed_files.sort();
+    report.changed_files.dedup();
+    report.linkage_files.sort();
+    report.linkage_files.dedup();
 
-        Ok(())
-    })?;
-
-    let count = relocated_count.load(Ordering::Relaxed);
-    if count > 0 {
-        debug!("Relocated {} files", count);
+    if !report.changed_files.is_empty() {
+        debug!("Relocated {} files", report.changed_files.len());
     }
 
-    Ok(count)
+    Ok(report)
+}
+
+/// Relocate only the files named by a bottle manifest.
+///
+/// A referenced file that is missing from the keg means the manifest does not
+/// describe this archive; the caller falls back to the full scan instead of
+/// leaving files unrelocated.
+fn relocate_selected(
+    install_path: &Path,
+    prefix: &Path,
+    manifest: &stout_fetch::BottleManifest,
+) -> Result<RelocationReport> {
+    let cellar = prefix.join("Cellar");
+    let prefix_str = prefix.to_string_lossy();
+    let cellar_str = cellar.to_string_lossy();
+
+    struct SelectedFile {
+        full: PathBuf,
+        rel: PathBuf,
+        linkage: bool,
+        dev: u64,
+        ino: u64,
+    }
+
+    let linkage: HashSet<&Path> = manifest
+        .linkage_files
+        .iter()
+        .map(PathBuf::as_path)
+        .collect();
+    let mut seen: HashSet<&Path> = HashSet::new();
+    let mut files: Vec<SelectedFile> = Vec::new();
+    let mut missing = false;
+
+    for (rel, listed_as_linkage) in manifest
+        .changed_files
+        .iter()
+        .map(|path| (path, false))
+        .chain(manifest.linkage_files.iter().map(|path| (path, true)))
+    {
+        if !seen.insert(rel.as_path()) {
+            continue;
+        }
+        // A file listed in both collections needs load-command relocation.
+        let is_linkage = listed_as_linkage || linkage.contains(rel.as_path());
+        let requested = install_path.join(rel);
+        let full = ensure_within_root(install_path, &requested).map_err(|e| {
+            Error::InvalidBottle(format!(
+                "bottle manifest path '{}' escapes the keg: {}",
+                rel.display(),
+                e
+            ))
+        })?;
+        let metadata = match fs::symlink_metadata(&full) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                debug!(
+                    "Skipping bottle manifest path that is not a regular file: {}",
+                    requested.display()
+                );
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing = true;
+                continue;
+            }
+            Err(e) => return Err(Error::Io(e)),
+        };
+        files.push(SelectedFile {
+            full,
+            rel: rel.clone(),
+            linkage: is_linkage,
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        });
+    }
+
+    if missing {
+        debug!(
+            "Bottle manifest references files missing from {}; falling back to full relocation",
+            install_path.display()
+        );
+        return relocate_full(install_path, prefix);
+    }
+    if files.is_empty() {
+        return relocate_full(install_path, prefix);
+    }
+
+    // Hardlinked names share an inode; relocate one representative and restore
+    // the other selected names as links to the rewritten file.
+    let mut groups: HashMap<(u64, u64), Vec<SelectedFile>> = HashMap::new();
+    for file in files {
+        groups.entry((file.dev, file.ino)).or_default().push(file);
+    }
+    let groups: Vec<Vec<SelectedFile>> = groups.into_values().collect();
+
+    let reports = groups
+        .par_iter()
+        .map(|group| -> Result<Option<(Vec<PathBuf>, bool)>> {
+            let Some(primary) = group.first() else {
+                return Ok(None);
+            };
+            let is_linkage = group.iter().any(|file| file.linkage);
+            let modified = if is_linkage {
+                relocate_linkage(&primary.full, &prefix_str, &cellar_str)?
+            } else {
+                relocate_changed(&primary.full, &prefix_str, &cellar_str)?
+            };
+
+            for sibling in &group[1..] {
+                let same_inode = match (fs::metadata(&primary.full), fs::metadata(&sibling.full)) {
+                    (Ok(a), Ok(b)) => a.ino() == b.ino(),
+                    _ => false,
+                };
+                if same_inode {
+                    continue;
+                }
+                match fs::remove_file(&sibling.full)
+                    .and_then(|_| fs::hard_link(&primary.full, &sibling.full))
+                {
+                    Ok(()) => debug!(
+                        "Restored hardlink {} -> {}",
+                        sibling.full.display(),
+                        primary.full.display()
+                    ),
+                    Err(e) => warn!(
+                        "Failed to restore hardlink {} -> {}: {}",
+                        sibling.full.display(),
+                        primary.full.display(),
+                        e
+                    ),
+                }
+            }
+
+            Ok(modified.then(|| {
+                (
+                    group.iter().map(|file| file.rel.clone()).collect(),
+                    is_linkage,
+                )
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut report = RelocationReport::default();
+    for (paths, is_linkage) in reports.into_iter().flatten() {
+        for path in paths {
+            report.changed_files.push(path.clone());
+            if is_linkage {
+                report.linkage_files.push(path);
+            }
+        }
+    }
+    report.changed_files.sort();
+    report.changed_files.dedup();
+    report.linkage_files.sort();
+    report.linkage_files.dedup();
+
+    if !report.changed_files.is_empty() {
+        debug!(
+            "Relocated {} manifest-selected file(s)",
+            report.changed_files.len()
+        );
+    }
+    Ok(report)
+}
+
+/// Relocate a manifest `changed_files` entry (text, ELF, or Mach-O).
+fn relocate_changed(path: &Path, prefix: &str, cellar: &str) -> Result<bool> {
+    if is_elf_binary(path) {
+        relocate_elf_binary(path, prefix)
+    } else if is_macho_binary(path) {
+        #[cfg(target_os = "macos")]
+        {
+            relocate_macho_binary(path, prefix, cellar)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(false)
+        }
+    } else {
+        relocate_file(path, prefix, cellar)
+    }
+}
+
+/// Relocate a manifest `linkage_files` entry (Mach-O load commands).
+fn relocate_linkage(path: &Path, prefix: &str, cellar: &str) -> Result<bool> {
+    if is_macho_binary(path) {
+        #[cfg(target_os = "macos")]
+        {
+            relocate_macho_binary(path, prefix, cellar)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(false)
+        }
+    } else if is_elf_binary(path) {
+        relocate_elf_binary(path, prefix)
+    } else {
+        relocate_file(path, prefix, cellar)
+    }
 }
 
 /// Verify that no symlink in an extracted tree resolves outside `root`.
