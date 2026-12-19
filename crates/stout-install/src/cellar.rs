@@ -170,6 +170,45 @@ fn is_safe_package_name(name: &str) -> bool {
         && name != ".."
 }
 
+/// Compare two version strings by their numeric components, then by Homebrew
+/// revision suffix (`_N`). Used to pick the newest version instead of relying
+/// on a lexical sort (where `1.10` would sort before `1.9`).
+fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    fn split_revision(v: &str) -> (&str, u32) {
+        match v.rsplit_once('_') {
+            Some((base, rev)) => (base, rev.parse().unwrap_or(0)),
+            None => (v, 0),
+        }
+    }
+
+    fn components(v: &str) -> Vec<&str> {
+        v.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    let (a_base, a_rev) = split_revision(a);
+    let (b_base, b_rev) = split_revision(b);
+
+    let ac = components(a_base);
+    let bc = components(b_base);
+    for (x, y) in ac.iter().zip(bc.iter()) {
+        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+            _ => x.cmp(y),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    match ac.len().cmp(&bc.len()) {
+        Ordering::Equal => a_rev.cmp(&b_rev),
+        other => other,
+    }
+}
+
 /// Scan version subdirectories for a single package, picking the best version.
 fn scan_package_versions(pkg_dir: &Path, name: &str) -> Result<Option<CellarPackage>> {
     let mut versions: Vec<String> = Vec::new();
@@ -198,9 +237,26 @@ fn scan_package_versions(pkg_dir: &Path, name: &str) -> Result<Option<CellarPack
         return Ok(None);
     }
 
-    // Sort versions — pick linked version or latest (last after sort)
-    versions.sort();
-    let version = versions.last().unwrap().clone();
+    // Prefer the version linked under `<prefix>/opt/<name>` — Homebrew keeps a
+    // stable `opt` symlink pointing at the currently-linked version.
+    let mut version: Option<String> = None;
+    if let Some(prefix) = pkg_dir.parent().and_then(|p| p.parent()) {
+        let opt_link = prefix.join("opt").join(name);
+        if let Ok(target) = std::fs::read_link(&opt_link) {
+            if let Some(linked) = target.file_name().and_then(|n| n.to_str()) {
+                if versions.iter().any(|known| known == linked) {
+                    version = Some(linked.to_string());
+                }
+            }
+        }
+    }
+
+    // Otherwise pick the newest version using version-aware comparison.
+    let version = version.unwrap_or_else(|| {
+        let mut sorted = versions.clone();
+        sorted.sort_by(|a, b| compare_versions(a, b));
+        sorted.pop().expect("versions is non-empty")
+    });
 
     let version_path = pkg_dir.join(&version);
     let receipt_path = version_path.join("INSTALL_RECEIPT.json");

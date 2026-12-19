@@ -12,6 +12,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tar::{Archive, EntryType};
 use tracing::{debug, info, warn};
 
+/// Maximum total decompressed size of a bottle archive. Bounds gzip bombs so a
+/// malicious (or corrupt) bottle cannot fill the disk.
+const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum number of entries accepted from a bottle archive.
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+
 /// Returns true if `s` is safe to use as a single path component beneath a
 /// trusted root: non-empty, not `.`/`..`, no path separators, no NUL.
 pub(crate) fn is_safe_component(s: &str) -> bool {
@@ -152,13 +158,16 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
 
     let file = File::open(bottle_path)?;
     let decoder = GzDecoder::new(file);
-    let mut archive = Archive::new(decoder);
+    // Cap the total decompressed stream so a gzip bomb cannot exhaust the disk.
+    // A limit of `MAX + 1` lets us detect truncation after the archive is read.
+    let mut archive = Archive::new(decoder.take(MAX_EXTRACTED_BYTES + 1));
 
     // Create cellar if it doesn't exist
     create_dir_all_force(cellar)?;
 
     let mut install_path: Option<PathBuf> = None;
     let mut hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut entry_count: usize = 0;
 
     // Single-pass extraction: regular entries are extracted immediately,
     // hardlinks are collected and resolved in a post-pass. This is required
@@ -169,6 +178,13 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
     // extraction goes through `Entry::unpack_in(cellar)` which refuses `..`,
     // absolute paths, and symlinks that would escape the destination.
     for entry in archive.entries()? {
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(Error::InvalidBottle(format!(
+                "bottle exceeds maximum entry count of {}",
+                MAX_ARCHIVE_ENTRIES
+            )));
+        }
         let mut entry = entry?;
         let path = entry.path()?.to_path_buf();
 
@@ -202,9 +218,9 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
                 let dest_path = cellar.join(&*pkg_name).join(&*version);
 
                 // Remove existing directory (from previous failed/partial install).
-                if dest_path.exists() {
+                if dest_path.symlink_metadata().is_ok() {
                     debug!("Removing existing directory: {}", dest_path.display());
-                    std::fs::remove_dir_all(&dest_path)?;
+                    remove_existing(&dest_path)?;
                 }
 
                 install_path = Some(dest_path);
@@ -255,6 +271,15 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
                 }
             }
         }
+    }
+
+    // If the decoder hit the decompression cap, the archive was truncated: the
+    // `Take` reader is exhausted (limit == 0) rather than at real EOF.
+    if archive.into_inner().limit() == 0 {
+        return Err(Error::InvalidBottle(format!(
+            "bottle exceeds maximum decompressed size of {} bytes",
+            MAX_EXTRACTED_BYTES
+        )));
     }
 
     // Post-pass: resolve hardlinks
@@ -552,6 +577,68 @@ pub fn relocate_bottle(install_path: impl AsRef<Path>, prefix: impl AsRef<Path>)
     Ok(count)
 }
 
+/// Verify that no symlink in an extracted tree resolves outside `root`.
+///
+/// Prevents archive symlink-escape attacks for extractions that do not go
+/// through the bottle path (`extract_bottle`). Symlinks are inspected with
+/// `entry.file_type()`, which reports a link without following it, so the walk
+/// never descends through a symlinked directory.
+pub(crate) fn verify_extracted_tree(root: &Path) -> Result<()> {
+    if !root.exists() {
+        return Ok(());
+    }
+
+    let root_norm = normalize_lexical(root);
+    let mut stack = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!(
+                    "Could not read {} while verifying extraction: {}",
+                    dir.display(),
+                    e
+                );
+                continue;
+            }
+        };
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+
+            let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => continue,
+            };
+
+            if file_type.is_symlink() {
+                let target = fs::read_link(&path)?;
+                let resolved = if target.is_absolute() {
+                    target.clone()
+                } else {
+                    path.parent().unwrap_or(root).join(&target)
+                };
+                if !normalize_lexical(&resolved).starts_with(&root_norm) {
+                    return Err(Error::Archive(format!(
+                        "symlink escapes extraction directory: {} -> {}",
+                        path.display(),
+                        target.display()
+                    )));
+                }
+            } else if file_type.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Recursively walk a directory and return all file paths
 fn walkdir(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
@@ -564,10 +651,16 @@ fn walkdir_recursive(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
-            let ft = fs::symlink_metadata(&path)?.file_type();
+            let ft = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta.file_type(),
+                Err(e) => {
+                    warn!("Skipping unreadable entry {}: {}", path.display(), e);
+                    continue;
+                }
+            };
             if ft.is_dir() {
                 walkdir_recursive(&path, files)?;
-            } else if !ft.is_symlink() || !path.is_dir() {
+            } else {
                 files.push(path);
             }
         }
@@ -616,25 +709,22 @@ fn relocate_file(path: &Path, prefix: &str, cellar: &str) -> Result<bool> {
 
     // Perform replacements
     let library = format!("{}/Library", prefix);
-    let java_home = std::process::Command::new("/usr/libexec/java_home")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "/Library/Java/JavaVirtualMachines".to_string());
-    let pairs: &[(&[u8], &[u8])] = &[
+    let mut pairs: Vec<(&[u8], &[u8])> = vec![
         (PH_PREFIX, prefix.as_bytes()),
         (PH_CELLAR, cellar.as_bytes()),
         (PH_LIBRARY, library.as_bytes()),
         (PH_REPOSITORY, prefix.as_bytes()),
-        (PH_JAVA, java_home.as_bytes()),
     ];
+    // Only spawn `/usr/libexec/java_home` when the java placeholder is actually
+    // present, and resolve it at most once per process.
+    if memmem::find(&contents, PH_JAVA).is_some() {
+        pairs.push((PH_JAVA, java_home().as_bytes()));
+    }
 
     let mut new_contents = contents;
     let mut modified = false;
 
-    for &(needle, replacement) in pairs {
+    for &(needle, replacement) in &pairs {
         let after = replace_bytes(&new_contents, needle, replacement);
         if after != new_contents {
             modified = true;
@@ -864,13 +954,22 @@ fn replace_homebrew_placeholders(s: &str, prefix: &str, cellar: &str) -> String 
 
 #[cfg(target_os = "macos")]
 fn java_home_path() -> String {
-    std::process::Command::new("/usr/libexec/java_home")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "/Library/Java/JavaVirtualMachines".to_string())
+    java_home().to_string()
+}
+
+/// Resolve the Java home once per process, lazily. Callers only invoke this
+/// when a file actually contains the `@@HOMEBREW_JAVA@@` placeholder.
+fn java_home() -> &'static str {
+    static JAVA_HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    JAVA_HOME.get_or_init(|| {
+        std::process::Command::new("/usr/libexec/java_home")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "/Library/Java/JavaVirtualMachines".to_string())
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1088,8 +1187,34 @@ pub fn scan_unrelocated_files(install_path: impl AsRef<Path>) -> Result<Vec<Path
         }
 
         if let Ok(mut file) = File::open(&entry) {
-            let mut buf = Vec::new();
-            if file.read_to_end(&mut buf).is_ok() && finder.find(&buf).is_some() {
+            // Stream the file in chunks instead of loading it wholesale, so
+            // scanning a Cellar does not read every executable into RAM.
+            let mut chunk = vec![0u8; 64 * 1024];
+            let mut carry: Vec<u8> = Vec::new();
+            let keep = HOMEBREW_MARKER.len().saturating_sub(1);
+            let mut found = false;
+
+            loop {
+                match file.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut window = Vec::with_capacity(carry.len() + n);
+                        window.extend_from_slice(&carry);
+                        window.extend_from_slice(&chunk[..n]);
+
+                        if finder.find(&window).is_some() {
+                            found = true;
+                            break;
+                        }
+
+                        let start = window.len().saturating_sub(keep);
+                        carry = window[start..].to_vec();
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if found {
                 unrelocated.push(entry);
             }
         }
@@ -1120,18 +1245,46 @@ pub fn scan_cellar_unrelocated(
 /// Unlike std::fs::create_dir_all, this will remove files that exist where
 /// directories need to be created.
 pub(crate) fn create_dir_all_force(path: &Path) -> std::io::Result<()> {
-    // First try the normal way
-    if path.exists() && path.is_dir() {
-        return Ok(());
+    fn symlinked(path: &Path) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("refusing to create directory through symlink: {}", path.display()),
+        )
     }
 
-    // Collect all ancestors that need to be checked
+    // Fast path: already a real directory. Use `symlink_metadata` so a planted
+    // symlink-to-directory is rejected instead of being followed.
+    if let Ok(meta) = path.symlink_metadata() {
+        if meta.file_type().is_symlink() {
+            return Err(symlinked(path));
+        }
+        if meta.is_dir() {
+            return Ok(());
+        }
+    }
+
+    // Collect all ancestors that need to be created, stopping at the first
+    // existing real directory. Any symlinked component encountered on the way
+    // is rejected (unless it is above the first already-existing real dir, so
+    // system symlinks such as `/var` are not falsely flagged).
     let mut to_create: Vec<&Path> = Vec::new();
     let mut current = path;
 
-    // Find the first ancestor that exists
-    while !current.exists() {
-        to_create.push(current);
+    loop {
+        match current.symlink_metadata() {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(symlinked(current));
+                }
+                if meta.is_dir() {
+                    break;
+                }
+                // Existing non-directory: remove it below, then continue up.
+                to_create.push(current);
+            }
+            Err(_) => to_create.push(current),
+        }
+
         match current.parent() {
             Some(p) if !p.as_os_str().is_empty() => current = p,
             _ => break,
@@ -1139,14 +1292,20 @@ pub(crate) fn create_dir_all_force(path: &Path) -> std::io::Result<()> {
     }
     to_create.reverse();
 
-    // Check each ancestor - if any is a file, remove it
+    // Check each ancestor - if any is a file, remove it. Symlinked components
+    // are never removed or traversed.
     for dir_path in &to_create {
-        if dir_path.symlink_metadata().is_ok() && !dir_path.is_dir() {
-            debug!(
-                "Removing conflicting file at {}: need directory",
-                dir_path.display()
-            );
-            std::fs::remove_file(dir_path)?;
+        if let Ok(meta) = dir_path.symlink_metadata() {
+            if meta.file_type().is_symlink() {
+                return Err(symlinked(dir_path));
+            }
+            if !meta.is_dir() {
+                debug!(
+                    "Removing conflicting file at {}: need directory",
+                    dir_path.display()
+                );
+                std::fs::remove_file(dir_path)?;
+            }
         }
     }
 

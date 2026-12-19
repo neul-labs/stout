@@ -4,9 +4,12 @@
 //! when pre-built bottles are not available for the current platform.
 
 use crate::error::{BuildError, Error, Result};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Read;
+use std::{path::{Path, PathBuf}, process::Command};
 use tracing::{debug, info};
+
+/// Maximum total decompressed size of a source archive.
+const MAX_SOURCE_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Build configuration
 #[derive(Debug, Clone)]
@@ -159,10 +162,24 @@ impl SourceBuilder {
 
         let file = std::fs::File::open(archive_path)?;
         let decoder = GzDecoder::new(file);
-        let mut archive = Archive::new(decoder);
+        let mut archive = Archive::new(decoder.take(MAX_SOURCE_EXTRACTED_BYTES + 1));
 
         // Extract to work directory
         archive.unpack(&self.work_dir)?;
+
+        // Detect a truncated (over-cap) stream: the `Take` reader is exhausted.
+        if archive.into_inner().limit() == 0 {
+            return Err(Error::Build(BuildError::ExtractionFailed {
+                package: self.config.name.clone(),
+                reason: format!(
+                    "source archive exceeds maximum decompressed size of {} bytes",
+                    MAX_SOURCE_EXTRACTED_BYTES
+                ),
+            }));
+        }
+
+        // Never trust archive symlinks: refuse any that escape the work dir.
+        crate::extract::verify_extracted_tree(&self.work_dir)?;
 
         // Find the extracted directory (usually name-version)
         let expected_dir = format!("{}-{}", self.config.name, self.config.version);
