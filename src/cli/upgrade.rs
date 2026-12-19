@@ -59,24 +59,33 @@ pub async fn run(args: Args) -> Result<()> {
     let config = Config::load(&paths)?;
 
     // Sync state with Cellar/Caskroom before upgrading
-    // This removes orphaned entries that would otherwise accumulate
-    println!("\n{}...", style("Reconciling state").cyan());
-    let sync_changes = crate::cli::sync::detect_drift(&InstalledPackages::load(&paths)?, &paths)?;
-    if !sync_changes.is_empty() {
-        let mut installed = InstalledPackages::load(&paths)?;
-        match crate::cli::sync::apply_changes(&mut installed, &sync_changes, &paths, false) {
-            Ok(count) if count > 0 => {
-                installed.save(&paths)?;
-                println!(
-                    "  {} Cleaned up {} orphaned state entries",
-                    style("✓").cyan(),
-                    count
-                );
-            }
-            _ => {}
-        }
+    // This removes orphaned entries that would otherwise accumulate.
+    // A dry run must not modify persistent state.
+    if args.dry_run {
+        println!(
+            "\n{}...",
+            style("Skipping state reconcile (dry run)").cyan()
+        );
     } else {
-        println!("  {} State is in sync", style("✓").green());
+        println!("\n{}...", style("Reconciling state").cyan());
+        let sync_changes =
+            crate::cli::sync::detect_drift(&InstalledPackages::load(&paths)?, &paths)?;
+        if !sync_changes.is_empty() {
+            let mut installed = InstalledPackages::load(&paths)?;
+            match crate::cli::sync::apply_changes(&mut installed, &sync_changes, &paths, false) {
+                Ok(count) if count > 0 => {
+                    installed.save(&paths)?;
+                    println!(
+                        "  {} Cleaned up {} orphaned state entries",
+                        style("✓").cyan(),
+                        count
+                    );
+                }
+                _ => {}
+            }
+        } else {
+            println!("  {} State is in sync", style("✓").green());
+        }
     }
 
     // Auto-update index if needed (unless --no-update flag is set)
@@ -89,21 +98,24 @@ pub async fn run(args: Args) -> Result<()> {
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;
 
-    // Check if index is outdated and auto-update
-    if let Ok(Some(manifest)) = sync.check_update(&db).await {
-        let current_version = db
-            .version()
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "unknown".to_string());
-        println!(
-            "{} Index is outdated ({} → {}). Updating...",
-            style("!").yellow(),
-            current_version,
-            manifest.version
-        );
-        sync.sync_index(paths.index_db()).await?;
-        println!("  {} Index updated", style("✓").green());
+    // Check if index is outdated and auto-update. A dry run must not modify
+    // the index (or perform network writes), so skip the update entirely.
+    if !args.dry_run {
+        if let Ok(Some(manifest)) = sync.check_update(&db).await {
+            let current_version = db
+                .version()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "unknown".to_string());
+            println!(
+                "{} Index is outdated ({} → {}). Updating...",
+                style("!").yellow(),
+                current_version,
+                manifest.version
+            );
+            sync.sync_index(paths.index_db()).await?;
+            println!("  {} Index updated", style("✓").green());
+        }
     }
 
     // Reopen database after potential update
@@ -422,7 +434,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     let upgradable = remaining_upgradable;
 
-    if upgradable.is_empty() && !already_upgraded.is_empty() {
+    if upgradable.is_empty() && !already_upgraded.is_empty() && cask_upgrades.is_empty() {
         installed.save(&paths)?;
         println!(
             "\n{} {} packages (all already upgraded externally)",

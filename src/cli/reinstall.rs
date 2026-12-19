@@ -123,6 +123,8 @@ pub async fn run(args: Args) -> Result<()> {
                 jobs: None,
                 cc: None,
                 cxx: None,
+                build_deps: formula.build_deps().to_vec(),
+                tool_deps: formula.tool_deps(),
             };
 
             if !stout_install::is_safe_component(name) {
@@ -186,6 +188,7 @@ pub async fn run(args: Args) -> Result<()> {
                 prefix: paths.prefix.clone(),
                 cellar: paths.cellar.clone(),
                 build_deps: formula.build_deps().to_vec(),
+                tool_deps: formula.tool_deps(),
                 jobs: None,
                 cc: None,
                 cxx: None,
@@ -287,7 +290,27 @@ pub async fn run(args: Args) -> Result<()> {
 
         // Link new version — use overwrite since we own this package
         println!("  {} Linking...", style("•").dim());
-        let result = link_package(&install_path, &paths.prefix, true)?;
+        let result = match link_package(&install_path, &paths.prefix, true) {
+            Ok(result) => result,
+            Err(e) => {
+                // Restore the previous keg's links so a link failure does not
+                // leave the package completely unlinked.
+                if old_install_path.exists() {
+                    match link_package(&old_install_path, &paths.prefix, true) {
+                        Ok(_) => eprintln!(
+                            "  {} Restored links for the previous version",
+                            style("!").yellow()
+                        ),
+                        Err(restore_err) => eprintln!(
+                            "  {} Failed to restore previous links: {}",
+                            style("!").yellow(),
+                            restore_err
+                        ),
+                    }
+                }
+                return Err(e.into());
+            }
+        };
         if !result.overwritten.is_empty() {
             println!(
                 "  {} {} conflicting symlink(s) overwritten",

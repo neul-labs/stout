@@ -381,6 +381,13 @@ async fn install_tap_formulas(
         }
     );
 
+    if args.dry_run {
+        for name in formulas {
+            println!("  {} {} [dry-run]", style("✓").green(), name);
+        }
+        return Ok(0);
+    }
+
     for name in formulas {
         println!("  {} {}", style("Installing").yellow(), name);
 
@@ -392,6 +399,14 @@ async fn install_tap_formulas(
         // For tap formulas, extract just the formula name (last component) for cellar paths
         // This keeps the cellar structure consistent with Homebrew (package name only, not full tap path)
         let formula_name = name.split('/').next_back().unwrap_or(name.as_str());
+        // The CLI argument supplies this component; it is joined into Cellar
+        // and cache paths, so reject traversal/unsafe names before any use.
+        if !stout_install::is_safe_component(formula_name) {
+            bail!(
+                "Refusing to install formula with unsafe name '{}'",
+                formula_name
+            );
+        }
 
         // For tap formulas, treat pre-built binaries (from stable URL) as if they were bottles
         // Extract and link them directly instead of building from source
@@ -1126,6 +1141,7 @@ async fn install_formulas(
                 prefix: paths.prefix.clone(),
                 cellar: paths.cellar.clone(),
                 build_deps: formula.build_deps().to_vec(),
+                tool_deps: formula.tool_deps(),
                 jobs: args.jobs,
                 cc: args.cc.clone(),
                 cxx: args.cxx.clone(),
@@ -1201,6 +1217,8 @@ async fn install_formulas(
                 jobs: args.jobs,
                 cc: args.cc.clone(),
                 cxx: args.cxx.clone(),
+                build_deps: formula.build_deps().to_vec(),
+                tool_deps: formula.tool_deps(),
             };
 
             if !stout_install::is_safe_component(&step.name) {

@@ -328,6 +328,15 @@ impl MirrorClient {
             }
             file.sync_all()?;
         }
+        // NamedTempFile is created 0600; cached downloads should be readable
+        // by other tools/users consuming the cache.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tmp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o644))
+                .map_err(Error::CreateDir)?;
+        }
         tmp.persist(&dest_file)
             .map_err(|e| Error::CreateDir(e.error))?;
 

@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_index::Database;
-use stout_install::unlink_package;
+use stout_install::{scan_cellar, unlink_package};
 use stout_state::{InstalledPackages, Paths};
 
 use super::services;
@@ -30,27 +30,39 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Find orphaned packages (installed as a dependency, not explicitly
     // requested, and not needed by any installed or untracked consumer).
+    //
+    // Scan the Cellar once (receipts are read for every keg) and resolve to a
+    // fixed point: a package protected only by another orphan must also be
+    // removed in this run.
+    let cellar_packages = scan_cellar(&paths.cellar).unwrap_or_default();
+    let mut candidates: Vec<String> = installed
+        .iter()
+        .filter(|(_, pkg)| !pkg.requested)
+        .map(|(name, _)| name.clone())
+        .collect();
     let mut orphans: Vec<String> = Vec::new();
 
-    for name in installed.names() {
-        let pkg = installed
-            .get(name)
-            .with_context(|| format!("failed to get package '{}' from installed", name))?;
-
-        // Skip if explicitly requested by user
-        if pkg.requested {
-            continue;
+    loop {
+        let mut remaining: Vec<String> = Vec::new();
+        let mut changed = false;
+        for name in candidates {
+            let dependents = super::uninstall::find_dependents_with_cellar(
+                &name,
+                &installed,
+                &cellar_packages,
+                db.as_ref(),
+            );
+            if dependents.iter().any(|dep| !orphans.contains(dep)) {
+                remaining.push(name);
+            } else {
+                orphans.push(name);
+                changed = true;
+            }
         }
-
-        // Reuse the same three-source dependent check as `uninstall` (stout
-        // state, index database, and Cellar receipts) so that a package which
-        // is only consumed by a brew-installed/untracked dependent is still
-        // protected from removal.
-        if !super::uninstall::find_dependents(name, &installed, &paths, db.as_ref()).is_empty() {
-            continue;
+        candidates = remaining;
+        if !changed {
+            break;
         }
-
-        orphans.push(name.to_string());
     }
 
     if orphans.is_empty() {

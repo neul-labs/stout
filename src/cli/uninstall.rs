@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_index::{Database, DependencyType};
@@ -45,6 +45,21 @@ pub(crate) fn find_dependents(
     paths: &Paths,
     db: Option<&Database>,
 ) -> Vec<String> {
+    let cellar_packages = scan_cellar(&paths.cellar).unwrap_or_default();
+    find_dependents_with_cellar(name, installed, &cellar_packages, db)
+}
+
+/// Find all packages that depend on `name`, reusing a pre-scanned Cellar.
+///
+/// Callers that check many packages (e.g. `autoremove`) should scan the Cellar
+/// once and use this instead of [`find_dependents`], which walks the Cellar on
+/// every call.
+pub(crate) fn find_dependents_with_cellar(
+    name: &str,
+    installed: &InstalledPackages,
+    cellar_packages: &[stout_install::CellarPackage],
+    db: Option<&Database>,
+) -> Vec<String> {
     let mut dependents = HashSet::new();
 
     // Source 1: stout-tracked packages
@@ -61,7 +76,8 @@ pub(crate) fn find_dependents(
         {
             for dep in db_dependents {
                 // Only count as a dependent if it's actually installed
-                if installed.is_installed(&dep.formula) || paths.cellar.join(&dep.formula).exists()
+                if installed.is_installed(&dep.formula)
+                    || paths_cellar_has(cellar_packages, &dep.formula)
                 {
                     dependents.insert(dep.formula);
                 }
@@ -70,19 +86,17 @@ pub(crate) fn find_dependents(
     }
 
     // Source 3: Cellar receipts (fallback for untracked packages)
-    if let Ok(cellar_packages) = scan_cellar(&paths.cellar) {
-        for pkg in &cellar_packages {
-            if pkg.name == name {
-                continue;
-            }
-            if let Some(receipt) = &pkg.receipt {
-                if receipt
-                    .runtime_dependencies
-                    .iter()
-                    .any(|d| d.full_name == name)
-                {
-                    dependents.insert(pkg.name.clone());
-                }
+    for pkg in cellar_packages {
+        if pkg.name == name {
+            continue;
+        }
+        if let Some(receipt) = &pkg.receipt {
+            if receipt
+                .runtime_dependencies
+                .iter()
+                .any(|d| d.full_name == name)
+            {
+                dependents.insert(pkg.name.clone());
             }
         }
     }
@@ -90,6 +104,10 @@ pub(crate) fn find_dependents(
     let mut result: Vec<String> = dependents.into_iter().collect();
     result.sort();
     result
+}
+
+fn paths_cellar_has(cellar_packages: &[stout_install::CellarPackage], name: &str) -> bool {
+    cellar_packages.iter().any(|pkg| pkg.name == name)
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -189,8 +207,10 @@ fn uninstall_formula(
 
                     let install_path = paths.package_path(name, &cellar_pkg.version);
                     services::stop_package_service(name, &install_path);
-                    let _ = unlink_package(&install_path, &paths.prefix);
-                    let _ = remove_package(&paths.cellar, name, &cellar_pkg.version);
+                    unlink_package(&install_path, &paths.prefix)
+                        .with_context(|| format!("failed to unlink {}", name))?;
+                    remove_package(&paths.cellar, name, &cellar_pkg.version)
+                        .with_context(|| format!("failed to remove {}", name))?;
 
                     println!(
                         "  {} {} {} {}",

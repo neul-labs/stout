@@ -223,6 +223,28 @@ impl Formula {
         &self.dependencies.build
     }
 
+    /// Dependencies whose executables may be needed during a source build.
+    ///
+    /// Homebrew installs runtime and recommended dependencies before building,
+    /// and formulas often invoke tools from them (e.g. `pkg-config`, `python`).
+    /// Build/test/optional deps are excluded because they are not guaranteed to
+    /// be installed for a normal source build.
+    pub fn tool_deps(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for dep in self
+            .dependencies
+            .build
+            .iter()
+            .chain(self.dependencies.runtime.iter())
+            .chain(self.dependencies.recommended.iter())
+        {
+            if !out.contains(dep) {
+                out.push(dep.clone());
+            }
+        }
+        out
+    }
+
     /// Get all test dependencies
     pub fn test_deps(&self) -> &[String] {
         &self.dependencies.test
