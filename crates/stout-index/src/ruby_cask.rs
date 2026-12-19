@@ -1,0 +1,713 @@
+//! Parse Homebrew Ruby cask files to extract metadata for installation
+//! from third-party taps. This mirrors the approach used for tap formulas
+//! (`ruby_formula`) — a simple parser that handles the common subset of
+//! Homebrew's Ruby DSL without fully evaluating it.
+
+use crate::cask::{Cask, CaskArtifact, CaskDependsOn, CaskSha256, UrlSpec};
+use crate::error::Result;
+use crate::ruby_formula::{extract_quoted, find_matching_end, strip_block_bodies};
+use std::collections::HashMap;
+
+/// Parse a Homebrew Ruby cask file and extract key fields into a `Cask`.
+///
+/// Handles the metadata fields needed for installation: version, sha256
+/// (including `arm:`/`intel:` variants), URL (with `#{version}`/`#{arch}`
+/// interpolation), app/binary/pkg artifacts, dependencies and auto_updates.
+/// Architecture-specific values are resolved for the current machine arch.
+/// `on_arm`/`on_intel` blocks override the top-level declarations.
+pub fn parse_ruby_cask(content: &str, tap: &str, token: &str) -> Result<Cask> {
+    let current_arch = if cfg!(target_arch = "aarch64") {
+        "arm"
+    } else {
+        "intel"
+    };
+
+    // Build url_specs for both architectures so callers that resolve per-arch
+    // URLs directly get the right one.
+    let mut url_specs: HashMap<String, UrlSpec> = HashMap::new();
+    for arch in ["arm", "intel"] {
+        let eff = effective(content, arch);
+        let version = extract_version(&eff);
+        let arch_value = arch_value_for(content, arch);
+        if let Some(url) = extract_cask_url(&eff, &version, &arch_value, token) {
+            let sha256 = extract_cask_sha256(&eff, arch);
+            let key = if arch == "arm" { "arm64" } else { "intel" };
+            url_specs.insert(
+                key.to_string(),
+                UrlSpec {
+                    url,
+                    sha256: sha256.as_str().map(|s| s.to_string()),
+                },
+            );
+        }
+    }
+
+    let eff = effective(content, current_arch);
+    let version = extract_version(&eff);
+    let arch_value = arch_value_for(content, current_arch);
+    let url = extract_cask_url(&eff, &version, &arch_value, token);
+    let sha256 = extract_cask_sha256(&eff, current_arch);
+
+    let artifacts = extract_artifacts(&eff);
+    let depends_on = extract_depends_on(&eff);
+
+    Ok(Cask {
+        token: token.to_string(),
+        name: extract_names(&eff),
+        version,
+        desc: extract_quoted(&eff, "desc"),
+        homepage: extract_quoted(&eff, "homepage"),
+        tap: tap.to_string(),
+        url,
+        sha256,
+        artifacts,
+        depends_on,
+        caveats: None,
+        auto_updates: extract_auto_updates(&eff),
+        deprecated: false,
+        disabled: false,
+        container: None,
+        url_specs,
+    })
+}
+
+/// Combine the `on_arm`/`on_intel` block for the given arch with the stripped
+/// top-level body. Arch block content is placed first so it takes precedence
+/// when fields are extracted.
+fn effective(content: &str, arch: &str) -> String {
+    let body = extract_cask_body(content);
+    let stripped = join_continuations(&strip_block_bodies(&body));
+    let mut eff = String::new();
+    if let Some(block) = extract_arch_block(&body, arch) {
+        eff.push_str(&join_continuations(&block));
+        eff.push('\n');
+    }
+    eff.push_str(&stripped);
+    eff
+}
+
+/// Extract the inner body of `cask "token" do ... end`.
+fn extract_cask_body(content: &str) -> String {
+    let cask_pos = match content.find("cask ") {
+        Some(p) => p,
+        None => return content.to_string(),
+    };
+    let after_cask = &content[cask_pos + "cask ".len()..];
+    let do_pos = match after_cask.find(" do") {
+        Some(p) => p,
+        None => return content.to_string(),
+    };
+    let body_start = cask_pos + "cask ".len() + do_pos + " do".len();
+    let section = &content[body_start..];
+    match find_matching_end(section) {
+        Some(end_pos) => section[..end_pos].to_string(),
+        None => section.to_string(),
+    }
+}
+
+/// Extract the content of an `on_arm do ... end` / `on_intel do ... end` block.
+fn extract_arch_block(content: &str, arch: &str) -> Option<String> {
+    let marker = format!("on_{} do", arch);
+    let pos = content.find(&marker)?;
+    let section = &content[pos + marker.len()..];
+    let end_pos = find_matching_end(section)?;
+    Some(section[..end_pos].to_string())
+}
+
+/// Statements that begin a new top-level declaration in a cask body.
+fn is_statement_start(trimmed: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "arch",
+        "version",
+        "sha256",
+        "url",
+        "name",
+        "desc",
+        "homepage",
+        "auto_updates",
+        "conflicts_with",
+        "depends_on",
+        "app",
+        "binary",
+        "pkg",
+        "artifact",
+        "suite",
+        "font",
+        "prefpane",
+        "qlplugin",
+        "mdimporter",
+        "dictionary",
+        "colorpicker",
+        "input_method",
+        "internet_plugin",
+        "audio_unit_plugin",
+        "vst_plugin",
+        "vst3_plugin",
+        "screen_saver",
+        "service",
+        "keyboard_layout",
+        "installer",
+        "uninstall",
+        "zap",
+        "caveats",
+        "on_arm",
+        "on_intel",
+        "preflight",
+        "postflight",
+    ];
+    if trimmed.starts_with('#')
+        || trimmed.starts_with("end")
+        || trimmed.starts_with("cask ")
+    {
+        return true;
+    }
+    KEYWORDS.iter().any(|k| trimmed.starts_with(k))
+}
+
+/// Join Ruby continuation lines (indented value continuations) so statements
+/// like the multi-line `sha256 arm: "...",` / `intel: "..."` parse correctly.
+fn join_continuations(content: &str) -> String {
+    let mut result: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if result.is_empty() || is_statement_start(trimmed) {
+            result.push(trimmed.to_string());
+        } else {
+            let last = result.last_mut().expect("result is non-empty");
+            last.push(' ');
+            last.push_str(trimmed);
+        }
+    }
+    result.join("\n")
+}
+
+/// Extract the version, defaulting to "latest" for `version :latest`.
+fn extract_version(content: &str) -> String {
+    extract_quoted(content, "version").unwrap_or_else(|| {
+        if content
+            .lines()
+            .any(|l| l.trim().starts_with("version :latest"))
+        {
+            "latest".to_string()
+        } else {
+            "unknown".to_string()
+        }
+    })
+}
+
+/// Resolve the `#{arch}` substitution value from `arch arm: "arm64", intel: "x64"`.
+fn arch_value_for(content: &str, arch: &str) -> String {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || !trimmed.starts_with("arch ") {
+            continue;
+        }
+        if let Some(value) = symbol_value(trimmed, arch) {
+            return value;
+        }
+    }
+    if arch == "arm" {
+        "arm64".to_string()
+    } else {
+        "x64".to_string()
+    }
+}
+
+/// Extract the sha256 for the given arch, handling plain hashes, `:no_check`,
+/// and `arm:`/`intel:` variants.
+fn extract_cask_sha256(content: &str, arch: &str) -> CaskSha256 {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || !trimmed.starts_with("sha256") {
+            continue;
+        }
+        if trimmed.contains(":no_check") {
+            return CaskSha256::NoCheck;
+        }
+        if let Some(value) = symbol_value(trimmed, arch) {
+            return CaskSha256::Hash(value);
+        }
+        if let Some(value) = extract_quoted(trimmed, "sha256") {
+            return CaskSha256::Hash(value);
+        }
+    }
+    CaskSha256::NoCheck
+}
+
+/// Extract a quoted value for `key:` in a `key: "value", key2: "value2"` list.
+fn symbol_value(line: &str, key: &str) -> Option<String> {
+    let needle = format!("{}:", key);
+    let mut rest = line;
+    while let Some(pos) = rest.find(&needle) {
+        // Ensure a word boundary before the key (e.g. don't match "intel:"
+        // when searching for "tel:").
+        let before = rest[..pos].chars().next_back();
+        if before.map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false) {
+            rest = &rest[pos + needle.len()..];
+            continue;
+        }
+        let after = rest[pos + needle.len()..].trim_start();
+        if let Some(stripped) = after.strip_prefix('"') {
+            if let Some(end) = stripped.find('"') {
+                return Some(stripped[..end].to_string());
+            }
+        }
+        rest = &rest[pos + needle.len()..];
+    }
+    None
+}
+
+/// Extract the download URL, interpolating `#{version}`, `#{arch}`, `#{token}`
+/// and `#{name}` placeholders.
+fn extract_cask_url(
+    content: &str,
+    version: &str,
+    arch_value: &str,
+    token: &str,
+) -> Option<String> {
+    let url = extract_quoted(content, "url")?;
+    Some(
+        url.replace("#{version}", version)
+            .replace("#{arch}", arch_value)
+            .replace("#{token}", token)
+            .replace("#{name}", token),
+    )
+}
+
+/// Extract `name "..."` declarations (a cask may declare several).
+fn extract_names(content: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("name ") {
+            if let Some(name) = extract_quoted(trimmed, "name") {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// Extract installable artifacts: `app`, `binary`, `pkg`, `artifact`, etc.
+fn extract_artifacts(content: &str) -> Vec<CaskArtifact> {
+    let mut artifacts = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("app ") {
+            if let Some(source) = extract_quoted(trimmed, "app") {
+                artifacts.push(CaskArtifact {
+                    artifact_type: "app".to_string(),
+                    source: Some(source),
+                    stanza: None,
+                });
+            }
+        } else if trimmed.starts_with("binary ") {
+            if let Some(source) = extract_quoted(trimmed, "binary") {
+                // `binary "#{appdir}/..."` points into the app bundle; the path
+                // is relative to the extracted archive, so drop the prefix.
+                let source = source
+                    .strip_prefix("#{appdir}/")
+                    .or_else(|| source.strip_prefix("/Applications/"))
+                    .or_else(|| source.strip_prefix("#{staged_path}/"))
+                    .unwrap_or(&source)
+                    .to_string();
+                artifacts.push(CaskArtifact {
+                    artifact_type: "binary".to_string(),
+                    source: Some(source),
+                    stanza: None,
+                });
+            }
+        } else if trimmed.starts_with("pkg ") {
+            if let Some(source) = extract_quoted(trimmed, "pkg") {
+                artifacts.push(CaskArtifact {
+                    artifact_type: "pkg".to_string(),
+                    source: Some(source),
+                    stanza: None,
+                });
+            }
+        } else if trimmed.starts_with("artifact ") {
+            if let Some(source) = extract_quoted(trimmed, "artifact") {
+                let target = extract_artifact_target(trimmed, content);
+                let stanza = target.map(|t| {
+                    vec![serde_json::json!({"target": t})]
+                });
+                artifacts.push(CaskArtifact {
+                    artifact_type: "artifact".to_string(),
+                    source: Some(source),
+                    stanza,
+                });
+            }
+        } else if trimmed.starts_with("suite ") {
+            if let Some(source) = extract_quoted(trimmed, "suite") {
+                let target = extract_artifact_target(trimmed, content);
+                let stanza = target.map(|t| vec![serde_json::json!({"target": t})]);
+                artifacts.push(CaskArtifact {
+                    artifact_type: "suite".to_string(),
+                    source: Some(source),
+                    stanza,
+                });
+            }
+        } else if trimmed.starts_with("font ") {
+            if let Some(source) = extract_quoted(trimmed, "font") {
+                artifacts.push(CaskArtifact {
+                    artifact_type: "font".to_string(),
+                    source: Some(source),
+                    stanza: None,
+                });
+            }
+        } else if trimmed.starts_with("prefpane ") {
+            if let Some(source) = extract_quoted(trimmed, "prefpane") {
+                artifacts.push(CaskArtifact {
+                    artifact_type: "prefpane".to_string(),
+                    source: Some(source),
+                    stanza: None,
+                });
+            }
+        } else if trimmed.starts_with("qlplugin ")
+            || trimmed.starts_with("mdimporter ")
+            || trimmed.starts_with("dictionary ")
+            || trimmed.starts_with("colorpicker ")
+            || trimmed.starts_with("input_method ")
+            || trimmed.starts_with("internet_plugin ")
+            || trimmed.starts_with("audio_unit_plugin ")
+            || trimmed.starts_with("vst_plugin ")
+            || trimmed.starts_with("vst3_plugin ")
+            || trimmed.starts_with("screen_saver ")
+            || trimmed.starts_with("service ")
+        {
+            // Generic single-source artifacts - extract first quoted value
+            let key = trimmed.split_whitespace().next().unwrap_or("artifact");
+            if let Some(source) = extract_quoted(trimmed, key) {
+                artifacts.push(CaskArtifact {
+                    artifact_type: key.to_string(),
+                    source: Some(source),
+                    stanza: None,
+                });
+            }
+        }
+    }
+    artifacts
+}
+
+/// Extract `target:` value from an artifact line. Handles quoted strings and
+/// simple variable references like `target: android_clt_dir` that are assigned
+/// elsewhere in the cask (e.g. `android_clt_dir = "#{HOMEBREW_PREFIX}/share/…"`).
+fn extract_artifact_target(line: &str, content: &str) -> Option<String> {
+    // Try quoted target first: target: "/path" or target: "#{HOMEBREW_PREFIX}/..."
+    if let Some(quoted) = extract_quoted(line, "target") {
+        return Some(quoted);
+    }
+    // Try variable reference: target: some_var
+    if let Some(pos) = line.find("target:") {
+        let after = line[pos + "target:".len()..].trim();
+        // Take first token (variable name) up to comma/space/paren
+        let var = after
+            .split(|c: char| c == ',' || c == ' ' || c == ')' || c == '}')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches(':');
+        if !var.is_empty() && !var.starts_with('"') && !var.starts_with('\'') {
+            if let Some(resolved) = resolve_cask_variable(content, var) {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a simple cask variable assignment like `var = "value"` or
+/// `var = "#{other}/suffix"`. Recursively resolves nested `#{var}` references.
+fn resolve_cask_variable(content: &str, var: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        // Look for `var = "…"` or `var = '…'`
+        let prefix = format!("{} =", var);
+        if trimmed.starts_with(&prefix) || trimmed.starts_with(&format!("{}=", var)) {
+            if let Some(q) = extract_quoted(trimmed, var) {
+                // Recursively expand #{var} references inside
+                let mut result = q;
+                for _ in 0..5 {
+                    let mut changed = false;
+                    for inner in ["HOMEBREW_PREFIX", "appdir", "staged_path"] {
+                        let placeholder = format!("#{{{}}}", inner);
+                        if result.contains(&placeholder) {
+                            let replacement = match inner {
+                                "HOMEBREW_PREFIX" => "$HOMEBREW_PREFIX",
+                                "appdir" => "/Applications",
+                                "staged_path" => "",
+                                _ => "",
+                            };
+                            result = result.replace(&placeholder, replacement);
+                            changed = true;
+                        }
+                    }
+                    // Resolve #{other_var} where other_var is a cask-local variable
+                    let mut new_result = result.clone();
+                    for l in content.lines() {
+                        let t = l.trim();
+                        if t.contains("#{") && t.contains('}') {
+                            // Extract inner variable names
+                            let mut rest = t;
+                            while let Some(start) = rest.find("#{") {
+                                if let Some(end) = rest[start..].find('}') {
+                                    let inner_var = &rest[start + 2..start + end];
+                                    // Avoid self-reference and known prefixes
+                                    if inner_var != var
+                                        && !["HOMEBREW_PREFIX", "appdir", "staged_path"]
+                                            .contains(&inner_var)
+                                    {
+                                        if let Some(inner_val) = resolve_cask_variable(content, inner_var) {
+                                            let ph = format!("#{{{}}}", inner_var);
+                                            if new_result.contains(&ph) {
+                                                new_result = new_result.replace(&ph, &inner_val);
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                    rest = &rest[start + end + 1..];
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    result = new_result;
+                    if !changed {
+                        break;
+                    }
+                }
+                // Clean up double slashes that can appear after staged_path expansion
+                result = result.replace("//", "/");
+                return Some(result);
+            }
+        }
+    }
+    None
+}
+
+/// Extract `depends_on formula:` / `depends_on cask:` dependencies.
+fn extract_depends_on(content: &str) -> CaskDependsOn {
+    let mut formula = Vec::new();
+    let mut cask = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || !trimmed.starts_with("depends_on") {
+            continue;
+        }
+        if trimmed.starts_with("depends_on formula") {
+            formula.extend(extract_quoted_list(trimmed));
+        } else if trimmed.starts_with("depends_on cask") {
+            cask.extend(extract_quoted_list(trimmed));
+        }
+    }
+    CaskDependsOn {
+        formula,
+        cask,
+        macos: None,
+    }
+}
+
+/// Extract all quoted strings after a colon, e.g. `formula: ["a", "b"]`.
+fn extract_quoted_list(line: &str) -> Vec<String> {
+    let after_colon = line
+        .split_once(':')
+        .map(|(_, rest)| rest)
+        .unwrap_or(line);
+    let mut result = Vec::new();
+    let mut rest = after_colon;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        match after.find('"') {
+            Some(end) => {
+                result.push(after[..end].to_string());
+                rest = &after[end + 1..];
+            }
+            None => break,
+        }
+    }
+    result
+}
+
+/// Extract the `auto_updates` flag.
+fn extract_auto_updates(content: &str) -> bool {
+    content.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("auto_updates") && trimmed.contains("true")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_simple_cask() {
+        let content = r##"
+cask "orca" do
+  arch arm: "arm64", intel: "x64"
+
+  version "1.4.179"
+  sha256 arm:   "8d3d2d94b3e037e288e67879f5596f5050d39e9a735b677a9ca5d93512a0be83",
+         intel: "bdb6d73614f984ecfc01f9a619662278b4e106efeb16f3168d4712710a16002b"
+
+  url "https://github.com/stablyai/orca/releases/download/v#{version}/orca-macos-#{arch}.dmg",
+      verified: "github.com/stablyai/orca/"
+  name "Orca"
+  desc "IDE for orchestrating AI coding agents"
+  homepage "https://onorca.dev/"
+
+  auto_updates true
+  depends_on macos: :big_sur
+
+  app "Orca.app"
+  binary "#{appdir}/Orca.app/Contents/Resources/bin/orca"
+end
+"##;
+        let cask = parse_ruby_cask(content, "stablyai/orca", "orca").unwrap();
+
+        assert_eq!(cask.token, "orca");
+        assert_eq!(cask.tap, "stablyai/orca");
+        assert_eq!(cask.version, "1.4.179");
+        assert!(cask.auto_updates);
+        assert_eq!(cask.desc.as_deref(), Some("IDE for orchestrating AI coding agents"));
+        assert_eq!(cask.homepage.as_deref(), Some("https://onorca.dev/"));
+        assert_eq!(cask.name, vec!["Orca"]);
+
+        // URL must be interpolated for the current arch.
+        let url = cask.url.as_ref().expect("url");
+        assert!(url.contains("/v1.4.179/"), "url: {}", url);
+        assert!(url.contains(if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" }));
+        assert!(url.ends_with(".dmg"));
+
+        // sha256 must match the current arch.
+        let expected = if cfg!(target_arch = "aarch64") {
+            "8d3d2d94b3e037e288e67879f5596f5050d39e9a735b677a9ca5d93512a0be83"
+        } else {
+            "bdb6d73614f984ecfc01f9a619662278b4e106efeb16f3168d4712710a16002b"
+        };
+        assert_eq!(cask.sha256.as_str(), Some(expected));
+
+        // url_specs must contain both architectures.
+        assert_eq!(cask.url_specs.len(), 2);
+        assert!(cask.url_specs.contains_key("arm64"));
+        assert!(cask.url_specs.contains_key("intel"));
+
+        // Artifacts: app + binary (binary appdir prefix stripped).
+        let types: Vec<&str> = cask.artifacts.iter().map(|a| a.artifact_type.as_str()).collect();
+        assert_eq!(types, vec!["app", "binary"]);
+        assert_eq!(cask.artifacts[0].source.as_deref(), Some("Orca.app"));
+        assert_eq!(
+            cask.artifacts[1].source.as_deref(),
+            Some("Orca.app/Contents/Resources/bin/orca")
+        );
+    }
+
+    #[test]
+    fn test_parse_on_arch_blocks() {
+        let content = r#"
+cask "tools" do
+  name "Tools"
+  homepage "https://example.com"
+
+  on_arm do
+    version "1.0-arm"
+    url "https://example.com/tools-arm-#{version}.zip"
+    sha256 "aaa11111111111111111111111111111111111111111111111111111111111111"
+  end
+  on_intel do
+    version "1.0-intel"
+    url "https://example.com/tools-intel-#{version}.zip"
+    sha256 "bbb22222222222222222222222222222222222222222222222222222222222222"
+  end
+
+  app "Tools.app"
+end
+"#;
+        let cask = parse_ruby_cask(content, "user/tools", "tools").unwrap();
+
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(cask.version, "1.0-arm");
+            assert_eq!(cask.sha256.as_str().unwrap(), "aaa11111111111111111111111111111111111111111111111111111111111111");
+            assert_eq!(
+                cask.url.as_deref(),
+                Some("https://example.com/tools-arm-1.0-arm.zip")
+            );
+        } else {
+            assert_eq!(cask.version, "1.0-intel");
+            assert_eq!(cask.sha256.as_str().unwrap(), "bbb22222222222222222222222222222222222222222222222222222222222222");
+            assert_eq!(
+                cask.url.as_deref(),
+                Some("https://example.com/tools-intel-1.0-intel.zip")
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_no_check() {
+        let content = r#"
+cask "nocheck" do
+  version "1.0"
+  sha256 :no_check
+  url "https://example.com/app.dmg"
+  app "App.app"
+end
+"#;
+        let cask = parse_ruby_cask(content, "user/tap", "nocheck").unwrap();
+        assert_eq!(cask.sha256.as_str(), None);
+    }
+
+    #[test]
+    fn test_parse_plain_sha_and_deps() {
+        let content = r#"
+cask "plain" do
+  version "2.0"
+  sha256 "cccc33333333333333333333333333333333333333333333333333333333333333"
+  url "https://example.com/plain-#{version}.dmg"
+  depends_on formula: ["openssl"]
+  depends_on cask: "java"
+  app "Plain.app"
+end
+"#;
+        let cask = parse_ruby_cask(content, "user/tap", "plain").unwrap();
+        assert_eq!(cask.version, "2.0");
+        assert_eq!(
+            cask.sha256.as_str(),
+            Some("cccc33333333333333333333333333333333333333333333333333333333333333")
+        );
+        assert_eq!(cask.depends_on.formula, vec!["openssl"]);
+        assert_eq!(cask.depends_on.cask, vec!["java"]);
+        assert_eq!(cask.url.as_deref(), Some("https://example.com/plain-2.0.dmg"));
+    }
+
+    #[test]
+    fn test_extract_quoted_list() {
+        assert_eq!(
+            extract_quoted_list(r#"formula: ["a", "b"]"#),
+            vec!["a", "b"]
+        );
+        assert_eq!(extract_quoted_list(r#"cask: "java""#), vec!["java"]);
+    }
+
+    #[test]
+    fn test_symbol_value() {
+        assert_eq!(
+            symbol_value(r#"sha256 arm: "abc", intel: "def""#, "arm"),
+            Some("abc".to_string())
+        );
+        assert_eq!(
+            symbol_value(r#"sha256 arm: "abc", intel: "def""#, "intel"),
+            Some("def".to_string())
+        );
+        assert_eq!(symbol_value("auto_updates true", "arm"), None);
+    }
+}
