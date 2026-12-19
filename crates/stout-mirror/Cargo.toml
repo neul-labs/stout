@@ -27,6 +27,7 @@ tracing.workspace = true
 dirs.workspace = true
 tar.workspace = true
 humansize.workspace = true
+tempfile.workspace = true
 
 # HTTP server for mirror serve
 axum = "0.8"

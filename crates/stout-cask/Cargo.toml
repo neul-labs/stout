@@ -44,3 +44,5 @@ indicatif.workspace = true
 
 # Paths
 dirs.workspace = true
+walkdir = "2"
+tempfile.workspace = true

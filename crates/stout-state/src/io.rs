@@ -1,0 +1,224 @@
+//! Atomic file writes and advisory state locks.
+//!
+//! All state files managed by stout (`installed.toml`, `history.json`,
+//! `config.toml`, `taps.toml`, `stout.lock`, cask state, ...) must be written
+//! through [`write_atomic`] so that a crash or a concurrent run can never leave
+//! a half-written file behind. Read-modify-write sequences that target the same
+//! state file should additionally be serialised with a [`StateLock`].
+
+use crate::error::{Error, Result};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tempfile::NamedTempFile;
+
+/// Default time to wait for a contended state lock before giving up.
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A lock file older than this is assumed to be from a crashed process and is
+/// broken automatically.
+pub const STALE_LOCK_AGE: Duration = Duration::from_secs(60);
+
+/// Write `contents` to `path` atomically.
+///
+/// The bytes are first written to a temporary file in the *same* directory as
+/// `path` (so the final rename cannot cross a filesystem boundary), flushed to
+/// disk, and then atomically renamed over the destination. Any missing parent
+/// directories are created first.
+///
+/// On success readers either observe the old file or the complete new file,
+/// never a partial write.
+pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Result<()> {
+    let path = path.as_ref();
+
+    // Persist requires the temp file to live on the same filesystem as the
+    // destination, so always create it next to the target. A bare filename has
+    // no parent, in which case the current directory is used.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)?;
+
+    let mut tmp = NamedTempFile::new_in(&parent)?;
+    tmp.write_all(contents.as_ref())?;
+    tmp.as_file_mut().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+
+    Ok(())
+}
+
+/// An advisory, exclusive lock guarding a single state file.
+///
+/// On Unix the lock is taken with `flock(2)` on a sibling `.lock` file. The
+/// kernel releases `flock` locks automatically when the holding process exits,
+/// so a crashed process can never leave the lock stuck, and two processes can
+/// never hold the lock simultaneously. The lock file is intentionally never
+/// deleted, so a stale-looking file can never be removed out from under a live
+/// holder.
+///
+/// On non-Unix platforms a `create_new` lock file is used instead, with a
+/// timeout-based staleness fallback.
+#[derive(Debug)]
+pub struct StateLock {
+    path: PathBuf,
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+impl StateLock {
+    /// Acquire the lock for `target`, waiting up to [`DEFAULT_LOCK_TIMEOUT`].
+    pub fn acquire(target: impl AsRef<Path>) -> Result<Self> {
+        Self::acquire_timeout(target, DEFAULT_LOCK_TIMEOUT)
+    }
+
+    /// Acquire the lock for `target`, waiting at most `timeout`.
+    ///
+    /// Returns [`Error::LockBusy`] if the lock is still held when the timeout
+    /// elapses.
+    pub fn acquire_timeout(target: impl AsRef<Path>, timeout: Duration) -> Result<Self> {
+        let lock_path = lock_path_for(target.as_ref());
+
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        #[cfg(unix)]
+        {
+            Self::acquire_unix(lock_path, timeout)
+        }
+
+        #[cfg(not(unix))]
+        {
+            Self::acquire_create_new(lock_path, timeout)
+        }
+    }
+
+    /// Unix implementation backed by `flock(2)`.
+    #[cfg(unix)]
+    fn acquire_unix(lock_path: PathBuf, timeout: Duration) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)?;
+
+        let start = Instant::now();
+        loop {
+            if try_lock_exclusive(&file)? {
+                // Best-effort owner pid for debugging; not required for locking.
+                let _ = file.set_len(0);
+                let _ = (&file).write_all(format!("{}\n", std::process::id()).as_bytes());
+                return Ok(Self {
+                    path: lock_path,
+                    _file: file,
+                });
+            }
+            if start.elapsed() >= timeout {
+                return Err(Error::LockBusy(lock_path.display().to_string()));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Portable fallback used on non-Unix platforms.
+    #[cfg(not(unix))]
+    fn acquire_create_new(lock_path: PathBuf, timeout: Duration) -> Result<Self> {
+        let start = Instant::now();
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Ok(Self { path: lock_path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if is_stale(&lock_path) {
+                        // Crashed holder: break the lock and retry immediately.
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    if start.elapsed() >= timeout {
+                        return Err(Error::LockBusy(lock_path.display().to_string()));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Path of the underlying lock file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // On Unix the lock is released when the backing file descriptor is
+        // closed (which happens here as `_file` drops). The lock file is left
+        // in place on purpose — see the type-level documentation.
+        #[cfg(not(unix))]
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Try to take an exclusive non-blocking `flock` on `file`.
+///
+/// Returns `Ok(false)` when the lock is held by another process (or another
+/// open file description), and `Ok(true)` when acquired.
+#[cfg(unix)]
+fn try_lock_exclusive(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::raw::c_int;
+    use std::os::unix::io::AsRawFd;
+
+    extern "C" {
+        fn flock(fd: c_int, operation: c_int) -> c_int;
+    }
+
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        // EAGAIN (11 on Linux) / EWOULDBLOCK (35 on macOS): held elsewhere.
+        Some(code) if code == 11 || code == 35 => Ok(false),
+        _ => Err(err),
+    }
+}
+
+/// Compute the lock file path for a state file (`foo.toml` -> `foo.toml.lock`).
+fn lock_path_for(target: &Path) -> PathBuf {
+    match target.file_name() {
+        Some(name) => {
+            let mut lock_name = name.to_os_string();
+            lock_name.push(".lock");
+            target.with_file_name(lock_name)
+        }
+        None => target.with_extension("lock"),
+    }
+}
+
+/// Whether an existing lock file is old enough to be considered abandoned.
+#[cfg(not(unix))]
+fn is_stale(lock_path: &Path) -> bool {
+    std::fs::metadata(lock_path)
+        .and_then(|m| m.modified())
+        .map(|modified| {
+            modified
+                .elapsed()
+                .map(|age| age > STALE_LOCK_AGE)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
+}

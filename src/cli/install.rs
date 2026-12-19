@@ -107,7 +107,11 @@ pub async fn run(args: Args) -> Result<()> {
     for name in &args.formulas {
         if args.cask {
             // Explicitly marked as cask
-            if db.get_cask(name)?.is_none() {
+            if name.matches('/').count() == 2 {
+                // Tap cask (format: user/tap/cask) - not in the database,
+                // fetched directly from the tap by download_casks.
+                casks.push(name.clone());
+            } else if db.get_cask(name)?.is_none() {
                 let suggestions = db.find_similar_casks(name, 3)?;
                 eprintln!(
                     "\n{} cask '{}' not found",
@@ -1273,12 +1277,9 @@ async fn install_casks(
                 ));
             }
             Ok(Ok(Ok(install_path))) => {
-                let version = db
-                    .get_cask(&dl.token)
-                    .ok()
-                    .flatten()
-                    .map(|i| i.version)
-                    .unwrap_or_else(|| "unknown".to_string());
+                let version = dl.version.clone().or_else(|| {
+                    db.get_cask(&dl.token).ok().flatten().map(|i| i.version)
+                }).unwrap_or_else(|| "unknown".to_string());
 
                 let installed = stout_cask::InstalledCask {
                     version: version.clone(),
@@ -1338,6 +1339,7 @@ async fn install_casks(
 pub(crate) struct CaskDownload {
     pub token: String,
     pub cask: Option<stout_index::Cask>,
+    pub version: Option<String>,
     pub artifact_path: std::path::PathBuf,
     pub artifact_type: stout_cask::ArtifactType,
     pub error: Option<String>,
@@ -1373,32 +1375,39 @@ pub(crate) async fn download_casks(
             let security_policy = security_policy.clone();
 
             async move {
-                // Verify cask exists in database
-                match db.get_cask(&token) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        return (
-                            idx,
-                            CaskDownload {
-                                token: token.clone(),
-                                cask: None,
-                                artifact_path: std::path::PathBuf::new(),
-                                artifact_type: stout_cask::ArtifactType::Dmg,
-                                error: Some("cask not found in database".to_string()),
-                            },
-                        )
-                    }
-                    Err(e) => {
-                        return (
-                            idx,
-                            CaskDownload {
-                                token: token.clone(),
-                                cask: None,
-                                artifact_path: std::path::PathBuf::new(),
-                                artifact_type: stout_cask::ArtifactType::Dmg,
-                                error: Some(format!("database error: {}", e)),
-                            },
-                        )
+                // Verify cask exists in database (tap casks are fetched directly)
+                let is_tap_cask = token.matches('/').count() == 2;
+                // Safe filename for cache (tap casks: user/tap/cask -> user-tap-cask)
+                let safe_token = token.replace('/', "-");
+                if !is_tap_cask {
+                    match db.get_cask(&token) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return (
+                                idx,
+                                CaskDownload {
+                                    token: token.clone(),
+                                    cask: None,
+                                    version: None,
+                                    artifact_path: std::path::PathBuf::new(),
+                                    artifact_type: stout_cask::ArtifactType::Dmg,
+                                    error: Some("cask not found in database".to_string()),
+                                },
+                            )
+                        }
+                        Err(e) => {
+                            return (
+                                idx,
+                                CaskDownload {
+                                    token: token.clone(),
+                                    cask: None,
+                                    version: None,
+                                    artifact_path: std::path::PathBuf::new(),
+                                    artifact_type: stout_cask::ArtifactType::Dmg,
+                                    error: Some(format!("database error: {}", e)),
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -1414,6 +1423,7 @@ pub(crate) async fn download_casks(
                             CaskDownload {
                                 token: token.clone(),
                                 cask: None,
+                                version: None,
                                 artifact_path: std::path::PathBuf::new(),
                                 artifact_type: stout_cask::ArtifactType::Dmg,
                                 error: Some(format!("failed to create sync: {}", e)),
@@ -1430,6 +1440,7 @@ pub(crate) async fn download_casks(
                             CaskDownload {
                                 token: token.clone(),
                                 cask: None,
+                                version: None,
                                 artifact_path: std::path::PathBuf::new(),
                                 artifact_type: stout_cask::ArtifactType::Dmg,
                                 error: Some(format!("failed to fetch cask: {}", e)),
@@ -1446,6 +1457,7 @@ pub(crate) async fn download_casks(
                             CaskDownload {
                                 token: token.clone(),
                                 cask: None,
+                                version: None,
                                 artifact_path: std::path::PathBuf::new(),
                                 artifact_type: stout_cask::ArtifactType::Dmg,
                                 error: Some("no download URL".to_string()),
@@ -1460,7 +1472,7 @@ pub(crate) async fn download_casks(
                 let mut artifact_path = match stout_cask::download_cask_artifact(
                     &url,
                     &cache_dir,
-                    &token,
+                    &safe_token,
                     sha256,
                     artifact_type,
                 )
@@ -1473,6 +1485,7 @@ pub(crate) async fn download_casks(
                             CaskDownload {
                                 token: token.clone(),
                                 cask: Some(cask),
+                                version: None,
                                 artifact_path: std::path::PathBuf::new(),
                                 artifact_type,
                                 error: Some(format!("download failed: {}", e)),
@@ -1488,7 +1501,7 @@ pub(crate) async fn download_casks(
                         let correct_path = artifact_path
                             .parent()
                             .unwrap_or(&artifact_path)
-                            .join(format!("{}.{}", token, real_type.extension()));
+                            .join(format!("{}.{}", safe_token, real_type.extension()));
                         if let Err(e) = std::fs::rename(&artifact_path, &correct_path) {
                             tracing::warn!(
                                 "Could not rename {} to {}: {}",
@@ -1509,11 +1522,14 @@ pub(crate) async fn download_casks(
                     }
                 }
 
+                let cask_version = cask.version.clone();
+
                 (
                     idx,
                     CaskDownload {
                         token,
                         cask: Some(cask),
+                        version: Some(cask_version),
                         artifact_path,
                         artifact_type,
                         error: None,
@@ -1528,6 +1544,7 @@ pub(crate) async fn download_casks(
         .map(|i| CaskDownload {
             token: tokens[i].clone(),
             cask: None,
+            version: None,
             artifact_path: std::path::PathBuf::new(),
             artifact_type: stout_cask::ArtifactType::Dmg,
             error: Some("download not completed".to_string()),

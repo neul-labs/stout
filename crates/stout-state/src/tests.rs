@@ -480,6 +480,158 @@ fn test_error_display_config_not_found() {
 
 #[test]
 fn test_error_display_invalid_config() {
-    let err = Error::InvalidConfig("missing required field".to_string());
+    let err: Error = Error::InvalidConfig("missing required field".to_string());
     assert!(err.to_string().contains("Invalid config"));
+}
+
+// ============================================================================
+// Atomic write / lock / timestamp helper tests
+// ============================================================================
+
+#[test]
+fn test_write_atomic_creates_parents_and_replaces() {
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("nested").join("state").join("file.toml");
+
+    crate::write_atomic(&path, b"first").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+
+    // A second write replaces the contents in place.
+    crate::write_atomic(&path, b"second").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+
+    // No stray temp files are left behind.
+    let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty());
+}
+
+#[test]
+fn test_state_lock_is_exclusive_and_released_on_drop() {
+    let tmp = tempdir().unwrap();
+    let target = tmp.path().join("installed.toml");
+
+    let held = crate::StateLock::acquire(&target).unwrap();
+
+    // A second acquisition with a short timeout fails while the first is held.
+    let err = crate::StateLock::acquire_timeout(&target, std::time::Duration::from_millis(100));
+    assert!(matches!(err, Err(Error::LockBusy(_))));
+
+    drop(held);
+
+    // Once released, the lock can be acquired again.
+    let reacquired =
+        crate::StateLock::acquire_timeout(&target, std::time::Duration::from_millis(100));
+    assert!(reacquired.is_ok());
+}
+
+#[test]
+fn test_state_lock_not_reclaimed_while_held() {
+    let tmp = tempdir().unwrap();
+    let target = tmp.path().join("installed.toml");
+    let held = crate::StateLock::acquire(&target).unwrap();
+
+    // Backdate the lock file well past STALE_LOCK_AGE. A mtime-only
+    // reclamation scheme would wrongly delete a live lock here, letting two
+    // processes hold it at once.
+    let lock_path = held.path().to_path_buf();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    f.set_modified(old).unwrap();
+    drop(f);
+
+    let err = crate::StateLock::acquire_timeout(&target, std::time::Duration::from_millis(150));
+    assert!(
+        matches!(err, Err(Error::LockBusy(_))),
+        "a live lock must never be reclaimed based on age alone"
+    );
+
+    drop(held);
+}
+
+#[test]
+fn test_now_rfc3339_is_correct_and_sortable() {
+    let a = crate::now_rfc3339();
+    // Format: YYYY-MM-DDTHH:MM:SSZ (20 chars)
+    assert_eq!(a.len(), 20, "unexpected timestamp: {a}");
+    assert!(a.ends_with('Z'));
+    assert_eq!(&a[4..5], "-");
+    assert_eq!(&a[7..8], "-");
+    assert_eq!(&a[10..11], "T");
+
+    // Year/month/day must be in range and not the bogus values the old
+    // hand-rolled generator produced (month/day collisions, drifting years).
+    let year: i32 = a[0..4].parse().unwrap();
+    let month: u32 = a[5..7].parse().unwrap();
+    let day: u32 = a[8..10].parse().unwrap();
+    assert!((2024..2100).contains(&year), "bogus year in {a}");
+    assert!((1..=12).contains(&month), "bogus month in {a}");
+    assert!((1..=31).contains(&day), "bogus day in {a}");
+
+    // now_timestamp is an alias.
+    let b = crate::now_timestamp();
+    assert_eq!(b.len(), 20);
+
+    // Lexicographic order matches chronological order for fixed-width stamps.
+    let earlier = "2026-01-02T03:04:05Z".to_string();
+    let later = "2026-11-12T13:14:15Z".to_string();
+    assert!(earlier < later);
+}
+
+#[test]
+fn test_rfc3339_from_unix_normalises_epoch() {
+    // 2026-08-08T00:00:00Z == 1786147200
+    assert_eq!(
+        crate::rfc3339_from_unix(1_786_147_200),
+        "2026-08-08T00:00:00Z"
+    );
+    assert_eq!(crate::rfc3339_from_unix(0), "1970-01-01T00:00:00Z");
+}
+
+#[test]
+fn test_history_save_uses_atomic_write_and_lock() {
+    use crate::history::PackageHistory;
+
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    let mut history = PackageHistory::default();
+    history.record_install("jq", "1.7", 0);
+    history.save(&paths).unwrap();
+
+    let loaded = PackageHistory::load(&paths).unwrap();
+    assert!(loaded.has_history("jq"));
+
+    // The lock must be released once save returns. The `.lock` file itself is
+    // intentionally left in place (a live holder must never have its lock file
+    // removed out from under it), so we verify release by re-acquiring.
+    let reacquired = crate::StateLock::acquire_timeout(
+        paths.history_file(),
+        std::time::Duration::from_millis(100),
+    );
+    assert!(reacquired.is_ok());
+}
+
+#[test]
+fn test_lockfile_save_is_atomic() {
+    use crate::lockfile::Lockfile;
+
+    let tmp = tempdir().unwrap();
+    let path = tmp.path().join("stout.lock");
+
+    let lock = Lockfile::new();
+    lock.save(&path).unwrap();
+
+    let loaded = Lockfile::load(&path).unwrap();
+    assert_eq!(loaded.version, lock.version);
+    // The lock is released after save; the file may remain (see StateLock).
+    let reacquired =
+        crate::StateLock::acquire_timeout(&path, std::time::Duration::from_millis(100));
+    assert!(reacquired.is_ok());
 }
