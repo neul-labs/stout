@@ -93,10 +93,12 @@ impl ParallelInstaller {
         let semaphore: Arc<Semaphore> = Arc::clone(&self.extract_semaphore);
         let mut join_set = JoinSet::new();
 
-        // Store order mapping
-        let order: Vec<String> = bottles.iter().map(|b| b.name.clone()).collect();
+        // Store results by original index to avoid name-based reordering, which
+        // is O(n^2) and ambiguous when package names repeat.
+        let mut slots: Vec<Option<(String, PathBuf)>> =
+            (0..bottles.len()).map(|_| None).collect();
 
-        for bottle in bottles {
+        for (idx, bottle) in bottles.into_iter().enumerate() {
             let cellar = cellar.clone();
             let prefix = prefix.clone();
             let semaphore = Arc::clone(&semaphore);
@@ -124,27 +126,20 @@ impl ParallelInstaller {
                 .map_err(|e| crate::error::Error::Other(format!("Task join error: {}", e)))??;
 
                 debug!("Extracted {} to {}", name, install_path.display());
-                Ok::<_, crate::error::Error>((name, install_path))
+                Ok::<_, crate::error::Error>((idx, name, install_path))
             });
         }
 
         // Collect results
-        let mut results: Vec<(String, PathBuf)> = Vec::new();
         while let Some(result) = join_set.join_next().await {
             match result {
-                Ok(Ok(item)) => results.push(item),
+                Ok(Ok((idx, name, install_path))) => slots[idx] = Some((name, install_path)),
                 Ok(Err(e)) => return Err(e),
                 Err(e) => return Err(crate::error::Error::Other(format!("Task panic: {}", e))),
             }
         }
 
-        // Restore original order
-        let mut ordered: Vec<(String, PathBuf)> = Vec::with_capacity(results.len());
-        for name in &order {
-            if let Some(pos) = results.iter().position(|(n, _)| n == name) {
-                ordered.push(results.remove(pos));
-            }
-        }
+        let ordered: Vec<(String, PathBuf)> = slots.into_iter().flatten().collect();
 
         info!("Extracted {} bottles", ordered.len());
         Ok(ordered)
@@ -169,9 +164,10 @@ impl ParallelInstaller {
         let semaphore: Arc<Semaphore> = Arc::clone(&self.link_semaphore);
         let mut join_set = JoinSet::new();
 
-        let order: Vec<String> = packages.iter().map(|p| p.name.clone()).collect();
+        let mut slots: Vec<Option<(String, LinkResult)>> =
+            (0..packages.len()).map(|_| None).collect();
 
-        for pkg in packages {
+        for (idx, pkg) in packages.into_iter().enumerate() {
             let prefix = prefix.clone();
             let semaphore = Arc::clone(&semaphore);
 
@@ -192,26 +188,19 @@ impl ParallelInstaller {
                 .map_err(|e| crate::error::Error::Other(format!("Task join error: {}", e)))??;
 
                 debug!("Linked {} ({} files)", name, result.linked.len());
-                Ok::<_, crate::error::Error>((name, result))
+                Ok::<_, crate::error::Error>((idx, name, result))
             });
         }
 
-        let mut results: Vec<(String, LinkResult)> = Vec::new();
         while let Some(result) = join_set.join_next().await {
             match result {
-                Ok(Ok(item)) => results.push(item),
+                Ok(Ok((idx, name, link_result))) => slots[idx] = Some((name, link_result)),
                 Ok(Err(e)) => return Err(e),
                 Err(e) => return Err(crate::error::Error::Other(format!("Task panic: {}", e))),
             }
         }
 
-        // Restore original order
-        let mut ordered: Vec<(String, LinkResult)> = Vec::with_capacity(results.len());
-        for name in &order {
-            if let Some(pos) = results.iter().position(|(n, _)| n == name) {
-                ordered.push(results.remove(pos));
-            }
-        }
+        let ordered: Vec<(String, LinkResult)> = slots.into_iter().flatten().collect();
 
         info!("Linked {} packages", ordered.len());
         Ok(ordered)

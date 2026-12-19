@@ -9,7 +9,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tar::Builder;
 use tracing::{debug, info};
@@ -81,15 +81,27 @@ pub fn create_bottle(
         .finish()
         .map_err(|e| Error::Bottle(format!("Failed to finish gzip: {}", e)))?;
 
-    // Calculate SHA256
-    let file_bytes = std::fs::read(output_path)
-        .map_err(|e| Error::Bottle(format!("Failed to read bottle: {}", e)))?;
+    // Calculate SHA256 by streaming the file, and get its size from metadata,
+    // instead of reading the whole bottle back into memory.
+    let mut bottle_file = File::open(output_path)
+        .map_err(|e| Error::Bottle(format!("Failed to open bottle: {}", e)))?;
 
     let mut hasher = Sha256::new();
-    hasher.update(&file_bytes);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = bottle_file
+            .read(&mut buf)
+            .map_err(|e| Error::Bottle(format!("Failed to hash bottle: {}", e)))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     let sha256 = hex::encode(hasher.finalize());
 
-    let size = file_bytes.len() as u64;
+    let size = std::fs::metadata(output_path)
+        .map_err(|e| Error::Bottle(format!("Failed to stat bottle: {}", e)))?
+        .len();
 
     info!("Created bottle: {} bytes, {} files", size, file_count);
 
@@ -118,10 +130,13 @@ fn add_directory_to_tar<W: Write>(
         let file_name = entry.file_name();
         let archive_path = format!("{}/{}", archive_base, file_name.to_string_lossy());
 
-        if path.is_dir() {
-            // Recursively add directory
-            count += add_directory_to_tar(builder, &path, &archive_path)?;
-        } else if path.is_symlink() {
+        // `DirEntry::file_type` does not follow symlinks, so a symlink to a
+        // directory is reported as a symlink and is never recursed into.
+        let file_type = entry
+            .file_type()
+            .map_err(|e| Error::Bottle(format!("Failed to stat directory entry: {}", e)))?;
+
+        if file_type.is_symlink() {
             // Handle symlinks
             let link_target = std::fs::read_link(&path)
                 .map_err(|e| Error::Bottle(format!("Failed to read symlink: {}", e)))?;
@@ -149,7 +164,10 @@ fn add_directory_to_tar<W: Write>(
 
             debug!("Added symlink: {} -> {:?}", archive_path, link_target);
             count += 1;
-        } else if path.is_file() {
+        } else if file_type.is_dir() {
+            // Recursively add directory
+            count += add_directory_to_tar(builder, &path, &archive_path)?;
+        } else if file_type.is_file() {
             // Regular file
             let metadata = std::fs::metadata(&path)
                 .map_err(|e| Error::Bottle(format!("Failed to get file metadata: {}", e)))?;
