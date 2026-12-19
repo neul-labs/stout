@@ -33,7 +33,9 @@ pub async fn run(args: Args) -> Result<()> {
             args.formula
         )
     })?;
-    let current_version = &current.version;
+    // Include the revision so `switch` targets/compares the actual Cellar
+    // directory (e.g. 1.2.3_1), not just the bare version.
+    let current_version = stout_state::version_string(&current.version, current.revision);
 
     // Check if target version is in cellar
     let available_versions = paths.installed_versions(&args.formula);
@@ -50,7 +52,7 @@ pub async fn run(args: Args) -> Result<()> {
         crate::output::newline();
         crate::output::say("Available versions in Cellar:");
         for v in &available_versions {
-            let marker = if v == current_version {
+            let marker = if v == &current_version {
                 style("*").green().bold().to_string()
             } else {
                 " ".to_string()
@@ -60,7 +62,7 @@ pub async fn run(args: Args) -> Result<()> {
         bail!("Version {} not found", args.version);
     }
 
-    if args.version == *current_version {
+    if args.version == current_version {
         crate::output::say(format!(
             "{} is already at version {}",
             style(&args.formula).cyan(),
@@ -73,7 +75,7 @@ pub async fn run(args: Args) -> Result<()> {
         "{} Switching {} {} -> {}",
         style("==>").blue().bold(),
         style(&args.formula).cyan().bold(),
-        style(current_version).dim(),
+        style(&current_version).dim(),
         style(&args.version).green()
     ));
 
@@ -103,11 +105,12 @@ pub async fn run(args: Args) -> Result<()> {
     // Record history
     let mut history = PackageHistory::load(&paths)?;
     // Determine if this is upgrade or downgrade
-    if stout_audit::compare_versions(&args.version, current_version) == std::cmp::Ordering::Greater
+    if stout_audit::compare_versions(&args.version, &current_version)
+        == std::cmp::Ordering::Greater
     {
-        history.record_upgrade(&args.formula, &target_bare, target_rev, current_version, 0);
+        history.record_upgrade(&args.formula, &target_bare, target_rev, &current_version, 0);
     } else {
-        history.record_downgrade(&args.formula, &target_bare, target_rev, current_version, 0);
+        history.record_downgrade(&args.formula, &target_bare, target_rev, &current_version, 0);
     }
     history.save(&paths)?;
 

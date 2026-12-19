@@ -11,8 +11,8 @@ pub struct Args {
     /// Formula to link
     pub formula: String,
 
-    /// Overwrite existing files and symlinks
-    #[arg(long)]
+    /// Overwrite existing files and symlinks (also `--force`)
+    #[arg(long, short = 'f', alias = "force")]
     pub overwrite: bool,
 
     /// Only show what would be linked without actually linking

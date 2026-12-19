@@ -9,6 +9,10 @@ use stout_state::{Paths, Tap, TapManager};
 pub struct Args {
     #[command(subcommand)]
     pub command: Option<TapCommand>,
+
+    /// Tap to add (shorthand for `tap add <TAP>`)
+    #[arg(value_name = "TAP")]
+    pub name: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -42,7 +46,11 @@ pub async fn run(args: Args) -> Result<()> {
             add_tap(&mut tap_manager, &paths, &name, url.as_deref()).await
         }
         Some(TapCommand::Remove { name }) => remove_tap(&mut tap_manager, &paths, &name),
-        Some(TapCommand::List) | None => list_taps(&tap_manager),
+        Some(TapCommand::List) | None => match args.name {
+            // `stout tap <user/repo>` is shorthand for `stout tap add <user/repo>`.
+            Some(name) => add_tap(&mut tap_manager, &paths, &name, None).await,
+            None => list_taps(&tap_manager),
+        },
     }
 }
 

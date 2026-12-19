@@ -31,7 +31,7 @@ pub struct Args {
     #[arg(long)]
     pub cask: bool,
 
-    /// List packages that would be upgraded with `stout upgrade`
+    /// Also include auto-updating casks (auto_updates / version :latest)
     #[arg(long)]
     pub greedy: bool,
 
@@ -123,10 +123,9 @@ pub async fn run(args: Args) -> Result<()> {
         }
     } // end if !args.cask
 
-    // Filter pinned packages unless --greedy
-    if !args.greedy {
-        outdated.retain(|p| !p.pinned);
-    }
+    // Homebrew lists pinned formulae here (annotated as `[pinned]`) and only
+    // `brew upgrade` skips them; `--greedy` controls cask auto-updates instead,
+    // so do not filter pinned packages out of the report.
 
     // Check for outdated casks
     let mut outdated_casks: Vec<OutdatedCask> = Vec::new();
@@ -140,6 +139,14 @@ pub async fn run(args: Args) -> Result<()> {
                 }
 
                 if let Ok(Some(info)) = db.get_cask(token) {
+                    // Homebrew skips `version :latest` and self-updating
+                    // (auto_updates) casks from ordinary outdated checks unless
+                    // `--greedy` is given. Auto-update status is recorded on the
+                    // installed cask at install time.
+                    if !args.greedy && (cask.auto_updates || info.version == "latest") {
+                        continue;
+                    }
+
                     if compare_versions(&cask.version, &info.version) == Ordering::Less {
                         outdated_casks.push(OutdatedCask {
                             token: token.to_string(),

@@ -63,7 +63,7 @@ pub async fn run(args: Args) -> Result<()> {
 
         if max_age_days == 0 || args.scrub {
             // Remove all downloads (--prune=0 or --scrub)
-            let freed = clean_all_downloads(&paths, &installed, args.scrub, args.dry_run)?;
+            let freed = clean_all_downloads(&paths, &installed, args.dry_run)?;
             total_freed += freed.0;
             items_removed += freed.1;
         } else {
@@ -93,12 +93,7 @@ pub async fn run(args: Args) -> Result<()> {
         let cask_cache_dir = paths.stout_dir.join("cache").join("casks");
 
         if max_age_days == 0 || args.scrub {
-            let freed = clean_all_cask_artifacts(
-                &cask_cache_dir,
-                &installed_casks,
-                args.scrub,
-                args.dry_run,
-            )?;
+            let freed = clean_all_cask_artifacts(&cask_cache_dir, &installed_casks, args.dry_run)?;
             total_freed += freed.0;
             items_removed += freed.1;
         } else if args.dry_run {
@@ -155,12 +150,13 @@ pub async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-/// Clean all downloaded bottles
-/// If scrub is false, keeps downloads for installed packages
+/// Clean all downloaded bottles.
+///
+/// Downloads for installed packages are always kept, even under `--scrub`
+/// (matching Homebrew).
 fn clean_all_downloads(
     paths: &Paths,
     installed: &InstalledPackages,
-    scrub: bool,
     dry_run: bool,
 ) -> Result<(u64, usize)> {
     let downloads_dir = paths.stout_dir.join("downloads");
@@ -176,17 +172,14 @@ fn clean_all_downloads(
         if entry.file_type()?.is_file() {
             let filename = entry.file_name().to_string_lossy().to_string();
 
-            // If not scrubbing, skip downloads for installed packages
-            if !scrub {
-                // Check if this file belongs to an installed package
-                // Filename format: name-version-platform.tar.gz
-                // Since package names can contain hyphens, check each installed package
-                let is_for_installed = installed
-                    .names()
-                    .any(|pkg_name| is_download_for_package(&filename, pkg_name));
-                if is_for_installed {
-                    continue;
-                }
+            // Never remove downloads for installed packages.
+            // Filename format: name-version-platform.tar.gz
+            // Since package names can contain hyphens, check each installed package
+            let is_for_installed = installed
+                .names()
+                .any(|pkg_name| is_download_for_package(&filename, pkg_name));
+            if is_for_installed {
+                continue;
             }
 
             let size = entry.metadata()?.len();
@@ -272,12 +265,13 @@ fn preview_old_downloads(paths: &Paths, max_age_secs: u64) -> Result<(u64, usize
     Ok((total_size, count))
 }
 
-/// Clean all cask artifact downloads
-/// If scrub is false, keeps artifacts for installed casks
+/// Clean all cask artifact downloads.
+///
+/// Artifacts for installed casks are always kept, even under `--scrub`
+/// (matching Homebrew).
 fn clean_all_cask_artifacts(
     cache_dir: &Path,
     installed_casks: &InstalledCasks,
-    scrub: bool,
     dry_run: bool,
 ) -> Result<(u64, usize)> {
     if !cache_dir.exists() {
@@ -295,16 +289,13 @@ fn clean_all_cask_artifacts(
 
         let filename = entry.file_name().to_string_lossy().to_string();
 
-        // If not scrubbing, skip artifacts for installed casks
-        if !scrub {
-            // Check if this artifact belongs to an installed cask
-            // Filename format: name.<ext> (e.g. firefox.dmg, slack.zip)
-            let is_for_installed = installed_casks
-                .tokens()
-                .any(|cask_name| is_cask_artifact_for_cask(&filename, cask_name));
-            if is_for_installed {
-                continue;
-            }
+        // Never remove artifacts for installed casks.
+        // Filename format: name.<ext> (e.g. firefox.dmg, slack.zip)
+        let is_for_installed = installed_casks
+            .tokens()
+            .any(|cask_name| is_cask_artifact_for_cask(&filename, cask_name));
+        if is_for_installed {
+            continue;
         }
 
         let size = entry.metadata()?.len();

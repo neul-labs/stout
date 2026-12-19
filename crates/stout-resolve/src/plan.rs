@@ -10,6 +10,8 @@ use stout_index::FormulaInfo;
 pub struct InstallStep {
     pub name: String,
     pub version: String,
+    /// Homebrew revision (`_N` suffix). Zero for un-revisioned formulas.
+    pub revision: u32,
     pub is_dependency: bool,
 }
 
@@ -65,6 +67,7 @@ impl InstallPlan {
                 Some(info) => plan.steps.push(InstallStep {
                     name: name.clone(),
                     version: info.version,
+                    revision: info.revision,
                     is_dependency: is_dep,
                 }),
                 None => {

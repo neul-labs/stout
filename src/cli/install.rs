@@ -28,7 +28,7 @@ pub struct Args {
     pub ignore_dependencies: bool,
 
     /// Show what would be done without doing it
-    #[arg(long)]
+    #[arg(long, short = 'n')]
     pub dry_run: bool,
 
     /// Build from source instead of using bottles
@@ -56,7 +56,7 @@ pub struct Args {
     pub cxx: Option<String>,
 
     /// Force download even if package already exists in Cellar
-    #[arg(long)]
+    #[arg(long, short = 'f')]
     pub force: bool,
 
     /// Treat all packages as casks
@@ -124,7 +124,9 @@ pub async fn run(args: Args) -> Result<()> {
                         eprintln!("  {} {}", style("•").dim(), s);
                     }
                 }
-                bail!("cask '{}' not found", name);
+                return Err(anyhow::Error::new(stout_cask::Error::CaskNotFound(
+                    name.clone(),
+                )));
             }
             casks.push(name.clone());
         } else if args.formula {
@@ -148,7 +150,9 @@ pub async fn run(args: Args) -> Result<()> {
                         eprintln!("  {} {}", style("•").dim(), s);
                     }
                 }
-                bail!("formula '{}' not found", name);
+                return Err(anyhow::Error::new(stout_index::Error::FormulaNotFound(
+                    name.clone(),
+                )));
             } else {
                 formulas.push(name.clone());
             }
@@ -527,7 +531,9 @@ async fn install_formulas(
                             style("error:").red().bold(),
                             formula_name
                         );
-                        bail!("Formula '{}' not found", formula_name);
+                        return Err(anyhow::Error::new(stout_index::Error::FormulaNotFound(
+                            formula_name.clone(),
+                        )));
                     }
                 }
             }
@@ -604,6 +610,7 @@ async fn install_formulas(
             plan.steps.push(InstallStep {
                 name: name.clone(),
                 version: info.version.clone(),
+                revision: info.revision,
                 is_dependency: is_dep,
             });
         }
@@ -661,7 +668,11 @@ async fn install_formulas(
     if !args.force {
         for step in plan.new_packages() {
             if let Some(cellar_pkg) = scan_cellar_package(&paths.cellar, &step.name)? {
-                if cellar_pkg.version == step.version {
+                // Cellar directory names carry the revision suffix (`1.2.3_1`),
+                // so compare against the fully-qualified version string.
+                if cellar_pkg.version
+                    == crate::cli::upgrade::version_string(&step.version, step.revision)
+                {
                     // Already in Cellar at target version — register without downloading.
                     // Preserve existing installed_by if already tracked (stout didn't do the install).
                     if let Some(existing) = installed.get(&step.name) {
@@ -669,7 +680,7 @@ async fn install_formulas(
                         installed.add_imported(
                             &step.name,
                             &step.version,
-                            0,
+                            step.revision,
                             !step.is_dependency,
                             &existing.installed_by,
                             &existing.installed_at,
@@ -680,7 +691,7 @@ async fn install_formulas(
                         installed.add_imported(
                             &step.name,
                             &step.version,
-                            0,
+                            step.revision,
                             !step.is_dependency,
                             "brew",
                             &stout_install::cellar::timestamp_to_iso(0),
@@ -734,7 +745,10 @@ async fn install_formulas(
         // Verify formula version matches expected version from index.
         // This catches stale formula JSON that doesn't match the index.
         // Skip version check for HEAD builds since HEAD doesn't have a version.
-        if !args.head && formula.version != step.version {
+        if !args.head
+            && crate::cli::upgrade::version_string(&formula.version, formula.revision)
+                != crate::cli::upgrade::version_string(&step.version, step.revision)
+        {
             // Auto-update the index and retry
             println!(
                 "\n{} Version mismatch for {} (index: {}, formula: {}). Updating index...",
@@ -764,11 +778,13 @@ async fn install_formulas(
                 .await
                 .context(format!("Failed to re-fetch formula {}", step.name))?;
 
-            if fresh_formula.version
-                != fresh_db
-                    .get_formula(&step.name)?
-                    .map(|i| i.version)
-                    .unwrap_or_default()
+            if crate::cli::upgrade::version_string(
+                &fresh_formula.version,
+                fresh_formula.revision,
+            ) != fresh_db
+                .get_formula(&step.name)?
+                .map(|i| crate::cli::upgrade::version_string(&i.version, i.revision))
+                .unwrap_or_default()
             {
                 bail!(
                     "Formula version mismatch persists for {} after update. \
@@ -792,6 +808,7 @@ async fn install_formulas(
             let fresh_step = InstallStep {
                 name: step.name.clone(),
                 version: fresh_formula.version.clone(),
+                revision: fresh_formula.revision,
                 is_dependency: step.is_dependency,
             };
 

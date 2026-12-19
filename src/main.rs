@@ -8,8 +8,92 @@ use clap::Parser;
 use cli::{Cli, Command};
 use tracing_subscriber::EnvFilter;
 
+/// Documented exit code for a policy violation (see docs/commands.md).
+const EXIT_POLICY: i32 = 6;
+
+/// Marker error so `exit_code` can distinguish policy violations from generic
+/// failures and map them to exit code 6.
+#[derive(Debug)]
+struct PolicyViolation(String);
+
+impl std::fmt::Display for PolicyViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PolicyViolation {}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
+    if let Err(err) = run().await {
+        // Preserve anyhow's multi-line "Error: ... Caused by:" formatting.
+        eprintln!("Error: {err:?}");
+        std::process::exit(exit_code(&err));
+    }
+}
+
+/// Map a (possibly context-wrapped) error to the exit code documented in
+/// docs/commands.md: 3 = package not found, 4 = dependency resolution failure,
+/// 5 = signature/checksum failure, 6 = policy violation. Everything else is a
+/// generic failure (1).
+fn exit_code(err: &anyhow::Error) -> i32 {
+    for cause in err.chain() {
+        if cause.downcast_ref::<PolicyViolation>().is_some() {
+            return EXIT_POLICY;
+        }
+        if let Some(e) = cause.downcast_ref::<stout_index::Error>() {
+            return match e {
+                stout_index::Error::FormulaNotFound(_) | stout_index::Error::CaskNotFound(_) => 3,
+                stout_index::Error::ChecksumMismatch(_)
+                | stout_index::Error::SignatureInvalid(_)
+                | stout_index::Error::SignatureExpired(..) => 5,
+                _ => 1,
+            };
+        }
+        if let Some(e) = cause.downcast_ref::<stout_resolve::Error>() {
+            return match e {
+                stout_resolve::Error::UnresolvedDependency(..)
+                | stout_resolve::Error::CycleDetected(_)
+                | stout_resolve::Error::Conflict(..) => 4,
+                _ => 1,
+            };
+        }
+        if let Some(e) = cause.downcast_ref::<stout_fetch::Error>() {
+            return match e {
+                stout_fetch::Error::ChecksumMismatch { .. } => 5,
+                _ => 1,
+            };
+        }
+        if let Some(e) = cause.downcast_ref::<stout_mirror::Error>() {
+            return match e {
+                stout_mirror::Error::PackageNotFound(_) => 3,
+                stout_mirror::Error::ChecksumMismatch(..) => 5,
+                stout_mirror::Error::UnsafePath(_) => EXIT_POLICY,
+                _ => 1,
+            };
+        }
+        if let Some(e) = cause.downcast_ref::<stout_install::Error>() {
+            return match e {
+                stout_install::Error::PackageNotFound(_) => 3,
+                stout_install::Error::ChecksumMismatch { .. } => 5,
+                stout_install::Error::InvalidName(_) => EXIT_POLICY,
+                _ => 1,
+            };
+        }
+        if let Some(e) = cause.downcast_ref::<stout_cask::Error>() {
+            return match e {
+                stout_cask::Error::CaskNotFound(_) => 3,
+                stout_cask::Error::ChecksumMismatch { .. } => 5,
+                _ => 1,
+            };
+        }
+    }
+
+    1
+}
+
+async fn run() -> Result<()> {
     // Initialize logging
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("stout=info".parse().unwrap()))
@@ -26,12 +110,12 @@ async fn main() -> Result<()> {
     // they create root-owned files in ~/.stout/, the Cellar, and /Applications.
     if std::env::var("SUDO_USER").is_ok() {
         if cli.command.mutates_state() && std::env::var_os("STOUT_ALLOW_ROOT").is_none() {
-            anyhow::bail!(
+            return Err(anyhow::Error::new(PolicyViolation(format!(
                 "refusing to run '{}' as root: it would create root-owned files in \
                  ~/.stout/, the Cellar, and cask app directories. Run it as your \
                  normal user. Set STOUT_ALLOW_ROOT=1 to override.",
                 cli.command.name()
-            );
+            ))));
         }
         if !cli.quiet {
             eprintln!(
@@ -93,5 +177,55 @@ async fn main() -> Result<()> {
         Command::Test(args) => cli::test::run(args).await,
         Command::Analytics(args) => cli::analytics::run(args).await,
         Command::Prefix(args) => cli::prefix::run(args).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exit_code;
+
+    #[test]
+    fn maps_package_not_found_to_three() {
+        let err = anyhow::Error::new(stout_index::Error::FormulaNotFound("ghost".into()));
+        assert_eq!(exit_code(&err), 3);
+        let err = anyhow::Error::new(stout_install::Error::PackageNotFound("ghost".into()));
+        assert_eq!(exit_code(&err), 3);
+    }
+
+    #[test]
+    fn maps_dependency_failure_to_four() {
+        let err =
+            anyhow::Error::new(stout_resolve::Error::UnresolvedDependency("a".into(), "b".into()));
+        assert_eq!(exit_code(&err), 4);
+    }
+
+    #[test]
+    fn maps_verification_failure_to_five() {
+        let err = anyhow::Error::new(stout_index::Error::SignatureInvalid("bad".into()));
+        assert_eq!(exit_code(&err), 5);
+        let err = anyhow::Error::new(stout_fetch::Error::ChecksumMismatch {
+            path: "x".into(),
+            expected: "a".into(),
+            actual: "b".into(),
+        });
+        assert_eq!(exit_code(&err), 5);
+    }
+
+    #[test]
+    fn maps_policy_violation_to_six() {
+        let err = anyhow::Error::new(super::PolicyViolation("nope".into()));
+        assert_eq!(exit_code(&err), 6);
+    }
+
+    #[test]
+    fn maps_context_wrapped_error() {
+        let err = anyhow::Error::new(stout_index::Error::CaskNotFound("ghost".into()))
+            .context("while resolving cask");
+        assert_eq!(exit_code(&err), 3);
+    }
+
+    #[test]
+    fn defaults_to_generic_failure() {
+        assert_eq!(exit_code(&anyhow::anyhow!("boom")), 1);
     }
 }
