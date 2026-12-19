@@ -495,6 +495,47 @@ end
 }
 
 #[test]
+fn test_ruby_cask_body_survives_end_inside_strings() {
+    let src = r##"
+cask "toolkit" do
+  version "1.0.0"
+  sha256 "deadbeef"
+  url "https://example.com/toolkit.zip"
+  name "Toolkit"
+  desc "Front-end toolkit"
+  homepage "https://example.com/toolkit"
+  app "Toolkit.app"
+end
+"##;
+    let c = parse_ruby_cask(src, "user/tap", "toolkit").unwrap();
+    assert_eq!(c.desc.as_deref(), Some("Front-end toolkit"));
+    assert_eq!(c.homepage.as_deref(), Some("https://example.com/toolkit"));
+    assert!(
+        c.artifacts.iter().any(|a| a.artifact_type == "app"),
+        "stanzas after desc were dropped: {:?}",
+        c.artifacts
+    );
+}
+
+#[test]
+fn test_ruby_formula_caveats_survive_end_inside_strings() {
+    let src = r#"
+class Foo < Formula
+  desc "foo"
+  homepage "https://example.com"
+  url "https://example.com/foo-1.2.3.tar.gz"
+  version "1.2.3"
+
+  def caveats
+    "This is end-to-end."
+  end
+end
+"#;
+    let f = parse_ruby_formula(src, "user/tap", "foo").unwrap();
+    assert_eq!(f.caveats.as_deref(), Some("This is end-to-end."));
+}
+
+#[test]
 fn test_ruby_cask_rejects_cyclic_variable() {
     let src = r##"
 cask "cycle" do

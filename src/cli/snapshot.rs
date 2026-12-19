@@ -183,17 +183,18 @@ async fn run_list(args: ListArgs) -> Result<()> {
 
     let snapshots = manager.list()?;
 
+    if args.json {
+        // Keep --json output parseable even when there is nothing to list.
+        println!("{}", serde_json::to_string_pretty(&snapshots)?);
+        return Ok(());
+    }
+
     if snapshots.is_empty() {
         println!("No snapshots found.");
         println!(
             "{}",
             style("Use 'stout snapshot create <name>' to create one.").dim()
         );
-        return Ok(());
-    }
-
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&snapshots)?);
         return Ok(());
     }
 
@@ -383,6 +384,13 @@ async fn run_delete(args: DeleteArgs) -> Result<()> {
     }
 
     if !args.force {
+        if !crate::output::is_interactive() {
+            bail!(
+                "Refusing to delete snapshot '{}' without confirmation. \
+                 Use --force in a non-interactive terminal.",
+                args.name
+            );
+        }
         print!("Delete snapshot '{}'? [y/N] ", args.name);
         io::stdout().flush()?;
 

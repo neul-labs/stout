@@ -47,11 +47,9 @@ pub fn runtime_dependencies(db: &Database, formula: &Formula) -> Vec<RuntimeDepe
 /// document than the one the index signed. Formulas without a recorded hash
 /// (for example tap formulas) are fetched without that check.
 pub async fn fetch_indexed_formula(db: &Database, sync: &IndexSync, name: &str) -> Result<Formula> {
-    let expected_hash = db
-        .get_formula(name)
-        .ok()
-        .flatten()
-        .and_then(|info| info.json_hash);
+    // Propagate index read errors: treating them as "no hash recorded" would
+    // silently downgrade the authenticated fetch to trust-on-first-use.
+    let expected_hash = db.get_formula(name)?.and_then(|info| info.json_hash);
     sync.fetch_formula_cached(name, expected_hash.as_deref())
         .await
         .with_context(|| format!("Failed to fetch formula {}", name))
@@ -66,6 +64,9 @@ pub fn bottle_spec(
 ) -> Option<BottleSpec> {
     formula
         .bottle_for_platform(platform)
+        // A Ruby-parsed bottle without a usable download URL cannot be
+        // installed; fall back to a source build instead of requesting "".
+        .filter(|bottle| !bottle.url.is_empty())
         .map(|bottle| BottleSpec {
             name: name.to_string(),
             version: version.to_string(),
@@ -181,4 +182,26 @@ pub async fn build_from_head(
         .with_context(|| format!("Failed to build {} from HEAD", name))?;
     let _ = std::fs::remove_dir_all(&work_dir);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bottle_spec_ignores_bottles_without_a_url() {
+        let src = r#"
+class Foo < Formula
+  url "https://example.com/foo-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  version "1.2.3"
+  bottle do
+    sha256 cellar: :any, arm64_sonoma: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  end
+end
+"#;
+        let formula = stout_index::parse_ruby_formula(src, "user/tap", "foo").unwrap();
+        assert!(formula.bottles.contains_key("arm64_sonoma"));
+        assert!(bottle_spec(&formula, "foo", "1.2.3", "arm64_sonoma").is_none());
+    }
 }

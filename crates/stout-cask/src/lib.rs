@@ -437,7 +437,7 @@ pub(crate) fn home_artifact_roots() -> Vec<PathBuf> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    const SUBDIRS: &[&str] = &["Library", "bin", ".local/bin", ".local/share"];
+    const SUBDIRS: &[&str] = &["Library", "Applications", "bin", ".local/bin", ".local/share"];
     SUBDIRS.iter().map(|sub| home.join(sub)).collect()
 }
 

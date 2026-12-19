@@ -40,7 +40,7 @@ pub fn parse_ruby_formula(content: &str, tap: &str, name: &str) -> Result<Formul
         }),
     };
 
-    let bottles = extract_bottles(content, name);
+    let bottles = extract_bottles(content, name, &version);
     let dependencies = extract_dependencies(&top);
     let conflicts = extract_conflicts(&top);
     let desc = extract_quoted(&top, "desc");
@@ -312,28 +312,28 @@ fn extract_dep_name(line: &str) -> Option<String> {
 }
 
 /// Extract bottle SHA256 hashes from bottle blocks.
-fn extract_bottles(content: &str, _name: &str) -> HashMap<String, Bottle> {
+///
+/// The block is parsed from the body after `bottle do` so the opener is not
+/// counted twice, and only when a matching `end` exists (otherwise a later
+/// top-level `sha256` could be mistaken for bottle data).
+fn extract_bottles(content: &str, name: &str, version: &str) -> HashMap<String, Bottle> {
     let mut bottles = HashMap::new();
 
-    // Find the bottle block
-    let bottle_start = match content.find("\nbottle") {
-        Some(pos) => pos,
-        None => {
-            // Try with "bottle do"
-            match content.find("bottle do") {
-                Some(pos) => pos,
-                None => return bottles,
-            }
-        }
+    const OPENER: &str = "bottle do";
+    let Some(start) = content.find(OPENER) else {
+        return bottles;
     };
+    let body = &content[start + OPENER.len()..];
+    let Some(end) = find_matching_end(body) else {
+        return bottles;
+    };
+    let section = &body[..end];
 
-    let bottle_section = &content[bottle_start..];
+    // A tap may point at a plain-HTTP bottle mirror with `root_url`; if it
+    // also provides an explicit `url`, prefer that verbatim.
+    let root_url = extract_url_stanza(section, "root_url");
+    let explicit_url = extract_url_stanza(section, "url");
 
-    // Find the matching `end`
-    let end_pos = find_matching_end(bottle_section).unwrap_or(bottle_section.len());
-    let section = &bottle_section[..end_pos];
-
-    // Parse each sha256 line
     for line in section.lines() {
         let trimmed = line.trim();
         if !trimmed.starts_with("sha256") {
@@ -361,12 +361,23 @@ fn extract_bottles(content: &str, _name: &str) -> HashMap<String, Bottle> {
                 if let Some(stripped) = rest.strip_prefix('"') {
                     if let Some(end_quote) = stripped.find('"') {
                         let sha256 = stripped[..end_quote].to_string();
+                        let url = explicit_url.clone().or_else(|| {
+                            root_url.as_ref().map(|root| {
+                                format!(
+                                    "{}/{}-{}.{}.bottle.tar.gz",
+                                    root.trim_end_matches('/'),
+                                    name,
+                                    version,
+                                    platform
+                                )
+                            })
+                        });
                         bottles.insert(
                             platform,
                             Bottle {
-                                url: String::new(),
+                                url: url.unwrap_or_default(),
                                 sha256,
-                                cellar: "/opt/homebrew/Cellar".to_string(),
+                                cellar: extract_bottle_cellar(after_sha256),
                             },
                         );
                     }
@@ -378,45 +389,95 @@ fn extract_bottles(content: &str, _name: &str) -> HashMap<String, Bottle> {
     bottles
 }
 
-/// Find the position of the `end` matching a `do` block, starting from pos 0.
+/// Extract `key "...""` from a line whose first token is exactly `key`.
+///
+/// `extract_quoted` is substring-based, so searching for `url ` would also
+/// match `root_url `.
+fn extract_url_stanza(section: &str, key: &str) -> Option<String> {
+    let prefix = format!("{} ", key);
+    section
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with(&prefix))
+        .find_map(|line| extract_quoted(line, key))
+}
+
+/// Extract the `cellar:` value from a bottle `sha256` line.
+///
+/// Homebrew stores this as a symbol (`cellar: :any`) or, rarely, a path. The
+/// host prefix must not be guessed here; callers relocate relative to the
+/// actual cellar they extract into.
+fn extract_bottle_cellar(after_sha256: &str) -> String {
+    let Some(pos) = after_sha256.find("cellar:") else {
+        return ":any".to_string();
+    };
+    after_sha256[pos + "cellar:".len()..]
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// Find the position just past the `end` that closes the block opened
+/// before `content`, counting `do`/`end` tokens while skipping string
+/// literals and `#` comments.
+///
+/// String-awareness matters: a cask with `desc "Front-end toolkit"` would
+/// otherwise close its block at the `end` inside `"Front-end"`, silently
+/// discarding every stanza after it.
 pub(crate) fn find_matching_end(content: &str) -> Option<usize> {
     let mut depth = 1i32; // start at 1 since we're inside the block
     let mut i = 0;
     let bytes = content.as_bytes();
+    let mut in_string: Option<u8> = None;
+    let mut escaped = false;
 
     while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'd' && bytes[i + 1] == b'o' {
-            let before = if i > 0 { bytes[i - 1] } else { b' ' };
-            let after = if i + 2 < bytes.len() {
-                bytes[i + 2]
-            } else {
-                b' '
-            };
-            if is_word_boundary(before) && is_word_boundary(after) {
-                depth += 1;
-                i += 2;
-                continue;
+        if let Some(quote) = in_string {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == quote {
+                in_string = None;
             }
+            let ch = content[i..].chars().next().unwrap_or('\u{fffd}');
+            i += ch.len_utf8();
+            continue;
         }
 
-        if i + 2 < bytes.len() && &bytes[i..i + 3] == b"end" {
-            let before = if i > 0 { bytes[i - 1] } else { b' ' };
-            let after = if i + 3 < bytes.len() {
-                bytes[i + 3]
-            } else {
-                b' '
-            };
-            if is_word_boundary(before) && is_word_boundary(after) {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i + 3);
-                }
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'#' {
+            i = content[i..]
+                .find('\n')
+                .map(|n| i + n + 1)
+                .unwrap_or(bytes.len());
+            continue;
         }
 
-        i += 1;
+        if matches!(bytes[i], b'"' | b'\'' | b'`') {
+            in_string = Some(bytes[i]);
+            i += 1;
+            continue;
+        }
+
+        if keyword_at(bytes, i, b"do") {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+
+        if keyword_at(bytes, i, b"end") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 3);
+            }
+            i += 3;
+            continue;
+        }
+
+        let ch = content[i..].chars().next().unwrap_or('\u{fffd}');
+        i += ch.len_utf8();
     }
 
     None
@@ -511,69 +572,23 @@ fn extract_stable_sha256(content: &str) -> Option<String> {
 }
 
 /// Remove the bottle block from content to avoid matching its urls/sha256.
+///
+/// Uses [`find_matching_end`] instead of hand-advancing a cursor, so a
+/// multi-byte character after `bottle do` cannot lead to slicing inside a
+/// UTF-8 sequence.
 fn remove_bottle_block(content: &str) -> String {
-    let mut result = String::new();
-    let mut in_bottle = false;
-    let mut depth = 0i32;
-    let mut i = 0;
-    let bytes = content.as_bytes();
+    const OPENER: &str = "bottle do";
+    let Some(start) = content.find(OPENER) else {
+        return content.to_string();
+    };
+    let body = &content[start + OPENER.len()..];
+    let Some(end) = find_matching_end(body) else {
+        return content.to_string();
+    };
 
-    while i < bytes.len() {
-        if !in_bottle {
-            // Check for "bottle do" or "\nbottle"
-            let looking_at = if i + 1 < bytes.len() {
-                &content[i..]
-            } else {
-                ""
-            };
-            if looking_at.starts_with("bottle do") || looking_at.starts_with("\nbottle do") {
-                in_bottle = true;
-                depth = 1;
-                // Skip past "bottle do"
-                if looking_at.starts_with("\nbottle do") {
-                    i += 11;
-                } else {
-                    i += 10;
-                }
-                continue;
-            }
-            // Copy the full UTF-8 character (see `strip_block_bodies`).
-            let ch = content[i..].chars().next().unwrap_or('\u{fffd}');
-            result.push(ch);
-            i += ch.len_utf8();
-        } else {
-            // Track depth inside bottle block
-            let looking_at = &content[i..];
-            if looking_at.starts_with("do ") || looking_at.starts_with("do\n") {
-                depth += 1;
-                i += 2;
-            } else if looking_at.starts_with("end") {
-                let before = if i > 0 { bytes[i - 1] } else { b' ' };
-                let after = if i + 3 < bytes.len() {
-                    bytes[i + 3]
-                } else {
-                    b' '
-                };
-                if is_word_boundary(before) && is_word_boundary(after) {
-                    depth -= 1;
-                    i += 3;
-                    if depth == 0 {
-                        in_bottle = false;
-                        // Don't add a newline if we already have one
-                        if !result.ends_with('\n') {
-                            result.push('\n');
-                        }
-                    }
-                    continue;
-                }
-            }
-            // Advance past a whole UTF-8 character so byte slicing stays on a
-            // char boundary.
-            let ch = content[i..].chars().next().unwrap_or('\u{fffd}');
-            i += ch.len_utf8();
-        }
-    }
-
+    let mut result = String::with_capacity(content.len());
+    result.push_str(&content[..start]);
+    result.push_str(&content[start + OPENER.len() + end..]);
     result
 }
 
@@ -642,6 +657,60 @@ mod tests {
             extract_revision("url \"https://example.com/pkg-1.0.tar.gz\""),
             0
         );
+    }
+
+    #[test]
+    fn bottle_block_is_parsed_after_opener_and_keeps_cellar() {
+        let content = r#"
+class Foo < Formula
+  desc "foo"
+  homepage "https://example.com"
+  url "https://example.com/foo-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  version "1.2.3"
+
+  bottle do
+    root_url "https://example.com/bottles"
+    sha256 cellar: :any, arm64_sonoma: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  end
+end
+"#;
+        let f = parse_ruby_formula(content, "user/tap", "foo").unwrap();
+        let bottle = f.bottles.get("arm64_sonoma").expect("platform bottle");
+        assert_eq!(
+            bottle.url,
+            "https://example.com/bottles/foo-1.2.3.arm64_sonoma.bottle.tar.gz"
+        );
+        assert_eq!(bottle.cellar, ":any");
+        assert!(bottle.sha256.starts_with("bbbb"));
+    }
+
+    #[test]
+    fn bottle_block_without_end_is_not_parsed() {
+        let content = r#"
+class Foo < Formula
+  url "https://example.com/foo-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  version "1.2.3"
+  bottle do
+    sha256 arm64_sonoma: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+"#;
+        let f = parse_ruby_formula(content, "user/tap", "foo").unwrap();
+        assert!(f.bottles.is_empty(), "{:?}", f.bottles);
+    }
+
+    #[test]
+    fn remove_bottle_block_is_char_boundary_safe() {
+        // `bottle do` followed directly by a multi-byte char must not panic,
+        // even though it is not valid Ruby (hostile tap input).
+        let hostile = "bottle doé\ndepends_on \"jq\"\n";
+        assert_eq!(remove_bottle_block(hostile), hostile);
+
+        let content = "class Foo < Formula\n  bottle do\n    sha256 arm64_sonoma: \"aa\"\n  end\n  # bottle doé\n  depends_on \"jq\"\nend\n";
+        let out = remove_bottle_block(content);
+        assert!(!out.contains("sha256 arm64_sonoma"));
+        assert!(out.contains("# bottle doé"));
+        assert!(out.contains("depends_on \"jq\""));
     }
 
     #[test]
@@ -808,7 +877,7 @@ bottle do
   sha256 arm64_linux: "ghi789ghi789ghi789ghi789ghi789ghi789ghi789ghi789ghi789ghi789ghi7"
 end
 "#;
-        let bottles = extract_bottles(content, "pkg");
+        let bottles = extract_bottles(content, "pkg", "1.0.0");
         assert_eq!(bottles.len(), 3);
         assert!(bottles.contains_key("arm64_sequoia"));
         assert!(bottles.contains_key("arm64_sonoma"));

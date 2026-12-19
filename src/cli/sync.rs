@@ -52,12 +52,18 @@ pub enum DriftChange {
 
 pub async fn run(args: Args) -> Result<()> {
     let CliContext { paths, .. } = CliContext::load()?;
-    paths.ensure_dirs()?;
+
+    // A dry run must not create directories or import existing Homebrew
+    // installs; both write state. Only the read-only drift scan runs below.
+    if !args.dry_run {
+        paths.ensure_dirs()?;
+    }
 
     let mut installed = InstalledPackages::load(&paths)?;
 
-    // First-run import prompt
-    super::first_run::check_first_run_import(&mut installed, &paths)?;
+    if !args.dry_run {
+        super::first_run::check_first_run_import(&mut installed, &paths)?;
+    }
 
     println!("\n{}...", style("Scanning Homebrew").cyan());
     let changes = detect_drift(&installed, &paths)?;
