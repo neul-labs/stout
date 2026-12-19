@@ -62,7 +62,11 @@ pub async fn download_cask_artifact(
 
     let filename = format!("{}.{}", token, artifact_type.extension());
     let dest_path = dest_dir.join(&filename);
-    debug!("Downloading {} to {}", url, dest_path.display());
+    debug!(
+        "Downloading {} to {}",
+        stout_util::redact_url(url),
+        dest_path.display()
+    );
 
     // Shared download stack: streaming, size cap, checksum verification,
     // truncation detection, atomic publish, and retry/backoff on transient

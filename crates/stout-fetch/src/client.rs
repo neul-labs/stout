@@ -34,6 +34,8 @@ fn is_transient_error(error: &Error) -> bool {
             e.is_timeout() || e.is_connect() || e.is_request() || e.is_body() || e.is_decode()
         }
         Error::Io(_) => true,
+        // A stalled transfer is exactly the transient failure retries exist for.
+        Error::Stalled(_) => true,
         Error::DownloadFailed(msg) => {
             msg.contains("HTTP 5")
                 || msg.contains("timed out")
@@ -450,7 +452,11 @@ impl FileDownloader {
     }
 
     async fn download_once(&self, req: &FileDownload<'_>) -> Result<PathBuf> {
-        debug!("Downloading {} from {}", req.label, req.url);
+        debug!(
+            "Downloading {} from {}",
+            req.label,
+            stout_util::redact_url(req.url)
+        );
 
         if let Some(source) = local_path(req.url) {
             return self.copy_local(req, &source).await;
@@ -501,7 +507,7 @@ impl FileDownloader {
             let next = tokio::time::timeout(Duration::from_secs(120), stream.next())
                 .await
                 .map_err(|_| {
-                    Error::DownloadFailed(format!("download stalled for 120s: {}", req.url))
+                    Error::Stalled(format!("no data for 120s from {}", req.url))
                 })?;
             let Some(chunk) = next else { break };
             let chunk = chunk?;
@@ -705,6 +711,11 @@ mod tests {
         let cache = DownloadCache::new(tmp.path());
         let client = DownloadClient::new(cache, 4);
         assert!(client.is_ok());
+    }
+
+    #[test]
+    fn stalled_downloads_are_retried() {
+        assert!(is_transient_error(&Error::Stalled("no data".into())));
     }
 
     #[tokio::test]

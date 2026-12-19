@@ -57,6 +57,15 @@ pub fn create_bottle(
         )));
     }
 
+    // The bottle stores the package as <name>/<version>/<contents>. Validate
+    // first: both become archive paths, and a `..` component would let the
+    // bottle write outside the keg when it is extracted.
+    if !crate::extract::is_safe_component(name) || !crate::extract::is_safe_component(version) {
+        return Err(Error::Bottle(format!(
+            "unsafe package name/version for bottle: {name}/{version}"
+        )));
+    }
+
     // Create the tar.gz archive
     let output_file = File::create(output_path)
         .map_err(|e| Error::Bottle(format!("Failed to create output file: {}", e)))?;
@@ -64,8 +73,6 @@ pub fn create_bottle(
     let encoder = GzEncoder::new(output_file, Compression::default());
     let mut builder = Builder::new(encoder);
 
-    // The bottle should contain the package in the format:
-    // <name>/<version>/<contents>
     let base_path = format!("{}/{}", name, version);
     let mut file_count = 0;
 
@@ -111,6 +118,37 @@ pub fn create_bottle(
         sha256,
         file_count,
     })
+}
+
+/// Append a `Directory` entry for `dir_path` at `archive_path`.
+fn append_directory<W: Write>(
+    builder: &mut Builder<W>,
+    dir_path: &Path,
+    archive_path: &str,
+) -> Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_size(0);
+
+    if let Ok(metadata) = std::fs::metadata(dir_path) {
+        header.set_mode(get_mode(&metadata));
+        header.set_mtime(
+            metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        );
+    }
+
+    // The trailing slash marks the entry as a directory for extractors that
+    // key off the path rather than the type flag.
+    builder
+        .append_data(&mut header, format!("{archive_path}/"), std::io::empty())
+        .map_err(|e| Error::Bottle(format!("Failed to add directory to archive: {}", e)))?;
+    debug!("Added directory: {}", archive_path);
+    Ok(())
 }
 
 /// Add a directory and its contents to a tar archive
@@ -165,7 +203,10 @@ fn add_directory_to_tar<W: Write>(
             debug!("Added symlink: {} -> {:?}", archive_path, link_target);
             count += 1;
         } else if file_type.is_dir() {
-            // Recursively add directory
+            // Emit the directory itself before its contents, otherwise empty
+            // directories vanish from the bottle and from the reinstall.
+            append_directory(builder, &path, &archive_path)?;
+            count += 1;
             count += add_directory_to_tar(builder, &path, &archive_path)?;
         } else if file_type.is_file() {
             // Regular file
@@ -244,6 +285,49 @@ mod tests {
         assert!(result.size > 0);
         assert!(!result.sha256.is_empty());
         assert!(result.file_count > 0);
+    }
+
+    #[test]
+    fn test_create_bottle_preserves_empty_directories() {
+        let temp_dir = TempDir::new().unwrap();
+        let install_path = temp_dir.path().join("test-pkg/1.0.0");
+        fs::create_dir_all(install_path.join("var/log")).unwrap();
+        fs::create_dir_all(install_path.join("empty")).unwrap();
+        fs::write(install_path.join("var/log/app.log"), b"log").unwrap();
+
+        let bottle_path = temp_dir.path().join("test-pkg-1.0.0.bottle.tar.gz");
+        create_bottle(&install_path, &bottle_path, "test-pkg", "1.0.0").unwrap();
+
+        let file = File::open(&bottle_path).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let dirs: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap())
+            .filter(|e| e.header().entry_type().is_dir())
+            .map(|e| e.path().unwrap().display().to_string())
+            .collect();
+
+        assert!(
+            dirs.iter().any(|p| p == "test-pkg/1.0.0/empty/"),
+            "{dirs:?}"
+        );
+        assert!(
+            dirs.iter().any(|p| p == "test-pkg/1.0.0/var/log/"),
+            "{dirs:?}"
+        );
+    }
+
+    #[test]
+    fn test_create_bottle_rejects_unsafe_name() {
+        let temp_dir = TempDir::new().unwrap();
+        let install_path = temp_dir.path().join("test-pkg/1.0.0");
+        fs::create_dir_all(&install_path).unwrap();
+        let bottle_path = temp_dir.path().join("out.bottle.tar.gz");
+
+        let err = create_bottle(&install_path, &bottle_path, "..", "1.0.0").unwrap_err();
+        assert!(matches!(err, Error::Bottle(_)), "{err}");
+        assert!(!bottle_path.exists());
     }
 
     #[test]

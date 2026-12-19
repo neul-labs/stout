@@ -58,7 +58,7 @@ fn is_same_package_target(resolved: &Path, install_path: &Path) -> bool {
 /// directory through symlink".
 fn create_link_dirs(dir: &Path, prefix: &Path, install_path: &Path, overwrite: bool) -> Result<()> {
     let Ok(relative) = dir.strip_prefix(prefix) else {
-        create_dir_all_force(dir)?;
+        create_dirs(dir, overwrite)?;
         return Ok(());
     };
 
@@ -77,7 +77,7 @@ fn create_link_dirs(dir: &Path, prefix: &Path, install_path: &Path, overwrite: b
                         link_target.display()
                     );
                     std::fs::remove_file(&current)?;
-                    create_dir_all_force(&current)?;
+                    create_dirs(&current, overwrite)?;
                 } else {
                     return Err(crate::error::Error::LinkFailed(format!(
                         "refusing to create directory through symlink: {}",
@@ -86,7 +86,9 @@ fn create_link_dirs(dir: &Path, prefix: &Path, install_path: &Path, overwrite: b
                 }
             }
             Ok(meta) if meta.is_dir() => {}
-            _ => create_dir_all_force(&current)?,
+            // A regular file (or other non-directory) sits where a directory
+            // is needed. Only `--force` may destroy it.
+            _ => create_dirs(&current, overwrite)?,
         }
     }
 
@@ -122,6 +124,12 @@ const LINK_DIRS: &[&str] = &[
 ];
 
 use crate::extract::create_dir_all_force;
+
+/// Create `dir` (and parents), reporting conflicts and symlinks as link
+/// failures rather than raw I/O errors.
+fn create_dirs(dir: &Path, overwrite: bool) -> Result<()> {
+    create_dir_all_force(dir, overwrite).map_err(|e| crate::error::Error::LinkFailed(e.to_string()))
+}
 
 /// Result of linking a package
 #[derive(Debug, Default)]

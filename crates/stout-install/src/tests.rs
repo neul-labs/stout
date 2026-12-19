@@ -392,6 +392,68 @@ fn test_link_empty_package() {
 }
 
 #[test]
+fn test_create_dir_all_force_traverses_existing_symlinked_ancestor() {
+    use crate::extract::create_dir_all_force;
+
+    let tmp = tempdir().unwrap();
+    let real = tmp.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    // Mirrors /var -> /private/var on macOS: a symlinked ancestor that already
+    // exists and points at a real directory.
+    let link = tmp.path().join("sys");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    create_dir_all_force(&link.join("a/b"), false).unwrap();
+    assert!(real.join("a/b").is_dir());
+}
+
+#[test]
+fn test_create_dir_all_force_rejects_dangling_symlink_ancestor() {
+    use crate::extract::create_dir_all_force;
+
+    let tmp = tempdir().unwrap();
+    let link = tmp.path().join("dangling");
+    std::os::unix::fs::symlink(tmp.path().join("missing"), &link).unwrap();
+
+    assert!(create_dir_all_force(&link.join("a"), false).is_err());
+    assert!(create_dir_all_force(&link, false).is_err());
+}
+
+#[test]
+fn test_link_refuses_to_replace_regular_file_without_overwrite() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let prefix = tmp.path().join("prefix");
+
+    let keg = cellar.join("pkg/1.0.0");
+    std::fs::create_dir_all(keg.join("etc")).unwrap();
+    std::fs::write(keg.join("etc/pkg.conf"), "conf").unwrap();
+
+    // A regular file occupies a path the linker needs as a directory.
+    std::fs::create_dir_all(&prefix).unwrap();
+    std::fs::write(prefix.join("etc"), "user data").unwrap();
+
+    let err = link_package(&keg, &prefix, false).unwrap_err();
+    assert!(
+        matches!(err, Error::LinkFailed(_)),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(prefix.join("etc")).unwrap(),
+        "user data",
+        "a non-forced link must not destroy a regular file"
+    );
+
+    // --force is allowed to replace it.
+    link_package(&keg, &prefix, true).unwrap();
+    assert!(prefix.join("etc").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(prefix.join("etc/pkg.conf")).unwrap(),
+        "conf"
+    );
+}
+
+#[test]
 fn test_link_replaces_stale_package_directory_symlink() {
     let tmp = tempdir().unwrap();
     let cellar = tmp.path().join("Cellar");
@@ -695,6 +757,26 @@ fn test_extract_rejects_cross_package_entries() {
     let result = extract_bottle(&bottle, &cellar);
     assert!(matches!(result, Err(Error::InvalidBottle(_))));
     assert!(!cellar.join("git/2.0.0/bin/git").exists());
+}
+
+#[test]
+fn test_relocate_sweeps_orphaned_temp_files() {
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path().join("prefix");
+    let keg = prefix.join("Cellar/foo/1.0");
+    let lib = keg.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+
+    std::fs::write(lib.join("libfoo.so"), b"@@HOMEBREW_PREFIX@@/lib\n").unwrap();
+    let orphan = lib.join(".stout-reloc-orphan");
+    std::fs::write(&orphan, b"leftover").unwrap();
+
+    relocate_bottle(&keg, &prefix).unwrap();
+
+    assert!(
+        !orphan.exists(),
+        "orphaned relocation temp file was not removed"
+    );
 }
 
 #[test]

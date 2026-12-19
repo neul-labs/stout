@@ -118,7 +118,11 @@ pub async fn prepare_cask_install_with_progress(
     }
 
     if options.dry_run {
-        debug!("[dry-run] Would download {} from {}", token, url);
+        debug!(
+            "[dry-run] Would download {} from {}",
+            token,
+            stout_util::redact_url(&url)
+        );
         debug!("[dry-run] Would install to /Applications");
         return Ok(PreparedCaskInstall {
             cask: cask.clone(),

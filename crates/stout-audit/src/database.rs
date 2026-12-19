@@ -198,7 +198,10 @@ impl VulnDatabase {
         let db_url = format!("{}/vulnerabilities.db.zst", config.base_url);
         let db_path = config.cache_dir.join("vulnerabilities.db");
 
-        info!("Downloading vulnerability database from {}", db_url);
+        info!(
+            "Downloading vulnerability database from {}",
+            stout_util::redact_url(&db_url)
+        );
 
         // Ensure cache directory exists
         std::fs::create_dir_all(&config.cache_dir)?;

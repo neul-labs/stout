@@ -1,7 +1,7 @@
 //! Audit report types
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// Severity level of a vulnerability
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -87,8 +87,11 @@ impl Finding {
 /// Audit report containing all findings
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct AuditReport {
-    /// Findings grouped by formula
-    pub findings: HashMap<String, Vec<Finding>>,
+    /// Findings grouped by formula.
+    ///
+    /// A `BTreeMap` keeps the JSON output (and therefore golden files and CI
+    /// diffs) in a stable order; a `HashMap` serialised in random order.
+    pub findings: BTreeMap<String, Vec<Finding>>,
 
     /// Count of each severity level
     pub severity_counts: SeverityCounts,
@@ -171,7 +174,13 @@ impl AuditReport {
         findings.sort_by(|a, b| {
             let sev_a = a.severity.unwrap_or(Severity::Low);
             let sev_b = b.severity.unwrap_or(Severity::Low);
-            sev_b.cmp(&sev_a) // Descending order (critical first)
+            // Findings live in a HashMap, so equal severities would otherwise
+            // come out in randomised order. Break ties on the formula and
+            // advisory id to keep CLI output and golden files stable.
+            sev_b
+                .cmp(&sev_a) // Descending order (critical first)
+                .then_with(|| a.formula.cmp(&b.formula))
+                .then_with(|| a.id.cmp(&b.id))
         });
         findings
     }
@@ -335,5 +344,33 @@ mod tests {
         assert!(report.has_findings());
         assert_eq!(report.findings["openssl"].len(), 2);
         assert_eq!(report.findings["curl"].len(), 2);
+    }
+    #[test]
+    fn sorted_findings_is_deterministic() {
+        let mut report = AuditReport::new();
+        report.add_finding(finding("CVE-2024-0002", "zlib", Some(Severity::High)));
+        report.add_finding(finding("CVE-2024-0001", "openssl", Some(Severity::High)));
+        report.add_finding(finding(
+            "CVE-2024-0003",
+            "openssl",
+            Some(Severity::Critical),
+        ));
+        report.add_finding(finding("CVE-2024-0000", "curl", Some(Severity::Low)));
+
+        let got: Vec<(&str, &str)> = report
+            .sorted_findings()
+            .iter()
+            .map(|f| (f.formula.as_str(), f.id.as_str()))
+            .collect();
+
+        assert_eq!(
+            got,
+            vec![
+                ("openssl", "CVE-2024-0003"),
+                ("openssl", "CVE-2024-0001"),
+                ("zlib", "CVE-2024-0002"),
+                ("curl", "CVE-2024-0000"),
+            ]
+        );
     }
 }

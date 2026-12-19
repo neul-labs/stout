@@ -66,7 +66,26 @@ impl Lockfile {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let contents = std::fs::read_to_string(path)?;
         let lockfile: Lockfile = toml::from_str(&contents)?;
+        lockfile.validate()?;
         Ok(lockfile)
+    }
+
+    /// Reject lockfiles this build cannot represent faithfully.
+    ///
+    /// [`Lockfile::save`] always writes [`LOCKFILE_VERSION`], so loading a
+    /// newer file and writing it back would silently downgrade it and drop any
+    /// fields this build does not know about.
+    pub fn validate(&self) -> Result<()> {
+        if self.version != LOCKFILE_VERSION {
+            return Err(crate::error::Error::UnsupportedLockfileVersion {
+                found: self.version,
+                supported: LOCKFILE_VERSION,
+            });
+        }
+        for (name, package) in &self.packages {
+            package.validate(name)?;
+        }
+        Ok(())
     }
 
     /// Load a lockfile, falling back to [`Lockfile::new`] when it does not
@@ -221,6 +240,16 @@ impl Default for Lockfile {
 }
 
 impl LockedPackage {
+    /// Check that every recorded URL comes with the checksum that pins it.
+    ///
+    /// Without this, a hand-edited or truncated lockfile could record a bottle
+    /// URL with no checksum and `lock --install` would either refuse it later
+    /// or install an unverified download.
+    fn validate(&self, name: &str) -> Result<()> {
+        validate_url_checksum(name, "bottle", &self.bottle_url, &self.bottle_sha256)?;
+        validate_url_checksum(name, "source", &self.source_url, &self.source_sha256)
+    }
+
     /// Create a new locked package from a bottle installation
     pub fn from_bottle(
         version: &str,
@@ -262,6 +291,26 @@ impl LockedPackage {
     }
 }
 
+/// A `(url, checksum)` pair must be either complete or absent.
+fn validate_url_checksum(
+    name: &str,
+    kind: &str,
+    url: &Option<String>,
+    sha256: &Option<String>,
+) -> Result<()> {
+    let url = url.as_deref().filter(|s| !s.is_empty());
+    let sha256 = sha256.as_deref().filter(|s| !s.is_empty());
+    match (url, sha256) {
+        (Some(_), Some(_)) | (None, None) => Ok(()),
+        (Some(_), None) => Err(crate::error::Error::InvalidLockfile(format!(
+            "'{name}' records a {kind} URL without a {kind} checksum"
+        ))),
+        (None, Some(_)) => Err(crate::error::Error::InvalidLockfile(format!(
+            "'{name}' records a {kind} checksum without a {kind} URL"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +323,62 @@ mod tests {
         // created_at is a sortable RFC 3339 UTC timestamp, not raw epoch seconds
         assert!(lockfile.created_at.ends_with('Z'));
         assert!(lockfile.created_at.contains('T'));
+    }
+
+    #[test]
+    fn test_load_rejects_newer_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stout.lock");
+        std::fs::write(
+            &path,
+            r#"
+version = 2
+created_at = "2026-01-01T00:00:00Z"
+platform = "macos-aarch64"
+
+[packages]
+"#,
+        )
+        .unwrap();
+
+        let err = Lockfile::load(&path).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::error::Error::UnsupportedLockfileVersion {
+                    found: 2,
+                    supported: 1
+                }
+            ),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_load_rejects_url_without_checksum() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stout.lock");
+        std::fs::write(
+            &path,
+            r#"
+version = 1
+created_at = "2026-01-01T00:00:00Z"
+platform = "macos-aarch64"
+
+[packages.jq]
+version = "1.7.1"
+revision = 0
+bottle_url = "https://example.invalid/jq.tar.gz"
+"#,
+        )
+        .unwrap();
+
+        let err = Lockfile::load(&path).unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::InvalidLockfile(_)),
+            "unexpected error: {err}"
+        );
+        assert!(err.to_string().contains("jq"), "{err}");
     }
 
     #[test]

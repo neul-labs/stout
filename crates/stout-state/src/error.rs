@@ -25,6 +25,12 @@ pub enum Error {
     #[error("Invalid config: {0}")]
     InvalidConfig(String),
 
+    #[error("unsupported lockfile version {found}; this stout writes version {supported}")]
+    UnsupportedLockfileVersion { found: u32, supported: u32 },
+
+    #[error("invalid lockfile: {0}")]
+    InvalidLockfile(String),
+
     /// Generic state error with a caller-supplied message.
     ///
     /// Used by `update`/`update_with` closures that need to abort a

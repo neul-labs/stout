@@ -464,7 +464,7 @@ async fn download(
     expected_sha256: &str,
     dest: &Path,
 ) -> Result<u64> {
-    debug!("Downloading {}", url);
+    debug!("Downloading {}", stout_util::redact_url(&url));
 
     let downloader = stout_fetch::FileDownloader::from_client(client.clone());
     let path = downloader
@@ -578,7 +578,7 @@ impl SourceIndex {
         const MAX_JSON_COMPRESSED: u64 = 32 * 1024 * 1024;
         const MAX_JSON_DECOMPRESSED: u64 = 64 * 1024 * 1024;
 
-        debug!("Fetching {}", url);
+        debug!("Fetching {}", stout_util::redact_url(&url));
 
         let mut response = self.client.get(url).send().await?;
         if !response.status().is_success() {
@@ -621,7 +621,11 @@ impl SourceIndex {
         let response = match self.client.get(&url).send().await {
             Ok(r) => r,
             Err(e) => {
-                debug!("Source manifest unavailable at {}: {}", url, e);
+                debug!(
+                    "Source manifest unavailable at {}: {}",
+                    stout_util::redact_url(&url),
+                    e
+                );
                 return Ok(None);
             }
         };

@@ -156,7 +156,10 @@ impl SourceBuilder {
         };
         let archive_path = self.work_dir.join(archive_name);
 
-        info!("Downloading source from {}", self.config.source_url);
+        info!(
+            "Downloading source from {}",
+            stout_util::redact_url(&self.config.source_url)
+        );
 
         stout_util::install_crypto_provider();
         let client = reqwest::Client::builder()
@@ -1033,7 +1036,10 @@ impl HeadBuilder {
             }
         }
 
-        info!("Cloning {}...", self.config.git_url);
+        info!(
+            "Cloning {}...",
+            stout_util::redact_url(&self.config.git_url)
+        );
 
         // Clone with depth 1 for efficiency (we just need the latest).
         // Disable the ext transport as defence in depth.

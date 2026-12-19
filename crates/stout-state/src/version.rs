@@ -9,7 +9,14 @@
 /// Strip a single trailing Homebrew revision suffix (`_N`) from a version.
 pub fn bare_version(version: &str) -> &str {
     if let Some((base, suffix)) = version.rsplit_once('_') {
-        if !base.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+        // Only strip a revision that fits the `u32` field callers store it in.
+        // A larger suffix is not a revision we can represent, so keep it as
+        // part of the version instead of silently truncating it.
+        if !base.is_empty()
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && suffix.parse::<u32>().is_ok()
+        {
             return base;
         }
     }
@@ -19,12 +26,14 @@ pub fn bare_version(version: &str) -> &str {
 /// Split a possibly revision-suffixed version into `(bare_version, revision)`.
 pub fn split_version_revision(version: &str) -> (String, u32) {
     let bare = bare_version(version);
-    if bare == version {
-        (version.to_string(), 0)
-    } else {
-        let revision = version[bare.len() + 1..].parse().unwrap_or(0);
-        (bare.to_string(), revision)
+    if let Some(suffix) = version[bare.len()..].strip_prefix('_') {
+        // `bare_version` only strips a suffix that fits in `u32`, so this
+        // cannot fall back to 0 and lose an out-of-range revision.
+        if let Ok(revision) = suffix.parse() {
+            return (bare.to_string(), revision);
+        }
     }
+    (version.to_string(), 0)
 }
 
 /// Canonical Homebrew version string (bare version plus `_N` revision suffix).
@@ -228,6 +237,15 @@ fn push_run(run: &str, is_digit: bool, parts: &mut Vec<VersionPart>) {
     if is_digit {
         if let Ok(num) = run.parse::<u64>() {
             parts.push(VersionPart::Number(num));
+        } else {
+            // Preserve an overlong numeric component instead of dropping it;
+            // otherwise `1.<huge>` would compare equal to `1`.
+            let trimmed = run.trim_start_matches('0');
+            if trimmed.is_empty() {
+                parts.push(VersionPart::Number(0));
+            } else {
+                parts.push(VersionPart::BigNumber(trimmed.to_string()));
+            }
         }
         return;
     }
@@ -273,6 +291,9 @@ enum VersionPart {
     Number(u64),
     PreRelease(PreRelease),
     String(String),
+    /// A numeric run too large for `u64`. Stored as digits (leading zeros
+    /// stripped) so it still compares by magnitude instead of disappearing.
+    BigNumber(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -298,6 +319,17 @@ impl Ord for VersionPart {
             (Number(a), Number(b)) => a.cmp(b),
             (PreRelease(a), PreRelease(b)) => a.cmp(b),
             (String(a), String(b)) => a.cmp(b),
+            (BigNumber(a), BigNumber(b)) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+
+            // A `BigNumber` is larger than any `u64`, so it outranks `Number`.
+            (BigNumber(_), Number(_)) => Ordering::Greater,
+            (Number(_), BigNumber(_)) => Ordering::Less,
+
+            // Big numbers compare like their decimal spelling against strings.
+            (BigNumber(a), String(s)) => a.as_str().cmp(s.as_str()),
+            (String(s), BigNumber(a)) => s.as_str().cmp(a.as_str()),
+            (BigNumber(_), PreRelease(_)) => Ordering::Greater,
+            (PreRelease(_), BigNumber(_)) => Ordering::Less,
 
             // Numbers are greater than pre-releases.
             (Number(_), PreRelease(_)) => Ordering::Greater,
@@ -331,6 +363,33 @@ mod tests {
     fn split_recovers_revision() {
         assert_eq!(split_version_revision("1.2.3_2"), ("1.2.3".into(), 2));
         assert_eq!(split_version_revision("HEAD-abc"), ("HEAD-abc".into(), 0));
+    }
+
+    #[test]
+    fn out_of_range_revision_is_not_dropped() {
+        // `u32::MAX + 2`: cannot be represented, so the whole string stays.
+        let version = "1.2.3_4294967298";
+        assert_eq!(bare_version(version), version);
+        assert_eq!(split_version_revision(version), (version.into(), 0));
+        assert_eq!(version_string(version, 0), version);
+    }
+
+    #[test]
+    fn oversized_numeric_component_is_preserved() {
+        use std::cmp::Ordering::*;
+
+        let huge = "18446744073709551616"; // u64::MAX + 1
+        assert_eq!(compare_versions(&format!("1.{}", huge), "1"), Greater);
+        assert_eq!(compare_versions("1", &format!("1.{}", huge)), Less);
+        assert_ne!(compare_versions(&format!("1.{}", huge), "1.0"), Equal);
+        assert_eq!(
+            compare_versions(&format!("1.{}", huge), &format!("1.{}1", huge)),
+            Less
+        );
+        assert_eq!(
+            compare_versions(&format!("1.0{}", huge), &format!("1.{}", huge)),
+            Equal
+        );
     }
 
     #[test]
