@@ -38,11 +38,59 @@ pub async fn run(args: Args) -> Result<()> {
         );
     }
 
-    // Use permissive security if --insecure was explicitly confirmed.
+    // A bundle is a fixed snapshot: `CliContext::load_for_write` already
+    // installed its index and there is no server to ask for a newer one.
+    if let Some(bundle) = super::mirror_bundle::active() {
+        let (formulas, casks) = bundle.counts();
+        crate::outln!(
+            "\n{} {} ({} formulas, {} casks)",
+            style("Using offline bundle").green().bold(),
+            bundle.root().display(),
+            formulas,
+            casks
+        );
+        crate::outln!(
+            "  {}",
+            style("A bundle is a fixed snapshot; re-create it to pick up newer packages.").dim()
+        );
+    } else {
+        update_index(&args, &config, &paths).await?;
+    }
+
+    // Run Homebrew sync if configured
+    if config.sync.sync_on_update {
+        crate::outln!("\n{}...", style("Syncing with Homebrew").cyan());
+        match super::sync::run_auto_sync(&paths).await {
+            Ok(0) => {
+                crate::outln!("  {}", style("State is in sync with Homebrew.").dim());
+            }
+            Ok(n) => {
+                crate::outln!("  {} Synced {} changes", style("✓").green(), n);
+            }
+            Err(e) => {
+                crate::output::warn(format!("Homebrew sync failed: {}", e));
+            }
+        }
+    }
+
+    crate::outln!(
+        "\n{}",
+        style("Run 'stout search <query>' to find packages").dim()
+    );
+
+    Ok(())
+}
+
+/// Fetch the index from the configured source and install it locally.
+async fn update_index(
+    args: &Args,
+    config: &stout_state::Config,
+    paths: &stout_state::Paths,
+) -> Result<()> {
     let sync = if args.insecure {
         IndexSync::permissive(Some(&config.index.base_url), &paths.stout_dir)?
     } else {
-        super::index_sync(&config, &paths)?
+        super::index_sync(config, paths)?
     };
 
     // Open database to check current version
@@ -111,27 +159,6 @@ pub async fn run(args: Args) -> Result<()> {
             count
         );
     }
-
-    // Run Homebrew sync if configured
-    if config.sync.sync_on_update {
-        crate::outln!("\n{}...", style("Syncing with Homebrew").cyan());
-        match super::sync::run_auto_sync(&paths).await {
-            Ok(0) => {
-                crate::outln!("  {}", style("State is in sync with Homebrew.").dim());
-            }
-            Ok(n) => {
-                crate::outln!("  {} Synced {} changes", style("✓").green(), n);
-            }
-            Err(e) => {
-                crate::output::warn(format!("Homebrew sync failed: {}", e));
-            }
-        }
-    }
-
-    crate::outln!(
-        "\n{}",
-        style("Run 'stout search <query>' to find packages").dim()
-    );
 
     Ok(())
 }

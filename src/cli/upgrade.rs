@@ -91,6 +91,12 @@ async fn update_index_if_outdated(
         return Ok(());
     }
 
+    // A mirror bundle is a fixed snapshot: its index was installed when the
+    // context loaded, and there is no server to ask for a newer one.
+    if crate::cli::mirror_bundle::active().is_some() {
+        return Ok(());
+    }
+
     if let Ok(Some(manifest)) = sync.check_update(db).await {
         let current_version = db
             .version()
@@ -433,8 +439,8 @@ pub async fn run(args: Args) -> Result<()> {
                             candidate.new_version,
                             formula.version
                         );
-                        match sync.sync_index(paths.index_db()).await {
-                            Ok(_) => {
+                        match crate::cli::mirror_bundle::refresh_index(&config, &paths).await {
+                            Ok(()) => {
                                 crate::outln!("  {} Index updated", style("✓").green());
                                 index_refreshed = true;
                             }
@@ -910,6 +916,9 @@ pub async fn run(args: Args) -> Result<()> {
                         style("✓").green(),
                         results.packages_reinstalled.len()
                     );
+                }
+                for failure in &results.scan_failures {
+                    crate::outln!("  {} {}", style("⚠").yellow(), failure);
                 }
             }
             Err(e) => {

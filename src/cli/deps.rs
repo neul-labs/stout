@@ -100,8 +100,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Fetch full formula data
     let sync = super::index_sync(&config, &paths)?;
-    let formula = sync
-        .fetch_formula_cached(&args.formula, None)
+    let formula = super::mirror_bundle::fetch_formula(&sync, &args.formula, None)
         .await
         .context(format!("Formula '{}' not found", args.formula))?;
 
@@ -249,7 +248,7 @@ async fn build_graph(
         edges.push((node.to_string(), dep.clone()));
 
         // Recursively add subdependencies
-        if let Ok(formula) = sync.fetch_formula_cached(dep, None).await {
+        if let Ok(formula) = super::mirror_bundle::fetch_formula(sync, dep, None).await {
             let subdeps: Vec<String> = formula.runtime_deps().to_vec();
             if !subdeps.is_empty() {
                 Box::pin(build_graph(dep, &subdeps, sync, nodes, edges, visited)).await?;
@@ -278,11 +277,12 @@ async fn print_json(
         let is_installed = installed.is_installed(dep);
         let version = installed.get(dep).map(|p| p.version.clone());
 
-        let subdeps = if let Ok(formula) = sync.fetch_formula_cached(dep, None).await {
-            formula.runtime_deps().to_vec()
-        } else {
-            Vec::new()
-        };
+        let subdeps =
+            if let Ok(formula) = super::mirror_bundle::fetch_formula(sync, dep, None).await {
+                formula.runtime_deps().to_vec()
+            } else {
+                Vec::new()
+            };
 
         dep_infos.push(DepInfo {
             name: dep.clone(),
@@ -332,7 +332,7 @@ async fn print_dep_tree(
         if !visited.contains(dep) {
             visited.insert(dep.clone());
 
-            if let Ok(formula) = sync.fetch_formula_cached(dep, None).await {
+            if let Ok(formula) = super::mirror_bundle::fetch_formula(sync, dep, None).await {
                 let subdeps: Vec<String> = formula.runtime_deps().to_vec();
                 if !subdeps.is_empty() {
                     let child_indent = if is_last { "    " } else { "│   " };
@@ -368,7 +368,7 @@ async fn print_dep_tree_with_indent(
         if !visited.contains(dep) {
             visited.insert(dep.clone());
 
-            if let Ok(formula) = sync.fetch_formula_cached(dep, None).await {
+            if let Ok(formula) = super::mirror_bundle::fetch_formula(sync, dep, None).await {
                 let subdeps: Vec<String> = formula.runtime_deps().to_vec();
                 if !subdeps.is_empty() {
                     let child_indent = if is_last { "    " } else { "│   " };

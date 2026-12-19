@@ -69,7 +69,7 @@ pub(crate) fn cask_download_concurrency(config: &Config) -> usize {
     config.install.parallel_downloads.max(1) as usize
 }
 use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
-use stout_index::{Database, Formula, FormulaInfo, IndexSync};
+use stout_index::{CaskSha256, Database, Formula, FormulaInfo, IndexSync};
 use stout_install::{link_package, scan_cellar_package, BottleInfo, ParallelInstaller};
 use stout_resolve::{DependencyGraph, InstallPlan, InstallStep};
 use stout_state::{version_string, Config, InstalledPackages, Paths, TapManager};
@@ -1025,9 +1025,7 @@ async fn install_formulas(
                 formula.version
             );
 
-            let update_sync = super::index_sync(config, paths)?;
-            update_sync
-                .sync_index(paths.index_db())
+            super::mirror_bundle::refresh_index(config, paths)
                 .await
                 .context("Auto-update failed. Try running 'stout update' manually.")?;
 
@@ -1677,21 +1675,30 @@ pub(crate) async fn resolve_casks(
                     );
                 }
 
-                let cask = match sync
-                    .fetch_cask_cached(&token, expected_hash.as_deref())
-                    .await
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return (
-                            idx,
-                            CaskDownload::failure(
-                                token,
-                                anyhow::Error::new(e).context("failed to fetch cask"),
-                            ),
-                        )
-                    }
-                };
+                let mut cask =
+                    match super::mirror_bundle::fetch_cask(&sync, &token, expected_hash.as_deref())
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return (
+                                idx,
+                                CaskDownload::failure(
+                                    token,
+                                    anyhow::Error::new(e).context("failed to fetch cask"),
+                                ),
+                            )
+                        }
+                    };
+
+                // An offline bundle ships the artifact itself. Point the
+                // installer at the bundled file and its checksum; the arch
+                // specific upstream URLs must not win over it.
+                if let Some((url, sha256)) = super::mirror_bundle::cask_artifact(&token) {
+                    cask.url = Some(url);
+                    cask.url_specs.clear();
+                    cask.sha256 = CaskSha256::Hash(sha256);
+                }
 
                 if cask.download_url().is_none() {
                     return (

@@ -468,3 +468,171 @@ async fn bottle_download_rejects_missing_checksum() {
 
     assert!(matches!(err, Error::MissingChecksum { .. }));
 }
+
+// ============================================================================
+// file:// downloads (offline mirror bundles)
+// ============================================================================
+
+#[tokio::test]
+async fn zero_concurrency_client_still_downloads() {
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("bottle.tar.gz");
+    std::fs::write(&source, b"offline bottle").unwrap();
+    let digest = sha256_bytes(b"offline bottle");
+
+    let cache = crate::cache::DownloadCache::new(tmp.path().join("cache"));
+    let client = crate::client::DownloadClient::new(cache, 0).unwrap();
+    let spec = crate::client::BottleSpec {
+        name: "jq".to_string(),
+        version: "1.7".to_string(),
+        platform: "x86_64_linux".to_string(),
+        url: format!("file://{}", source.display()),
+        sha256: digest,
+    };
+
+    // A zero-permit semaphore would wait here forever.
+    let results = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.download_bottles_parallel(
+            vec![spec],
+            std::sync::Arc::new(crate::progress::ProgressReporter::new()),
+        ),
+    )
+    .await
+    .expect("download deadlocked");
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        std::fs::read(results[0].as_ref().unwrap()).unwrap(),
+        b"offline bottle"
+    );
+}
+
+#[tokio::test]
+async fn file_url_copies_and_verifies() {
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("bottle.tar.gz");
+    std::fs::write(&source, b"offline bottle").unwrap();
+    let digest = sha256_bytes(b"offline bottle");
+    let dest = tmp.path().join("out").join("bottle.tar.gz");
+
+    let downloader = crate::client::FileDownloader::new().unwrap();
+    let path = downloader
+        .download(crate::client::FileDownload {
+            label: "jq-1.7",
+            url: &format!("file://{}", source.display()),
+            dest: &dest,
+            expected_sha256: Some(&digest),
+            max_bytes: 1024,
+            progress: None,
+            bearer_token: None,
+            sync_to_disk: true,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(path, dest);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"offline bottle");
+}
+
+#[tokio::test]
+async fn file_url_rejects_checksum_mismatch() {
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("bottle.tar.gz");
+    std::fs::write(&source, b"tampered").unwrap();
+    let dest = tmp.path().join("out").join("bottle.tar.gz");
+
+    let downloader = crate::client::FileDownloader::new().unwrap();
+    let err = downloader
+        .download(crate::client::FileDownload {
+            label: "jq-1.7",
+            url: &format!("file://{}", source.display()),
+            dest: &dest,
+            expected_sha256: Some(&sha256_bytes(b"expected")),
+            max_bytes: 1024,
+            progress: None,
+            bearer_token: None,
+            sync_to_disk: true,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, Error::ChecksumMismatch { .. }));
+    assert!(!dest.exists(), "a rejected file must not be published");
+}
+
+#[tokio::test]
+async fn file_url_reports_missing_source() {
+    let tmp = tempdir().unwrap();
+    let dest = tmp.path().join("out").join("bottle.tar.gz");
+
+    let downloader = crate::client::FileDownloader::new().unwrap();
+    let err = downloader
+        .download(crate::client::FileDownload {
+            label: "jq-1.7",
+            url: &format!("file://{}", tmp.path().join("absent").display()),
+            dest: &dest,
+            expected_sha256: Some("no_check"),
+            max_bytes: 1024,
+            progress: None,
+            bearer_token: None,
+            sync_to_disk: false,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, Error::Io(_)));
+}
+
+#[tokio::test]
+async fn file_url_accepts_percent_encoded_paths() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("with space");
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("bottle.tar.gz");
+    std::fs::write(&source, b"spaced").unwrap();
+    let dest = tmp.path().join("out").join("bottle.tar.gz");
+
+    let encoded = source.display().to_string().replace(' ', "%20");
+    let downloader = crate::client::FileDownloader::new().unwrap();
+    downloader
+        .download(crate::client::FileDownload {
+            label: "jq-1.7",
+            url: &format!("file://{encoded}"),
+            dest: &dest,
+            expected_sha256: Some(&sha256_bytes(b"spaced")),
+            max_bytes: 1024,
+            progress: None,
+            bearer_token: None,
+            sync_to_disk: false,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(&dest).unwrap(), b"spaced");
+}
+
+#[tokio::test]
+async fn file_url_enforces_max_bytes() {
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("big.bin");
+    std::fs::write(&source, vec![0u8; 32]).unwrap();
+    let dest = tmp.path().join("out").join("big.bin");
+
+    let downloader = crate::client::FileDownloader::new().unwrap();
+    let err = downloader
+        .download(crate::client::FileDownload {
+            label: "big",
+            url: &format!("file://{}", source.display()),
+            dest: &dest,
+            expected_sha256: Some("no_check"),
+            max_bytes: 16,
+            progress: None,
+            bearer_token: None,
+            sync_to_disk: false,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, Error::DownloadFailed(_)));
+}

@@ -30,6 +30,69 @@ fn parent_of(path: &Path) -> Result<&Path> {
     })
 }
 
+/// Return true when `resolved` points inside the Cellar directory of the
+/// package that `install_path` belongs to.
+///
+/// `resolve_real_path` normalises `..` and canonicalises the deepest existing
+/// part, so a relative Homebrew-style link such as
+/// `../../Cellar/zstd/1.5.7_1/lib/cmake/zstd` is classified correctly even
+/// when the linked keg has already been removed.
+fn is_same_package_target(resolved: &Path, install_path: &Path) -> bool {
+    let Some(package_dir) = install_path.parent() else {
+        return false;
+    };
+    let resolved = stout_util::path::resolve_real_path(resolved);
+    let package_dir = stout_util::path::resolve_real_path(package_dir);
+    resolved.starts_with(package_dir)
+}
+
+/// Create `dir` as a real directory, replacing directory symlinks in its path
+/// that belong to the package being linked.
+///
+/// `create_dir_all_force` refuses to traverse symlinked components, which is
+/// correct for foreign or attacker-controlled links. Homebrew, however, links
+/// keg directories as symlinks (`prefix/lib/cmake/zstd ->
+/// ../Cellar/zstd/1.5.7_1/lib/cmake/zstd`). During an upgrade those stale
+/// links point into this package's Cellar entry and must be replaced with real
+/// directories; otherwise every nested file fails with "refusing to create
+/// directory through symlink".
+fn create_link_dirs(dir: &Path, prefix: &Path, install_path: &Path, overwrite: bool) -> Result<()> {
+    let Ok(relative) = dir.strip_prefix(prefix) else {
+        create_dir_all_force(dir)?;
+        return Ok(());
+    };
+
+    let mut current = prefix.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+
+        match current.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link_target = std::fs::read_link(&current)?;
+                let resolved = parent_of(&current)?.join(&link_target);
+                if is_same_package_target(&resolved, install_path) || overwrite {
+                    debug!(
+                        "Replacing directory symlink {} -> {}",
+                        current.display(),
+                        link_target.display()
+                    );
+                    std::fs::remove_file(&current)?;
+                    create_dir_all_force(&current)?;
+                } else {
+                    return Err(crate::error::Error::LinkFailed(format!(
+                        "refusing to create directory through symlink: {}",
+                        current.display()
+                    )));
+                }
+            }
+            Ok(meta) if meta.is_dir() => {}
+            _ => create_dir_all_force(&current)?,
+        }
+    }
+
+    Ok(())
+}
+
 /// Create a symlink, tolerating a concurrent creation of the same link.
 ///
 /// Multiple install workers may race to link the same file (e.g. two packages
@@ -104,10 +167,11 @@ pub fn link_package(
         }
 
         let target_dir = prefix.join(dir);
-        create_dir_all_force(&target_dir)?;
+        create_link_dirs(&target_dir, prefix, install_path, overwrite)?;
 
-        // Link all files in this directory
-        for entry in walkdir(&source_dir)? {
+        // Link files only: directories are created for real, never linked as
+        // wholes.
+        for entry in walkdir(&source_dir, false)? {
             let entry = entry?;
             let relative = entry.strip_prefix(&source_dir).map_err(|_| {
                 crate::error::Error::LinkFailed(format!(
@@ -120,7 +184,7 @@ pub fn link_package(
 
             // Create parent directories for nested files
             if let Some(parent) = target.parent() {
-                create_dir_all_force(parent)?;
+                create_link_dirs(parent, prefix, install_path, overwrite)?;
             }
 
             // Check if target already exists
@@ -147,11 +211,7 @@ pub fn link_package(
                     }
                     // Symlink points elsewhere — check if it's a stale
                     // same-package link from a previous version.
-                    let pkg_cellar = install_path.parent();
-                    let is_same_package = pkg_cellar.is_some_and(|cellar| {
-                        let canon = resolved.canonicalize().ok();
-                        canon.is_some_and(|r| r.starts_with(cellar)) || resolved.starts_with(cellar)
-                    });
+                    let is_same_package = is_same_package_target(&resolved, install_path);
 
                     if is_same_package {
                         // Stale link from prior version — remove and replace
@@ -251,7 +311,7 @@ pub fn link_package(
 
     // Create opt link: <prefix>/opt/<name> -> ../Cellar/<name>/<version>
     let opt_dir = prefix.join("opt");
-    create_dir_all_force(&opt_dir)?;
+    create_link_dirs(&opt_dir, prefix, install_path, overwrite)?;
 
     if let Some(name) = install_path.parent().and_then(|p| p.file_name()) {
         let opt_link = opt_dir.join(name);
@@ -352,7 +412,7 @@ pub fn unlink_package(
             continue;
         }
 
-        for entry in walkdir(&source_dir)? {
+        for entry in walkdir(&source_dir, true)? {
             let entry = entry?;
             let relative = entry.strip_prefix(&source_dir).map_err(|_| {
                 crate::error::Error::LinkFailed(format!(
@@ -404,21 +464,29 @@ pub fn unlink_package(
     Ok(unlinked)
 }
 
-/// Simple directory walker that yields files only.
+/// Simple directory walker that yields entries without following symlinks.
 ///
-/// Uses `symlink_metadata` to avoid following symlinks into directories,
-/// which could cause infinite loops on circular symlinks.
-fn walkdir(dir: &Path) -> Result<impl Iterator<Item = Result<PathBuf>>> {
-    fn walk_recursive(dir: &Path, results: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// When `include_dirs` is true, real directories are yielded before their
+/// contents so callers can unlink a directory symlink in the prefix instead of
+/// descending through it. Symlinks are never followed.
+fn walkdir(dir: &Path, include_dirs: bool) -> Result<impl Iterator<Item = Result<PathBuf>>> {
+    fn walk_recursive(
+        dir: &Path,
+        include_dirs: bool,
+        results: &mut Vec<PathBuf>,
+    ) -> std::io::Result<()> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
             let ft = path.symlink_metadata()?.file_type();
             if ft.is_dir() {
-                walk_recursive(&path, results)?;
-            } else if !ft.is_symlink() || !path.is_dir() {
+                if include_dirs {
+                    results.push(path.clone());
+                }
+                walk_recursive(&path, include_dirs, results)?;
+            } else if include_dirs || !ft.is_symlink() || !path.is_dir() {
                 // Include regular files and symlinks to files, but not
-                // symlinks to directories (which could create cycles)
+                // symlinks to directories (which could create cycles).
                 results.push(path);
             }
         }
@@ -426,7 +494,7 @@ fn walkdir(dir: &Path) -> Result<impl Iterator<Item = Result<PathBuf>>> {
     }
 
     let mut results = Vec::new();
-    walk_recursive(dir, &mut results)?;
+    walk_recursive(dir, include_dirs, &mut results)?;
     Ok(results.into_iter().map(Ok))
 }
 

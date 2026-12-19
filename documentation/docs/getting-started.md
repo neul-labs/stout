@@ -259,8 +259,9 @@ install -m 0755 stout ~/.local/bin/stout
 
 ## First Run Behaviour
 
-The first invocation creates `~/.stout/` containing the local state database
-and a default `config.toml`. If stout detects packages already installed in
+The first invocation creates `~/.stout/` containing the local state database.
+No `config.toml` is written: stout runs on its defaults until you create one
+(see [Configuration](configuration.md)). If stout detects packages already installed in
 the Homebrew Cellar but not tracked in its state, it offers to import them in
 bulk via the same code path as `stout import`. Decline the prompt and stout
 will keep tracking only what you install through it; you can always run

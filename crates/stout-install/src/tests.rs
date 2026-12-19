@@ -391,6 +391,94 @@ fn test_link_empty_package() {
         .any(|p| p.to_string_lossy().contains("opt")));
 }
 
+#[test]
+fn test_link_replaces_stale_package_directory_symlink() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let prefix = tmp.path().join("prefix");
+
+    let old_cmake = cellar.join("zstd/1.5.7_1/lib/cmake/zstd");
+    std::fs::create_dir_all(&old_cmake).unwrap();
+    std::fs::write(old_cmake.join("zstdConfig.cmake"), "old").unwrap();
+
+    let new_cmake = cellar.join("zstd/1.6.0/lib/cmake/zstd");
+    std::fs::create_dir_all(&new_cmake).unwrap();
+    std::fs::write(new_cmake.join("zstdConfig.cmake"), "new").unwrap();
+
+    // Homebrew links keg directories as symlinks. Upgrading leaves this stale
+    // link pointing at the old keg.
+    std::fs::create_dir_all(prefix.join("lib/cmake")).unwrap();
+    let dir_link = prefix.join("lib/cmake/zstd");
+    std::os::unix::fs::symlink("../../../Cellar/zstd/1.5.7_1/lib/cmake/zstd", &dir_link).unwrap();
+
+    let new_install = cellar.join("zstd/1.6.0");
+    let result = link_package(&new_install, &prefix, true).unwrap();
+
+    let nested = dir_link.join("zstdConfig.cmake");
+    assert!(result.linked.contains(&nested));
+    let meta = dir_link.symlink_metadata().unwrap();
+    assert!(!meta.file_type().is_symlink());
+    assert!(meta.is_dir());
+    assert!(nested.symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(&nested).unwrap(), "new");
+
+    // Linking through the old directory symlink would have written into the
+    // old keg; make sure it was left untouched.
+    assert_eq!(
+        std::fs::read_to_string(old_cmake.join("zstdConfig.cmake")).unwrap(),
+        "old"
+    );
+}
+
+#[test]
+fn test_unlink_removes_stale_package_directory_symlink() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let prefix = tmp.path().join("prefix");
+
+    let keg = cellar.join("zstd/1.5.7_1");
+    let keg_cmake = keg.join("lib/cmake/zstd");
+    std::fs::create_dir_all(&keg_cmake).unwrap();
+    std::fs::write(keg_cmake.join("zstdConfig.cmake"), "config").unwrap();
+
+    std::fs::create_dir_all(prefix.join("lib/cmake")).unwrap();
+    let dir_link = prefix.join("lib/cmake/zstd");
+    std::os::unix::fs::symlink("../../../Cellar/zstd/1.5.7_1/lib/cmake/zstd", &dir_link).unwrap();
+
+    let unlinked = unlink_package(&keg, &prefix).unwrap();
+
+    assert!(unlinked.contains(&dir_link));
+    assert!(dir_link.symlink_metadata().is_err());
+    assert!(keg_cmake.join("zstdConfig.cmake").exists());
+}
+
+#[test]
+fn test_link_foreign_directory_symlink_requires_overwrite() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let prefix = tmp.path().join("prefix");
+
+    let pkg_path = cellar.join("zstd/1.6.0");
+    std::fs::create_dir_all(pkg_path.join("lib/cmake/zstd")).unwrap();
+    std::fs::write(pkg_path.join("lib/cmake/zstd/zstdConfig.cmake"), "config").unwrap();
+
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "keep").unwrap();
+
+    std::fs::create_dir_all(prefix.join("lib/cmake")).unwrap();
+    let dir_link = prefix.join("lib/cmake/zstd");
+    std::os::unix::fs::symlink(&outside, &dir_link).unwrap();
+
+    assert!(link_package(&pkg_path, &prefix, false).is_err());
+
+    link_package(&pkg_path, &prefix, true).unwrap();
+    let meta = dir_link.symlink_metadata().unwrap();
+    assert!(!meta.file_type().is_symlink());
+    assert!(meta.is_dir());
+    assert!(outside.join("keep").exists());
+}
+
 // ============================================================================
 // Error tests
 // ============================================================================

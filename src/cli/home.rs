@@ -31,13 +31,13 @@ pub async fn run(args: Args) -> Result<()> {
         let sync = super::index_sync(&config, &paths)?;
 
         // Try as formula first
-        if let Ok(formula) = sync.fetch_formula_cached(name, None).await {
+        if let Ok(formula) = super::mirror_bundle::fetch_formula(&sync, name, None).await {
             if let Some(homepage) = formula.homepage {
                 homepage
             } else {
                 bail!("Formula '{}' has no homepage", name);
             }
-        } else if let Ok(cask) = sync.fetch_cask_cached(name, None).await {
+        } else if let Ok(cask) = super::mirror_bundle::fetch_cask(&sync, name, None).await {
             // Try as cask
             if let Some(homepage) = cask.homepage {
                 homepage

@@ -80,7 +80,7 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
         let installed_version = pkg.version.clone();
         let installed_revision = pkg.revision;
 
-        let locked = match sync.fetch_formula_cached(name, expected_hash).await {
+        let locked = match super::mirror_bundle::fetch_formula(&sync, name, expected_hash).await {
             Ok(formula) => {
                 let dependencies = formula.dependencies.runtime.clone();
                 let matches_installed =

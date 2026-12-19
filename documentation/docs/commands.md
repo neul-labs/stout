@@ -564,6 +564,9 @@ Runs diagnostics and reports issues:
 |--------|-------------|
 | `--fix` | Automatically fix issues (sync, relocate, re-sign, reinstall corrupted packages) |
 
+The command exits `1` when it reports one or more issues, so
+`stout doctor && deploy` only proceeds on a clean system.
+
 **Examples:**
 
 ```bash
@@ -578,13 +581,15 @@ stout doctor --fix
 
 ### config
 
-Show or modify configuration.
+Show the configuration in effect.
 
 ```bash
 stout config
 ```
 
-Displays current configuration settings.
+Prints the resolved prefix, Cellar, stout directory, cache and index paths,
+platform details, and the signature policy. It does not modify the
+configuration file.
 
 ---
 
