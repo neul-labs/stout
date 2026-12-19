@@ -162,11 +162,12 @@ pub async fn run(args: Args) -> Result<()> {
     // Apply the removals to the state file atomically. The `installed`
     // snapshot above is only used to decide what to remove; re-loading under
     // the lock keeps concurrent updates made while we were deleting kegs.
-    InstalledPackages::update(&paths, |state| {
+    InstalledPackages::update_async(&paths, |state| {
         for name in &removed {
             state.remove(name);
         }
-    })?;
+    })
+    .await?;
 
     crate::output::say(format!(
         "\n{} Removed {} unused dependency{}",

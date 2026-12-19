@@ -8,10 +8,10 @@ use futures::StreamExt;
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::{sleep, Duration};
 use tracing::{debug, info, warn};
@@ -253,6 +253,7 @@ impl DownloadClient {
                 max_bytes: MAX_DOWNLOAD_SIZE,
                 progress,
                 bearer_token: token.as_deref(),
+                sync_to_disk: true,
             };
 
             match downloader.download(request).await {
@@ -353,6 +354,12 @@ pub struct FileDownload<'a> {
     pub progress: Option<&'a ProgressReporter>,
     /// Optional bearer token (e.g. a ghcr.io pull token).
     pub bearer_token: Option<&'a str>,
+    /// `fsync` the finished file (and its directory) before returning.
+    ///
+    /// Bulk mirror generation sets this to `false` and syncs its metadata
+    /// directories in one batch at the end, instead of paying a per-file
+    /// `fsync` inside the download loop.
+    pub sync_to_disk: bool,
 }
 
 /// Reusable HTTP downloader with retry/backoff, streaming, size caps and
@@ -446,7 +453,13 @@ impl FileDownloader {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent).map_err(Error::Io)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(Error::Io)?;
+        let tmp = tempfile::NamedTempFile::new_in(parent).map_err(Error::Io)?;
+
+        // Write through a tokio file so chunk writes (and the final fsync) run
+        // on the blocking pool instead of parking a runtime worker while the
+        // download semaphore permit is held.
+        let std_file = tmp.as_file().try_clone().map_err(Error::Io)?;
+        let mut file = tokio::fs::File::from_std(std_file);
 
         let pb = req.progress.map(|p| p.new_download(req.label, total_size));
         let mut stream = response.bytes_stream();
@@ -469,13 +482,17 @@ impl FileDownloader {
                 )));
             }
             hasher.update(&chunk);
-            tmp.write_all(&chunk).map_err(Error::Io)?;
+            file.write_all(&chunk).await.map_err(Error::Io)?;
             if let Some(ref pb) = pb {
                 pb.set_position(downloaded);
             }
         }
 
-        tmp.as_file().sync_all().map_err(Error::Io)?;
+        file.flush().await.map_err(Error::Io)?;
+        if req.sync_to_disk {
+            file.sync_all().await.map_err(Error::Io)?;
+        }
+        drop(file);
 
         if total_size > 0 && downloaded != total_size {
             return Err(Error::DownloadFailed(format!(
@@ -522,6 +539,18 @@ impl FileDownloader {
         }
 
         tmp.persist(req.dest).map_err(|e| Error::Io(e.error))?;
+
+        if req.sync_to_disk {
+            // Persist the rename itself so the new directory entry survives a
+            // power loss. Best-effort, like the state writer's directory sync.
+            let parent = parent.to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(dir) = std::fs::File::open(&parent) {
+                    let _ = dir.sync_all();
+                }
+            })
+            .await;
+        }
 
         if let Some(pb) = pb {
             pb.finish();

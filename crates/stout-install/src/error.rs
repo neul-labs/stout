@@ -2,6 +2,15 @@
 
 use thiserror::Error;
 
+impl From<stout_util::ExtractError> for Error {
+    fn from(e: stout_util::ExtractError) -> Self {
+        match e {
+            stout_util::ExtractError::Io(io) => Error::Io(io),
+            other => Error::InvalidBottle(other.to_string()),
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("IO error: {0}")]

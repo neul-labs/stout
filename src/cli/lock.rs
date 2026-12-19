@@ -163,7 +163,7 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
     // does network work and must not hold the lock, but the replacement itself
     // is a read-modify-write of the target file, so it goes through the same
     // serialised path as an incremental update would.
-    let lockfile = Lockfile::update(&output_path, |state| *state = lockfile)?;
+    let lockfile = Lockfile::update_async(&output_path, |state| *state = lockfile).await?;
 
     crate::outln!(
         "\n{} Generated lockfile with {} packages",
@@ -327,7 +327,7 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
                 &result.install_path,
                 &InstallReceipt::new_bottle("homebrew/core", true, runtime_deps),
             )?;
-            InstalledPackages::update(&paths, |state| {
+            InstalledPackages::update_async(&paths, |state| {
                 state.add_with_deps(
                     name,
                     &pkg.version,
@@ -335,10 +335,12 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
                     true,
                     pkg.dependencies.clone(),
                 );
-            })?;
-            PackageHistory::update(&paths, |history| {
+            })
+            .await?;
+            PackageHistory::update_async(&paths, |history| {
                 history.record_install(name, &pkg.version, pkg.revision);
-            })?;
+            })
+            .await?;
             crate::outln!(
                 "  {} {} {}",
                 style("✓").green(),

@@ -92,6 +92,7 @@ pub async fn download_cask_artifact(
             max_bytes: MAX_CASK_DOWNLOAD_BYTES,
             progress: Some(&progress),
             bearer_token: None,
+            sync_to_disk: true,
         })
         .await?;
 

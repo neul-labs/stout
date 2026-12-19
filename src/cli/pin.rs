@@ -40,7 +40,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Hold the state lock across the load/modify/save so a concurrent command
     // cannot overwrite the new pins with a stale snapshot.
-    InstalledPackages::update(&paths, |installed| {
+    InstalledPackages::update_async(&paths, |installed| {
         for name in &args.formulas {
             if !installed.is_installed(name) {
                 crate::errln!("{} {} is not installed", style("Warning:").yellow(), name);
@@ -55,7 +55,8 @@ pub async fn run(args: Args) -> Result<()> {
             installed.pin(name);
             crate::outln!("{} Pinned {}", style("✓").green(), name);
         }
-    })?;
+    })
+    .await?;
 
     Ok(())
 }

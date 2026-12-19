@@ -6,7 +6,6 @@
 use crate::error::{BuildError, Error, Result};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -15,6 +14,8 @@ use tracing::{debug, info, warn};
 
 /// Maximum total decompressed size of a source archive.
 const MAX_SOURCE_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum number of entries accepted from a source archive.
+const MAX_SOURCE_ENTRIES: usize = 100_000;
 
 /// Build configuration
 #[derive(Debug, Clone)]
@@ -255,56 +256,26 @@ impl SourceBuilder {
     /// Extract the source archive
     fn extract_source(&self, archive_path: &Path) -> Result<PathBuf> {
         use flate2::read::GzDecoder;
-        use tar::Archive;
 
         info!("Extracting source archive");
 
         let file = std::fs::File::open(archive_path)?;
         let decoder = GzDecoder::new(file);
-        let mut archive = Archive::new(decoder.take(MAX_SOURCE_EXTRACTED_BYTES + 1));
-
-        // Extract to the work directory. Only regular files/directories/links
-        // are allowed, with a cap on the entry count; `unpack_in` rejects
-        // absolute/`..` paths and the symlink check below catches escapes.
-        const MAX_SOURCE_ENTRIES: usize = 100_000;
-        let mut count = 0usize;
-        for entry in archive.entries()? {
-            count += 1;
-            if count > MAX_SOURCE_ENTRIES {
-                return Err(Error::Build(BuildError::ExtractionFailed {
-                    package: self.config.name.clone(),
-                    reason: format!(
-                        "source archive exceeds the maximum of {} entries",
-                        MAX_SOURCE_ENTRIES
-                    ),
-                }));
-            }
-            let mut entry = entry?;
-            let ty = entry.header().entry_type();
-            if !(ty.is_file() || ty.is_dir() || ty.is_symlink() || ty.is_hard_link()) {
-                return Err(Error::Build(BuildError::ExtractionFailed {
-                    package: self.config.name.clone(),
-                    reason: format!("unsupported entry type: {:?}", ty),
-                }));
-            }
-            if !entry.unpack_in(&self.work_dir)? {
-                return Err(Error::Build(BuildError::ExtractionFailed {
-                    package: self.config.name.clone(),
-                    reason: "archive entry escapes the work directory".to_string(),
-                }));
-            }
-        }
-
-        // Detect a truncated (over-cap) stream: the `Take` reader is exhausted.
-        if archive.into_inner().limit() == 0 {
-            return Err(Error::Build(BuildError::ExtractionFailed {
+        let options = stout_util::extract::ExtractOptions::new(
+            stout_util::extract::ExtractLimits::new(MAX_SOURCE_ENTRIES, MAX_SOURCE_EXTRACTED_BYTES),
+        );
+        stout_util::extract::extract_tar(
+            decoder,
+            &self.work_dir,
+            &options,
+            &mut stout_util::extract::NoopHook,
+        )
+        .map_err(|e| {
+            Error::Build(BuildError::ExtractionFailed {
                 package: self.config.name.clone(),
-                reason: format!(
-                    "source archive exceeds maximum decompressed size of {} bytes",
-                    MAX_SOURCE_EXTRACTED_BYTES
-                ),
-            }));
-        }
+                reason: e.to_string(),
+            })
+        })?;
 
         // Never trust archive symlinks: refuse any that escape the work dir.
         crate::extract::verify_extracted_tree(&self.work_dir)?;

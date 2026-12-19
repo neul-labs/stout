@@ -119,13 +119,14 @@ async fn add_tap(paths: &Paths, name: &str, custom_url: Option<&str>) -> Result<
 
             // Apply under the state lock. `false` means a concurrent run added
             // the same tap while the repository was being verified.
-            let (_, added) = TapManager::update_with(paths, |manager| {
+            let (_, added) = TapManager::update_with_async(paths, |manager| {
                 if manager.contains(&tap_name) {
                     return Ok(false);
                 }
                 manager.add(tap.clone());
                 Ok(true)
-            })?;
+            })
+            .await?;
             if !added {
                 crate::outln!("{} Tap '{}' is already added", style("•").dim(), tap_name);
                 return Ok(());

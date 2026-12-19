@@ -76,6 +76,11 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
 
     create_mirror_dirs(&config.output)?;
 
+    // Per-file fsync inside the loops below dominates wall time on a large
+    // mirror. Metadata is written without syncing and each touched directory
+    // is synced once at the end instead.
+    let mut deferred_dirs: HashSet<PathBuf> = HashSet::new();
+
     // Resolve packages with dependencies
     let packages = if config.include_deps {
         resolve_with_deps(&config.packages, db)?
@@ -138,7 +143,10 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
 
         let json_path = format!("formulas/data/{}/{}.json.zst", first_char(package), package);
         let json_dest = fsutil::safe_join(&config.output, &json_path)?;
-        fsutil::write_atomic(&json_dest, &json.compressed)?;
+        fsutil::write_atomic_deferred(&json_dest, &json.compressed)?;
+        if let Some(parent) = json_dest.parent() {
+            deferred_dirs.insert(parent.to_path_buf());
+        }
 
         let formula: Formula = serde_json::from_slice(&json.decompressed)?;
 
@@ -162,6 +170,9 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
                 );
                 let bottle_path = format!("formulas/bottles/{}", filename);
                 let bottle_dest = fsutil::safe_join(&config.output, &bottle_path)?;
+                if let Some(parent) = bottle_dest.parent() {
+                    deferred_dirs.insert(parent.to_path_buf());
+                }
 
                 let size =
                     download_and_verify(&source.client, &bottle.url, &bottle.sha256, &bottle_dest)
@@ -196,12 +207,16 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
 
         let json_path = format!("casks/data/{}/{}.json.zst", first_char(token), token);
         let json_dest = fsutil::safe_join(&config.output, &json_path)?;
-        fsutil::write_atomic(&json_dest, &json.compressed)?;
+        fsutil::write_atomic_deferred(&json_dest, &json.compressed)?;
+        if let Some(parent) = json_dest.parent() {
+            deferred_dirs.insert(parent.to_path_buf());
+        }
 
         let cask: Cask = serde_json::from_slice(&json.decompressed)?;
         let artifact = download_cask_artifact(&source.client, &config.output, &cask).await?;
         if let Some(a) = &artifact {
             manifest.total_size += a.size;
+            deferred_dirs.insert(config.output.join("casks/artifacts"));
         }
 
         manifest.add_cask(
@@ -217,6 +232,11 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
     // Save manifest atomically
     let manifest_path = config.output.join("manifest.json");
     manifest.save(&manifest_path)?;
+
+    // One directory fsync per touched directory instead of one per file.
+    for dir in &deferred_dirs {
+        fsutil::sync_dir(dir);
+    }
 
     info!(
         "Mirror created: {} formulas, {} casks, {} total size",
@@ -456,6 +476,7 @@ async fn download(
             max_bytes: MAX_DOWNLOAD_SIZE,
             progress: None,
             bearer_token: None,
+            sync_to_disk: false,
         })
         .await
         .map_err(map_fetch_error)?;

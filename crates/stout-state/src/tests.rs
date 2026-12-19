@@ -658,6 +658,39 @@ fn test_state_lock_is_exclusive_and_released_on_drop() {
     assert!(reacquired.is_ok());
 }
 
+/// The async acquire path must wait for a contended lock without blocking the
+/// runtime thread, and the async update primitives must round-trip normally.
+#[tokio::test]
+async fn async_update_and_contended_lock_work() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    let updated = InstalledPackages::update_async(&paths, |state| {
+        state.add("jq", "1.7.1", 0, true);
+    })
+    .await
+    .unwrap();
+    assert!(updated.is_installed("jq"));
+
+    // Use a slow task on another async task to prove the runtime keeps making
+    // progress while the async lock acquire waits on the blocking pool.
+    let held = crate::StateLock::acquire(paths.installed_file()).unwrap();
+    let target = paths.installed_file().to_path_buf();
+    let waiter = tokio::spawn(async move {
+        crate::StateLock::acquire_timeout_async(&target, std::time::Duration::from_secs(2)).await
+    });
+    // The runtime stays responsive while the async lock wait is parked on the
+    // blocking pool, and the waiter cannot finish while the lock is held.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!waiter.is_finished());
+    drop(held);
+    assert!(waiter.await.unwrap().is_ok());
+
+    let (lock, state) = InstalledPackages::load_locked_async(&paths).await.unwrap();
+    assert!(state.is_installed("jq"));
+    drop(lock);
+}
+
 #[test]
 fn test_state_lock_not_reclaimed_while_held() {
     let tmp = tempdir().unwrap();

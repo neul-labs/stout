@@ -436,6 +436,7 @@ mod file_downloader {
                 max_bytes: 1024,
                 progress: None,
                 bearer_token: None,
+                sync_to_disk: true,
             })
             .await
             .unwrap();
@@ -466,6 +467,7 @@ mod file_downloader {
                 max_bytes: 1024,
                 progress: None,
                 bearer_token: None,
+                sync_to_disk: true,
             })
             .await
             .unwrap();
@@ -516,6 +518,7 @@ mod file_downloader {
                 max_bytes: 1024,
                 progress: None,
                 bearer_token: None,
+                sync_to_disk: true,
             })
             .await
             .unwrap_err();

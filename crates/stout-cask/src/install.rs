@@ -133,7 +133,7 @@ pub async fn install_cask(
     // overwritten by the snapshot loaded before the (long) download. Merge
     // artifact lists rather than replacing them: the other process may have
     // installed paths this run did not record.
-    InstalledCasks::update(paths, |state| {
+    InstalledCasks::update_async(paths, |state| {
         let mut entry = installed.clone();
         if let Some(existing) = state.get(token) {
             for artifact in &existing.artifacts {
@@ -151,7 +151,8 @@ pub async fn install_cask(
             }
         }
         state.add(token, entry);
-    })?;
+    })
+    .await?;
 
     debug!("Installed {} to {}", token, install_result.display());
     Ok(install_result)
@@ -327,9 +328,10 @@ pub async fn uninstall_cask(
 
     // Remove from state under the lock, re-reading first so concurrent cask
     // state changes are preserved.
-    InstalledCasks::update(paths, |state| {
+    InstalledCasks::update_async(paths, |state| {
         state.remove(&key);
-    })?;
+    })
+    .await?;
 
     // Remove the Caskroom entry (including our metadata) only after the state
     // update succeeds, so a failure cannot orphan the install record.

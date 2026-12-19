@@ -98,7 +98,7 @@ pub async fn run(args: Args) -> Result<()> {
         // Update installed state. Re-read under the state lock so a concurrent
         // install/uninstall is preserved.
         let (target_bare, target_rev) = stout_state::split_version_revision(&target_version);
-        InstalledPackages::update_with(&paths, |state| {
+        InstalledPackages::update_with_async(&paths, |state| {
             let requested = state
                 .get(&args.formula)
                 .ok_or_else(|| {
@@ -110,10 +110,11 @@ pub async fn run(args: Args) -> Result<()> {
                 .requested;
             state.set_installed_version(&args.formula, &target_bare, target_rev, requested);
             Ok(())
-        })?;
+        })
+        .await?;
 
         // Record history
-        PackageHistory::update(&paths, |history| {
+        PackageHistory::update_async(&paths, |history| {
             history.record_downgrade(
                 &args.formula,
                 &target_bare,
@@ -121,7 +122,8 @@ pub async fn run(args: Args) -> Result<()> {
                 &current_bare,
                 current_revision,
             );
-        })?;
+        })
+        .await?;
 
         crate::output::say(format!(
             "{} Rolled back {} to {}",

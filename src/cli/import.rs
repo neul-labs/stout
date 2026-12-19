@@ -141,11 +141,12 @@ pub async fn run(args: Args) -> Result<()> {
 
     if !args.dry_run && !to_import.is_empty() {
         // Re-load under the lock so concurrent imports/installs are not lost.
-        InstalledPackages::update(&paths, |state| {
+        InstalledPackages::update_async(&paths, |state| {
             for pkg in &to_import {
                 import_cellar_package(state, pkg);
             }
-        })?;
+        })
+        .await?;
     }
 
     crate::output::say(format!(

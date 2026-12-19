@@ -245,6 +245,46 @@ impl InstalledCasks {
         Ok((state, out))
     }
 
+    /// Async counterpart of [`load_locked`](Self::load_locked).
+    pub async fn load_locked_async(paths: &Paths) -> Result<(stout_state::StateLock, Self)> {
+        let file_path = Self::state_file(paths);
+        let guard = stout_state::StateLock::acquire_async(&file_path)
+            .await
+            .map_err(|e| Error::State(format!("Failed to lock casks file: {}", e)))?;
+        let state = Self::load(paths)?;
+        Ok((guard, state))
+    }
+
+    /// Async counterpart of [`update`](Self::update).
+    pub async fn update_async<F>(paths: &Paths, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::update_with_async(paths, |state| {
+            f(state);
+            Ok(())
+        })
+        .await
+        .map(|(state, ())| state)
+    }
+
+    /// Async counterpart of [`update_with`](Self::update_with).
+    pub async fn update_with_async<F, T>(paths: &Paths, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        let file_path = Self::state_file(paths);
+        stout_state::StateLock::acquire_async(&file_path)
+            .await
+            .map_err(|e| Error::State(format!("Failed to lock casks file: {}", e)))
+            .and_then(|guard| {
+                let mut state = Self::load(paths)?;
+                let out = f(&mut state)?;
+                state.save_locked(paths, &guard)?;
+                Ok((state, out))
+            })
+    }
+
     /// Add an installed cask
     pub fn add(&mut self, token: &str, cask: InstalledCask) {
         self.casks.insert(token.to_string(), cask);

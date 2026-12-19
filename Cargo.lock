@@ -2184,6 +2184,7 @@ dependencies = [
  "stout-util",
  "tempfile",
  "thiserror",
+ "tokio",
  "toml",
  "tracing",
 ]
@@ -2192,10 +2193,13 @@ dependencies = [
 name = "stout-util"
 version = "0.3.0"
 dependencies = [
+ "flate2",
  "hex",
  "reqwest",
  "rustls",
  "sha2",
+ "tar",
+ "tempfile",
  "thiserror",
 ]
 
