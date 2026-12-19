@@ -255,7 +255,10 @@ fn test_installed_packages_serialize_flat_spec_shape() {
     installed.add("wget", "1.24.5", 0, true);
 
     let text = toml::to_string_pretty(&installed).unwrap();
-    assert!(text.contains("[wget]"), "expected flat SPEC layout, got:\n{text}");
+    assert!(
+        text.contains("[wget]"),
+        "expected flat SPEC layout, got:\n{text}"
+    );
     assert!(
         !text.contains("[packages"),
         "nested packages map should not be emitted:\n{text}"

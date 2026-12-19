@@ -477,9 +477,7 @@ fn scrub_old_versions(
 fn linked_version(paths: &Paths, name: &str) -> Option<String> {
     let opt_link = paths.prefix.join("opt").join(name);
     let target = std::fs::read_link(&opt_link).ok()?;
-    target
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
+    target.file_name().map(|n| n.to_string_lossy().to_string())
 }
 
 /// Prune only symlinks and directories from prefix
@@ -634,11 +632,8 @@ mod tests {
     }
 
     fn temp_paths(tag: &str) -> TempPaths {
-        let dir = std::env::temp_dir().join(format!(
-            "stout-cleanup-{}-{}",
-            tag,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("stout-cleanup-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let prefix = dir.join("prefix");
         let stout = dir.join("stout");

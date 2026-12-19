@@ -30,7 +30,9 @@ pub fn verify_upstream_signature(sig: &UpstreamSignature) -> Result<()> {
 /// `SignedManifest`). Fails loudly if the value is present but unverifiable.
 pub fn verify_mirror_signature(raw: &str) -> Result<()> {
     let manifest: stout_index::SignedManifest = serde_json::from_str(raw).map_err(|e| {
-        Error::SignatureInvalid(format!("mirror_signature is not a valid signed manifest: {e}"))
+        Error::SignatureInvalid(format!(
+            "mirror_signature is not a valid signed manifest: {e}"
+        ))
     })?;
     verify_signed_manifest(&manifest, "mirror_signature")
 }

@@ -494,6 +494,10 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name() != "vulnerabilities.db")
             .collect();
-        assert!(leftovers.is_empty(), "unexpected temp files: {:?}", leftovers);
+        assert!(
+            leftovers.is_empty(),
+            "unexpected temp files: {:?}",
+            leftovers
+        );
     }
 }

@@ -260,8 +260,14 @@ fn extract_cask_sha256(content: &str, arch: &str) -> Result<CaskSha256> {
         if let Some(value) = symbol_value(trimmed, arch) {
             return Ok(CaskSha256::Hash(value));
         }
-        if let Some(value) = extract_quoted(trimmed, "sha256") {
-            return Ok(CaskSha256::Hash(value));
+        // If the stanza is arch-specific, never fall back to the bare quoted
+        // hash: it belongs to the *other* architecture and would either fail
+        // verification or, worse, be recorded as this arch's checksum.
+        let arch_specific = trimmed.contains("arm:") || trimmed.contains("intel:");
+        if !arch_specific {
+            if let Some(value) = extract_quoted(trimmed, "sha256") {
+                return Ok(CaskSha256::Hash(value));
+            }
         }
         return Err(Error::InvalidInput(format!(
             "malformed sha256 stanza: {trimmed}"
@@ -280,7 +286,10 @@ fn symbol_value(line: &str, key: &str) -> Option<String> {
         // Ensure a word boundary before the key (e.g. don't match "intel:"
         // when searching for "tel:").
         let before = rest[..pos].chars().next_back();
-        if before.map(|c| c.is_alphanumeric() || c == '_').unwrap_or(false) {
+        if before
+            .map(|c| c.is_alphanumeric() || c == '_')
+            .unwrap_or(false)
+        {
             rest = &rest[pos + needle.len()..];
             continue;
         }
@@ -297,12 +306,7 @@ fn symbol_value(line: &str, key: &str) -> Option<String> {
 
 /// Extract the download URL, interpolating `#{version}`, `#{arch}`, `#{token}`
 /// and `#{name}` placeholders.
-fn extract_cask_url(
-    content: &str,
-    version: &str,
-    arch_value: &str,
-    token: &str,
-) -> Option<String> {
+fn extract_cask_url(content: &str, version: &str, arch_value: &str, token: &str) -> Option<String> {
     let url = extract_quoted(content, "url")?;
     Some(
         url.replace("#{version}", version)
@@ -372,9 +376,7 @@ fn extract_artifacts(content: &str) -> Result<Vec<CaskArtifact>> {
         } else if trimmed.starts_with("artifact ") {
             if let Some(source) = extract_quoted(trimmed, "artifact") {
                 let target = extract_artifact_target(trimmed, content)?;
-                let stanza = target.map(|t| {
-                    vec![serde_json::json!({"target": t})]
-                });
+                let stanza = target.map(|t| vec![serde_json::json!({"target": t})]);
                 artifacts.push(CaskArtifact {
                     artifact_type: "artifact".to_string(),
                     source: Some(source),
@@ -446,7 +448,7 @@ fn extract_artifact_target(line: &str, content: &str) -> Result<Option<String>> 
         let after = line[pos + "target:".len()..].trim();
         // Take first token (variable name) up to comma/space/paren
         let var = after
-            .split(|c: char| c == ',' || c == ' ' || c == ')' || c == '}')
+            .split([',', ' ', ')', '}'])
             .next()
             .unwrap_or("")
             .trim()
@@ -612,10 +614,7 @@ fn extract_depends_on(content: &str) -> CaskDependsOn {
 
 /// Extract all quoted strings after a colon, e.g. `formula: ["a", "b"]`.
 fn extract_quoted_list(line: &str) -> Vec<String> {
-    let after_colon = line
-        .split_once(':')
-        .map(|(_, rest)| rest)
-        .unwrap_or(line);
+    let after_colon = line.split_once(':').map(|(_, rest)| rest).unwrap_or(line);
     let mut result = Vec::new();
     let mut rest = after_colon;
     while let Some(start) = rest.find('"') {
@@ -672,14 +671,21 @@ end
         assert_eq!(cask.tap, "stablyai/orca");
         assert_eq!(cask.version, "1.4.179");
         assert!(cask.auto_updates);
-        assert_eq!(cask.desc.as_deref(), Some("IDE for orchestrating AI coding agents"));
+        assert_eq!(
+            cask.desc.as_deref(),
+            Some("IDE for orchestrating AI coding agents")
+        );
         assert_eq!(cask.homepage.as_deref(), Some("https://onorca.dev/"));
         assert_eq!(cask.name, vec!["Orca"]);
 
         // URL must be interpolated for the current arch.
         let url = cask.url.as_ref().expect("url");
         assert!(url.contains("/v1.4.179/"), "url: {}", url);
-        assert!(url.contains(if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" }));
+        assert!(url.contains(if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        }));
         assert!(url.ends_with(".dmg"));
 
         // sha256 must match the current arch.
@@ -696,7 +702,11 @@ end
         assert!(cask.url_specs.contains_key("intel"));
 
         // Artifacts: app + binary (binary appdir prefix stripped).
-        let types: Vec<&str> = cask.artifacts.iter().map(|a| a.artifact_type.as_str()).collect();
+        let types: Vec<&str> = cask
+            .artifacts
+            .iter()
+            .map(|a| a.artifact_type.as_str())
+            .collect();
         assert_eq!(types, vec!["app", "binary"]);
         assert_eq!(cask.artifacts[0].source.as_deref(), Some("Orca.app"));
         assert_eq!(
@@ -730,14 +740,20 @@ end
 
         if cfg!(target_arch = "aarch64") {
             assert_eq!(cask.version, "1.0-arm");
-            assert_eq!(cask.sha256.as_str().unwrap(), "aaa11111111111111111111111111111111111111111111111111111111111111");
+            assert_eq!(
+                cask.sha256.as_str().unwrap(),
+                "aaa11111111111111111111111111111111111111111111111111111111111111"
+            );
             assert_eq!(
                 cask.url.as_deref(),
                 Some("https://example.com/tools-arm-1.0-arm.zip")
             );
         } else {
             assert_eq!(cask.version, "1.0-intel");
-            assert_eq!(cask.sha256.as_str().unwrap(), "bbb22222222222222222222222222222222222222222222222222222222222222");
+            assert_eq!(
+                cask.sha256.as_str().unwrap(),
+                "bbb22222222222222222222222222222222222222222222222222222222222222"
+            );
             assert_eq!(
                 cask.url.as_deref(),
                 Some("https://example.com/tools-intel-1.0-intel.zip")
@@ -779,7 +795,10 @@ end
         );
         assert_eq!(cask.depends_on.formula, vec!["openssl"]);
         assert_eq!(cask.depends_on.cask, vec!["java"]);
-        assert_eq!(cask.url.as_deref(), Some("https://example.com/plain-2.0.dmg"));
+        assert_eq!(
+            cask.url.as_deref(),
+            Some("https://example.com/plain-2.0.dmg")
+        );
     }
 
     #[test]

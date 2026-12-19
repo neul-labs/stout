@@ -70,7 +70,10 @@ pub async fn run(args: Args) -> Result<()> {
         let pkg_info = installed
             .get(name)
             .with_context(|| format!("package '{}' is installed but not found in state", name))?;
-        let install_path = paths.cellar.join(name).join(stout_state::version_string(&pkg_info.version, pkg_info.revision));
+        let install_path = paths.cellar.join(name).join(stout_state::version_string(
+            &pkg_info.version,
+            pkg_info.revision,
+        ));
 
         if !install_path.exists() {
             println!(

@@ -107,7 +107,13 @@ async fn run_create(
     }
 
     // Get the installed package path
-    let pkg_path = paths.cellar.join(&package).join(stout_state::version_string(&pkg_info.version, pkg_info.revision));
+    let pkg_path = paths
+        .cellar
+        .join(&package)
+        .join(stout_state::version_string(
+            &pkg_info.version,
+            pkg_info.revision,
+        ));
     if !pkg_path.exists() {
         bail!("Package installation not found at {}", pkg_path.display());
     }

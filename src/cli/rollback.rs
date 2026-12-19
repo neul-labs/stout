@@ -72,7 +72,10 @@ pub async fn run(args: Args) -> Result<()> {
 
     if args.dry_run {
         crate::output::newline();
-        crate::output::say(format!("{} Dry run - no changes made", style("Note:").yellow()));
+        crate::output::say(format!(
+            "{} Dry run - no changes made",
+            style("Note:").yellow()
+        ));
         return Ok(());
     }
 

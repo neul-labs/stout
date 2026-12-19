@@ -134,7 +134,7 @@ fn test_database_search() {
 
     // Search for JSON-related
     let results = db.search("json", 10).unwrap();
-    assert!(results.len() >= 1);
+    assert!(!results.is_empty());
     assert!(results
         .iter()
         .any(|f| f.name == "jq" || f.name == "jless" || f.name == "gojq"));

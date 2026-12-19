@@ -25,9 +25,9 @@ pub use install::{
     install_artifact_only, install_artifact_sync, install_cask, uninstall_cask, CaskInstallOptions,
 };
 pub use state::{now_timestamp, InstalledCask, InstalledCasks};
-use stout_index::Cask;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use stout_index::Cask;
 use tracing::warn;
 
 /// Reject cask tokens that could escape a directory when used as a filename
@@ -193,12 +193,9 @@ pub(crate) fn normalize_lexical(p: &Path) -> PathBuf {
 
 /// Walk an extracted tree and refuse any symlink whose target escapes `root`.
 pub(crate) fn verify_extracted_tree(root: &Path) -> Result<()> {
-    for entry in walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-    {
-        let entry =
-            entry.map_err(|e| Error::InstallFailed(format!("failed to walk extracted tree: {}", e)))?;
+    for entry in walkdir::WalkDir::new(root).follow_links(false).into_iter() {
+        let entry = entry
+            .map_err(|e| Error::InstallFailed(format!("failed to walk extracted tree: {}", e)))?;
         if !entry.file_type().is_symlink() {
             continue;
         }
@@ -220,7 +217,6 @@ pub(crate) fn verify_extracted_tree(root: &Path) -> Result<()> {
     }
     Ok(())
 }
-
 
 /// Home-directory locations where casks legitimately install artifacts.
 ///

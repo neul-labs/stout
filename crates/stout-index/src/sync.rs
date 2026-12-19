@@ -967,7 +967,10 @@ impl IndexSync {
 
         // Convert slashes to dashes for safe cache filenames (tap casks: user/tap/cask → user-tap-cask)
         let safe_token = token.replace('/', "-");
-        let cache_path = self.cache_dir.join("casks").join(format!("{}.json", safe_token));
+        let cache_path = self
+            .cache_dir
+            .join("casks")
+            .join(format!("{}.json", safe_token));
 
         // Check cache (see `fetch_formula_cached` for the validation rationale).
         if expected_hash.is_some() && cache_entry_valid(&cache_path, expected_hash) {
@@ -1025,12 +1028,7 @@ impl IndexSync {
 
     /// Fetch a cask from a third-party tap by downloading and parsing
     /// its Ruby cask file from GitHub.
-    pub async fn fetch_tap_cask(
-        &self,
-        tap_user: &str,
-        tap_repo: &str,
-        name: &str,
-    ) -> Result<Cask> {
+    pub async fn fetch_tap_cask(&self, tap_user: &str, tap_repo: &str, name: &str) -> Result<Cask> {
         // Validate all path components to prevent path traversal in the URL.
         validate_tap_component("user", tap_user)?;
         validate_tap_component("repo", tap_repo)?;
@@ -1038,7 +1036,13 @@ impl IndexSync {
 
         // Casks live in a `Casks` directory (rarely `HomebrewCasks`).
         let content = self
-            .fetch_tap_file(tap_user, tap_repo, name, "cask", &["Casks", "HomebrewCasks"])
+            .fetch_tap_file(
+                tap_user,
+                tap_repo,
+                name,
+                "cask",
+                &["Casks", "HomebrewCasks"],
+            )
             .await?
             .ok_or_else(|| {
                 Error::CaskNotFound(format!(

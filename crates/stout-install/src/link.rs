@@ -12,8 +12,7 @@ fn validate_install_path(install_path: &Path) -> Result<()> {
     if let (Some(name), Some(version)) = (name, version) {
         let name = name.to_string_lossy();
         let version = version.to_string_lossy();
-        if !crate::extract::is_safe_component(&name)
-            || !crate::extract::is_safe_component(&version)
+        if !crate::extract::is_safe_component(&name) || !crate::extract::is_safe_component(&version)
         {
             return Err(crate::error::Error::LinkFailed(format!(
                 "unsafe package name/version in install path: {}",
@@ -35,25 +34,15 @@ fn parent_of(path: &Path) -> Result<&Path> {
 ///
 /// Multiple install workers may race to link the same file (e.g. two packages
 /// satisfying overlapping paths). If the link already exists and points at the
-/// intended source we treat it as success; otherwise we surface an error rather
-/// than aborting the whole install.
-fn create_symlink(target: &Path, source: &Path) -> Result<()> {
+/// intended source we treat it as success. If it points elsewhere, returns
+/// `Ok(false)` so the caller can apply its normal conflict policy (skip or
+/// overwrite) instead of aborting the whole install.
+fn create_symlink(target: &Path, source: &Path) -> Result<bool> {
     match symlink(source, target) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let existing = std::fs::read_link(target).ok();
-            if existing.as_deref() == Some(source) {
-                Ok(())
-            } else {
-                Err(crate::error::Error::LinkFailed(format!(
-                    "{} already exists and points to {} instead of {}",
-                    target.display(),
-                    existing
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "<non-symlink>".to_string()),
-                    source.display()
-                )))
-            }
+            Ok(existing.as_deref() == Some(source))
         }
         Err(e) => Err(crate::error::Error::LinkFailed(format!(
             "{} -> {}: {}",
@@ -247,7 +236,15 @@ pub fn link_package(
                 target.display(),
                 relative_source.display()
             );
-            create_symlink(&target, &relative_source)?;
+            if !create_symlink(&target, &relative_source)? {
+                // Another worker created this path for a different package
+                // between our existence check and the symlink call.
+                warn!(
+                    "Skipping {}: link was created concurrently for another package",
+                    target.display()
+                );
+                continue;
+            }
             linked.push(target);
         }
     }
@@ -281,8 +278,14 @@ pub fn link_package(
                     if same_package || overwrite {
                         debug!("Removing stale opt link: {}", opt_link.display());
                         std::fs::remove_file(&opt_link)?;
-                        create_symlink(&opt_link, &relative)?;
-                        linked.push(opt_link);
+                        if create_symlink(&opt_link, &relative)? {
+                            linked.push(opt_link);
+                        } else {
+                            warn!(
+                                "Skipping opt link {}: replaced concurrently by another package",
+                                opt_link.display()
+                            );
+                        }
                     } else {
                         warn!(
                             "Skipping opt link {}: points to {} (use --force to replace)",
@@ -295,8 +298,14 @@ pub fn link_package(
                 // Not a symlink (regular file): only replace when forced.
                 debug!("Replacing opt link: {}", opt_link.display());
                 std::fs::remove_file(&opt_link)?;
-                create_symlink(&opt_link, &relative)?;
-                linked.push(opt_link);
+                if create_symlink(&opt_link, &relative)? {
+                    linked.push(opt_link);
+                } else {
+                    warn!(
+                        "Skipping opt link {}: replaced concurrently by another package",
+                        opt_link.display()
+                    );
+                }
             } else {
                 warn!(
                     "Skipping opt link {}: a regular file already exists (use --force to replace)",
@@ -304,8 +313,14 @@ pub fn link_package(
                 );
             }
         } else {
-            create_symlink(&opt_link, &relative)?;
-            linked.push(opt_link);
+            if create_symlink(&opt_link, &relative)? {
+                linked.push(opt_link);
+            } else {
+                warn!(
+                    "Skipping opt link {}: created concurrently by another package",
+                    opt_link.display()
+                );
+            }
         }
     }
 

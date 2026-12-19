@@ -14,9 +14,7 @@ use stout_install::{
     extract_bottle, link_package, relocate_bottle, remove_package, scan_cellar_package,
     unlink_package, write_receipt, InstallReceipt, RuntimeDependency,
 };
-use stout_state::{
-    split_version_revision, version_string, Config, InstalledPackages, Paths,
-};
+use stout_state::{split_version_revision, version_string, Config, InstalledPackages, Paths};
 use tracing::{debug, warn};
 
 use crate::cli::util::get_remote_head_sha;
@@ -216,7 +214,14 @@ pub async fn run(args: Args) -> Result<()> {
     let cask_state_path = paths.stout_dir.join("casks.json");
     if !args.formula {
         if let Ok(installed_casks) = InstalledCasks::load(&cask_state_path) {
+            let requested: std::collections::HashSet<&str> =
+                args.formulas.iter().map(String::as_str).collect();
             for (token, cask) in installed_casks.iter() {
+                // Honour explicit names (`stout upgrade --cask firefox`) instead
+                // of upgrading every installed cask.
+                if !requested.is_empty() && !requested.contains(token.as_str()) {
+                    continue;
+                }
                 // Skip if version is unknown
                 if cask.version == "unknown" {
                     continue;
@@ -392,7 +397,12 @@ pub async fn run(args: Args) -> Result<()> {
                             existing.dependencies.clone(),
                         );
                     } else {
-                        installed.add(&candidate.name, &bare, revision, candidate.explicitly_requested);
+                        installed.add(
+                            &candidate.name,
+                            &bare,
+                            revision,
+                            candidate.explicitly_requested,
+                        );
                     }
                     println!(
                         "  {} {} {} → {} {}",
@@ -827,7 +837,12 @@ pub async fn run(args: Args) -> Result<()> {
 
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(CASK_INSTALL_TIMEOUT_SECS),
-                stout_cask::install_cask(&cask, &cask_cache_dir, &cask_state_path, &install_options),
+                stout_cask::install_cask(
+                    &cask,
+                    &cask_cache_dir,
+                    &cask_state_path,
+                    &install_options,
+                ),
             )
             .await;
 
@@ -961,10 +976,7 @@ mod tests {
     #[test]
     fn split_version_revision_round_trips() {
         assert_eq!(split_version_revision("1.2.3"), ("1.2.3".to_string(), 0));
-        assert_eq!(
-            split_version_revision("1.2.3_7"),
-            ("1.2.3".to_string(), 7)
-        );
+        assert_eq!(split_version_revision("1.2.3_7"), ("1.2.3".to_string(), 7));
         // A double-suffixed (legacy-corrupt) value keeps the outermost revision
         // and the inner suffix is healed on the next `version_string` call.
         let (bare, rev) = split_version_revision("1.2.3_1_1");

@@ -39,8 +39,8 @@ pub mod unlink;
 pub mod unpin;
 pub mod update;
 pub mod upgrade;
-pub mod util;
 pub mod uses;
+pub mod util;
 pub mod why;
 
 use clap::{Parser, Subcommand};

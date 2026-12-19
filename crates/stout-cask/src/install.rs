@@ -245,11 +245,11 @@ fn remove_path_safely(path: &Path) -> Result<()> {
 
     // Refuse anything containing `..`: it could lexically appear to live under
     // a managed root while resolving elsewhere.
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        warn!("Refusing to remove path containing '..': {}", path.display());
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        warn!(
+            "Refusing to remove path containing '..': {}",
+            path.display()
+        );
         return Ok(());
     }
 
@@ -358,10 +358,7 @@ fn expand_zap_path(source: &str) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
     // Zap entries must live under the user's home; anything else is ignored.

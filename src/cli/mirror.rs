@@ -611,8 +611,8 @@ async fn run_update(
 /// live mirror directory, writing atomically.
 fn copy_mirror_file(staging: &Path, dest_root: &Path, rel_path: &str) -> Result<()> {
     let src = staging.join(rel_path);
-    let bytes = std::fs::read(&src)
-        .with_context(|| format!("staged file missing: {}", src.display()))?;
+    let bytes =
+        std::fs::read(&src).with_context(|| format!("staged file missing: {}", src.display()))?;
     stout_state::write_atomic(dest_root.join(rel_path), bytes)?;
     Ok(())
 }

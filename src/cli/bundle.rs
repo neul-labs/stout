@@ -142,7 +142,9 @@ pub async fn run(args: Args) -> Result<()> {
             run_install(&brewfile_path, install_args, trust).await
         }
         Some(BundleCommand::Dump(dump_args)) => run_dump(&brewfile_path, dump_args).await,
-        Some(BundleCommand::Check(check_args)) => run_check(&brewfile_path, check_args, trust).await,
+        Some(BundleCommand::Check(check_args)) => {
+            run_check(&brewfile_path, check_args, trust).await
+        }
         Some(BundleCommand::List(list_args)) => run_list(&brewfile_path, list_args, trust).await,
         Some(BundleCommand::Cleanup(cleanup_args)) => {
             run_cleanup(&brewfile_path, cleanup_args, trust).await
@@ -319,17 +321,27 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
         println!("\n{}...", style("Installing formulas").cyan());
 
         let mut formula_names = Vec::new();
+        let mut formula_failures = 0usize;
         for brew in &formulas_to_install {
-            match db.get_formula(&brew.name)? {
-                Some(_) => formula_names.push(brew.name.clone()),
-                None => {
-                    eprintln!("  {} Formula '{}' not found", style("✗").red(), brew.name);
-                }
+            // Tap-qualified names (`user/tap/formula`) are resolved by the
+            // installer itself, so they are not in the local index.
+            let is_tap = brew.name.matches('/').count() == 2;
+            if is_tap || db.get_formula(&brew.name)?.is_some() {
+                formula_names.push(brew.name.clone());
+            } else {
+                eprintln!("  {} Formula '{}' not found", style("✗").red(), brew.name);
+                formula_failures += 1;
             }
         }
 
         if !formula_names.is_empty() {
             crate::cli::install::run(install_args(formula_names, false, args.force)).await?;
+        }
+        if formula_failures > 0 {
+            anyhow::bail!(
+                "{} formula(s) from the Brewfile could not be found",
+                formula_failures
+            );
         }
     }
 
@@ -352,6 +364,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
             dry_run: false,
         };
 
+        let mut cask_failures = 0usize;
         for cask in casks_to_install {
             println!("  {} {}...", style("Installing").cyan(), cask.name);
 
@@ -365,6 +378,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
                         cask.name,
                         e
                     );
+                    cask_failures += 1;
                     continue;
                 }
             };
@@ -385,8 +399,12 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
                         cask.name,
                         e
                     );
+                    cask_failures += 1;
                 }
             }
+        }
+        if cask_failures > 0 {
+            anyhow::bail!("{} cask(s) failed to install", cask_failures);
         }
     }
 
@@ -608,10 +626,7 @@ mod tests {
     #[test]
     fn brewfile_dump_generate_round_trips_taps_formulas_casks() {
         let taps = vec!["homebrew/cask".to_string()];
-        let formulas = vec![
-            ("jq".to_string(), true),
-            ("oniguruma".to_string(), true),
-        ];
+        let formulas = vec![("jq".to_string(), true), ("oniguruma".to_string(), true)];
         let casks = vec!["firefox".to_string()];
 
         let content = Brewfile::generate(&taps, &formulas, &casks);

@@ -108,7 +108,15 @@ async fn run() -> Result<()> {
 
     // Refuse to run state-mutating commands as root (as Homebrew does), since
     // they create root-owned files in ~/.stout/, the Cellar, and /Applications.
-    if std::env::var("SUDO_USER").is_ok() {
+    // Use the effective uid rather than SUDO_USER: `su -`, `doas`, and a root
+    // login shell leave SUDO_USER unset, and any user can set it to spoof us.
+    // SAFETY: geteuid is always safe to call; it takes no arguments and cannot
+    // fail.
+    #[cfg(unix)]
+    let is_root = unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    let is_root = false;
+    if is_root {
         if cli.command.mutates_state() && std::env::var_os("STOUT_ALLOW_ROOT").is_none() {
             return Err(anyhow::Error::new(PolicyViolation(format!(
                 "refusing to run '{}' as root: it would create root-owned files in \
@@ -119,7 +127,7 @@ async fn run() -> Result<()> {
         }
         if !cli.quiet {
             eprintln!(
-                "warning: running stout with 'sudo' creates root-owned files in ~/.stout/,\n  \
+                "warning: running stout as root creates root-owned files in ~/.stout/,\n  \
                  Cellar formulas, and cask apps in /Applications.\n  \
                  Prefer running stout as your normal user to avoid permission errors."
             );
@@ -194,8 +202,10 @@ mod tests {
 
     #[test]
     fn maps_dependency_failure_to_four() {
-        let err =
-            anyhow::Error::new(stout_resolve::Error::UnresolvedDependency("a".into(), "b".into()));
+        let err = anyhow::Error::new(stout_resolve::Error::UnresolvedDependency(
+            "a".into(),
+            "b".into(),
+        ));
         assert_eq!(exit_code(&err), 4);
     }
 

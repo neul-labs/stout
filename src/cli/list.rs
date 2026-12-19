@@ -121,16 +121,15 @@ fn list_json(args: &Args, paths: &Paths, show_formulas: bool, show_casks: bool) 
                 "pinned": pkg.pinned,
             });
             if args.paths {
-                obj["path"] =
-                    serde_json::Value::String(
-                        paths
-                            .package_path(
-                                name,
-                                &stout_state::version_string(&pkg.version, pkg.revision),
-                            )
-                            .display()
-                            .to_string(),
-                    );
+                obj["path"] = serde_json::Value::String(
+                    paths
+                        .package_path(
+                            name,
+                            &stout_state::version_string(&pkg.version, pkg.revision),
+                        )
+                        .display()
+                        .to_string(),
+                );
             }
             items.push(obj);
         }

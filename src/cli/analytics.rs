@@ -177,11 +177,7 @@ pub async fn record_event(event_type: &str, data: &str) -> Result<()> {
 
 /// Append a single event record to `path`. Split out from [`record_event`] so
 /// it can be tested without touching the user's real configuration.
-fn record_event_to(
-    path: &std::path::Path,
-    event_type: &str,
-    data: &str,
-) -> Result<()> {
+fn record_event_to(path: &std::path::Path, event_type: &str, data: &str) -> Result<()> {
     use std::io::Write;
 
     if let Some(parent) = path.parent() {

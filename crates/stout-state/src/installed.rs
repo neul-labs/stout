@@ -98,9 +98,8 @@ impl<'de> Deserialize<'de> for InstalledPackages {
             }
         }
 
-        let packages =
-            HashMap::<String, InstalledPackage>::deserialize(toml::Value::Table(table))
-                .map_err(D::Error::custom)?;
+        let packages = HashMap::<String, InstalledPackage>::deserialize(toml::Value::Table(table))
+            .map_err(D::Error::custom)?;
         Ok(InstalledPackages { packages })
     }
 }
