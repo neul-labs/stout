@@ -13,6 +13,7 @@ categories = ["config", "development-tools"]
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+tokio.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 dirs.workspace = true

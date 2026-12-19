@@ -8,12 +8,9 @@ use std::time::Instant;
 use stout_cask::InstalledCasks;
 use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
 use stout_index::{Database, Formula};
-use stout_install::{
-    extract_bottle, link_package, relocate_bottle, remove_package, scan_cellar_package,
-    unlink_package,
-};
+use stout_install::{link_package, remove_package, scan_cellar_package, unlink_package};
 use stout_state::{split_version_revision, version_string, InstalledPackages};
-use tracing::{debug, warn};
+use tracing::warn;
 
 use super::candidates;
 use super::CliContext;
@@ -413,13 +410,11 @@ pub async fn run(args: Args) -> Result<()> {
         .iter()
         .map(|candidate| candidate.name.clone())
         .collect();
-    let mut prefetched: std::collections::HashMap<
-        String,
-        std::result::Result<Formula, String>,
-    > = super::pipeline::fetch_indexed_formulas(&db, &sync, &fetch_names, 8)
-        .await?
-        .into_iter()
-        .collect();
+    let mut prefetched: std::collections::HashMap<String, std::result::Result<Formula, String>> =
+        super::pipeline::fetch_indexed_formulas(&db, &sync, &fetch_names, 8)
+            .await?
+            .into_iter()
+            .collect();
 
     for candidate in upgradable {
         match prefetched.remove(&candidate.name) {
@@ -580,21 +575,34 @@ pub async fn run(args: Args) -> Result<()> {
             .await
             .context("Failed to download bottles")?;
 
-        // Upgrade all packages
+        // Upgrade all packages. Extraction (the expensive, CPU/IO-bound phase)
+        // runs in parallel via `ParallelInstaller`; the unlink/link
+        // reconciliation stays sequential so one package's failure cannot abort
+        // the rest of the upgrade.
         crate::outln!("\n{}...", style("Upgrading").cyan());
+
+        let bottle_infos: Vec<stout_install::BottleInfo> = formulas_to_upgrade
+            .iter()
+            .zip(bottle_paths.iter())
+            .map(|((candidate, _), bottle_path)| stout_install::BottleInfo {
+                name: candidate.name.clone(),
+                bottle_path: bottle_path.clone(),
+            })
+            .collect();
+        let extractions = stout_install::ParallelInstaller::new()
+            .extract_bottles_individually(bottle_infos, &paths.cellar, &paths.prefix)
+            .await;
 
         // Successful upgrades are persisted in one state update after the
         // loop: updating per package would rescan the Cellar and fsync the
         // state file for every package.
         let mut state_updates: Vec<(String, String, bool, Option<String>)> = Vec::new();
 
-        for ((candidate, formula), bottle_path) in
-            formulas_to_upgrade.iter().zip(bottle_paths.iter())
-        {
-            // Extract NEW version FIRST (before removing old)
-            // This ensures we don't break the system if extraction fails
-            let install_path = match extract_bottle(bottle_path, &paths.cellar) {
-                Ok(path) => path,
+        for ((candidate, formula), extraction) in formulas_to_upgrade.iter().zip(extractions) {
+            // Extraction and placeholder relocation already happened in
+            // parallel. A failure rolled the keg back; report and continue.
+            let pending = match extraction {
+                Ok(pending) => pending,
                 Err(e) => {
                     crate::outln!(
                         "  {} {} - {}",
@@ -607,27 +615,7 @@ pub async fn run(args: Args) -> Result<()> {
                     continue;
                 }
             };
-
-            // Relocate Homebrew placeholders to actual paths
-            match relocate_bottle(&install_path, &paths.prefix) {
-                Ok(0) => {
-                    // No placeholders needed relocation — this is fine
-                }
-                Ok(count) => {
-                    debug!("Relocated {} files in {}", count, candidate.name);
-                }
-                Err(e) => {
-                    // Non-fatal - package may still work, but warn explicitly
-                    crate::outln!(
-                        "  {} {} - {}",
-                        style("⚠").yellow(),
-                        style(&candidate.name).yellow(),
-                        style(format!("placeholder relocation failed: {}", e)).dim()
-                    );
-                    had_upgrade_errors = true;
-                    affected_packages.push(candidate.name.clone());
-                }
-            }
+            let install_path = pending.path().to_path_buf();
 
             // Now that extraction succeeded, unlink the OLD version. The old
             // keg itself is removed only after the new links are in place.
@@ -642,8 +630,7 @@ pub async fn run(args: Args) -> Result<()> {
                     );
                     had_upgrade_errors = true;
                     affected_packages.push(candidate.name.clone());
-                    // Try to clean up the newly extracted version
-                    let _ = remove_package(&paths.cellar, &candidate.name, &candidate.new_version);
+                    // Dropping `pending` removes the newly extracted keg.
                     continue;
                 }
             }
@@ -669,10 +656,23 @@ pub async fn run(args: Args) -> Result<()> {
                     );
                     had_upgrade_errors = true;
                     affected_packages.push(candidate.name.clone());
-                    // Package is extracted but not linked - user can manually fix
+                    // Restore the old links so the package is not left broken,
+                    // then drop `pending` to remove the new keg.
+                    if old_install_path.exists() {
+                        if let Err(restore) = link_package(&old_install_path, &paths.prefix, true) {
+                            warn!(
+                                "Failed to restore links for old version {} of {}: {}",
+                                candidate.old_version, candidate.name, restore
+                            );
+                        }
+                    }
                     continue;
                 }
             }
+
+            // The new version is linked: keep the extraction (discarding any
+            // backup of a replaced keg) before touching the old keg.
+            pending.commit();
 
             // Only now is the new version linked: remove the old keg. Doing
             // this earlier would leave the package entirely broken if linking
@@ -724,22 +724,18 @@ pub async fn run(args: Args) -> Result<()> {
         // Store the *bare* version with the revision kept separately, and
         // preserve dependencies / provenance from the previous install
         // (mirrors the external-upgrade branch above).
-        InstalledPackages::update(&paths, |state| {
+        InstalledPackages::update_async(&paths, |state| {
             for (name, new_version, explicitly_requested, bottle_sha256) in &state_updates {
                 let (bare, revision) = split_version_revision(new_version);
-                state.set_installed_version(
-                    name,
-                    &bare,
-                    revision,
-                    *explicitly_requested,
-                );
+                state.set_installed_version(name, &bare, revision, *explicitly_requested);
                 if let Some(sha) = bottle_sha256 {
                     if let Some(pkg) = state.packages.get_mut(name) {
                         pkg.bottle_sha256 = Some(sha.clone());
                     }
                 }
             }
-        })?;
+        })
+        .await?;
     } // end if !bottle_specs.is_empty()
 
     // Upgrade casks if any

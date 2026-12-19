@@ -10,8 +10,9 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use stout_util::extract::{extract_tar, ExtractError, ExtractHook, ExtractLimits, ExtractOptions};
+use stout_util::path::ensure_within_root;
 use stout_util::{tool_command, trusted_tool_path};
-use tar::{Archive, EntryType};
 use tracing::{debug, info, warn};
 
 pub use stout_state::is_safe_component;
@@ -21,42 +22,6 @@ pub use stout_state::is_safe_component;
 const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Maximum number of entries accepted from a bottle archive.
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
-
-/// Reject archive entry paths that are absolute or contain `..`/prefix
-/// components. Only normal components (plus `.`) are allowed.
-fn validate_relative_path(path: &Path) -> Result<()> {
-    if path.as_os_str().is_empty() {
-        return Err(Error::InvalidBottle("empty path in bottle".to_string()));
-    }
-    for component in path.components() {
-        match component {
-            Component::Normal(_) | Component::CurDir => {}
-            _ => {
-                return Err(Error::InvalidBottle(format!(
-                    "unsafe path in bottle: {}",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Lexically normalize a path (resolve `.` and `..`) without touching the
-/// filesystem. Symlinks are *not* followed.
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
 
 /// The directory a bottle symlink is allowed to resolve within.
 ///
@@ -75,141 +40,6 @@ fn allowed_symlink_root(cellar: &Path) -> PathBuf {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => cellar.to_path_buf(),
     }
-}
-
-/// Resolve `path` lexically and through any *existing* symlinks, using `root`
-/// as the base for relative paths.
-///
-/// This closes the classic "lexical check passes, OS follows a symlink" hole:
-/// `bin/esc -> ../../..` followed by `bin/out -> esc/../../../etc/passwd` is
-/// lexically inside the prefix but really resolves to `/etc/passwd`.
-fn resolve_through_symlinks(root: &Path, path: &Path) -> Result<PathBuf> {
-    use std::collections::VecDeque;
-    use std::ffi::OsString;
-
-    /// An owned path component (avoids borrowing a temporary symlink target).
-    enum Pending {
-        Root,
-        Cur,
-        Parent,
-        Normal(OsString),
-    }
-
-    fn components(path: &Path) -> VecDeque<Pending> {
-        path.components()
-            .map(|c| match c {
-                Component::RootDir => Pending::Root,
-                Component::CurDir => Pending::Cur,
-                Component::ParentDir => Pending::Parent,
-                Component::Prefix(_) => Pending::Root,
-                Component::Normal(name) => Pending::Normal(name.to_os_string()),
-            })
-            .collect()
-    }
-
-    let root_norm = normalize_lexical(root);
-    let mut out = if path.is_absolute() {
-        PathBuf::from("/")
-    } else {
-        root_norm.clone()
-    };
-    let mut pending = components(path);
-    let mut hops = 0usize;
-
-    while let Some(component) = pending.pop_front() {
-        match component {
-            Pending::Root => out = PathBuf::from("/"),
-            Pending::Cur => {}
-            Pending::Parent => {
-                out.pop();
-            }
-            Pending::Normal(name) => {
-                out.push(name);
-                let is_symlink = out
-                    .symlink_metadata()
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false);
-                if is_symlink {
-                    hops += 1;
-                    if hops > 32 {
-                        return Err(Error::InvalidBottle(format!(
-                            "too many symlink levels while resolving {}",
-                            path.display()
-                        )));
-                    }
-                    let target = std::fs::read_link(&out)?;
-                    // Drop the link itself; resolve its target in its place.
-                    out.pop();
-                    if target.is_absolute() {
-                        out = PathBuf::from("/");
-                    }
-                    let mut next = components(&target);
-                    next.append(&mut pending);
-                    pending = next;
-                }
-            }
-        }
-    }
-
-    Ok(out)
-}
-
-/// Ensure `path` stays within `root` even after following existing symlinks.
-fn ensure_within_root(root: &Path, path: &Path) -> Result<PathBuf> {
-    // Canonicalize the root as well: on macOS `/var` is a symlink to
-    // `/private/var`, so comparing a symlink-resolved child against an
-    // unresolved root would reject every legitimate entry under a tempdir.
-    let root_norm = if root.is_absolute() {
-        resolve_through_symlinks(Path::new("/"), root).unwrap_or_else(|_| normalize_lexical(root))
-    } else {
-        normalize_lexical(root)
-    };
-    let resolved = resolve_through_symlinks(&root_norm, path)?;
-    if !resolved.starts_with(&root_norm) {
-        return Err(Error::InvalidBottle(format!(
-            "path '{}' escapes '{}' (resolves to {})",
-            path.display(),
-            root.display(),
-            resolved.display()
-        )));
-    }
-    Ok(resolved)
-}
-
-/// Ensure a symlink target does not escape `allowed_root`.
-///
-/// `dest` is the symlink's own path; relative targets are resolved against its
-/// parent directory exactly as the OS would at link-follow time.
-fn validate_symlink_target(allowed_root: &Path, dest: &Path, link_name: &Path) -> Result<()> {
-    if link_name.as_os_str().is_empty() {
-        return Err(Error::InvalidBottle("empty symlink target".to_string()));
-    }
-    let target = if link_name.is_absolute() {
-        link_name.to_path_buf()
-    } else {
-        let parent = dest.parent().unwrap_or(allowed_root);
-        parent.join(link_name)
-    };
-    ensure_within_root(allowed_root, &target).map_err(|_| {
-        Error::InvalidBottle(format!(
-            "symlink target '{}' escapes the Homebrew prefix",
-            link_name.display()
-        ))
-    })?;
-    Ok(())
-}
-
-/// Ensure a hardlink target (a path relative to the archive root, i.e. relative
-/// to `cellar`) stays within `root`.
-fn validate_hardlink_target(root: &Path, link_name: &Path) -> Result<()> {
-    validate_relative_path(link_name)?;
-    ensure_within_root(root, &root.join(link_name)).map_err(|_| {
-        Error::InvalidBottle(format!(
-            "hardlink target '{}' escapes cellar",
-            link_name.display()
-        ))
-    })?;
-    Ok(())
 }
 
 /// Refuse to operate if `base`/`component[0]`/.../`component[n]` traverses a
@@ -345,258 +175,25 @@ pub fn extract_bottle_pending(
 
     let file = File::open(bottle_path)?;
     let decoder = GzDecoder::new(file);
-    // Cap the total decompressed stream so a gzip bomb cannot exhaust the disk.
-    // A limit of `MAX + 1` lets us detect truncation after the archive is read.
-    let mut archive = Archive::new(decoder.take(MAX_EXTRACTED_BYTES + 1));
-
-    // Create cellar if it doesn't exist
-    create_dir_all_force(cellar)?;
-
     // Symlinks may point outside the Cellar but must stay within the prefix.
     let symlink_root = allowed_symlink_root(cellar);
+    let options = ExtractOptions::new(ExtractLimits::new(MAX_ARCHIVE_ENTRIES, MAX_EXTRACTED_BYTES))
+        .with_symlink_root(&symlink_root);
 
-    let mut install_path: Option<PathBuf> = None;
-    // Path of the keg root relative to the Cellar (`<name>/<version>`).
-    let mut install_rel: Option<PathBuf> = None;
-    let mut hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut entry_count: usize = 0;
-    let mut rollback = ExtractionRollback {
-        dest: None,
-        backup: None,
-        committed: false,
+    let mut hook = BottleHook {
+        cellar,
+        install_path: None,
+        install_rel: None,
+        rollback: ExtractionRollback {
+            dest: None,
+            backup: None,
+            committed: false,
+        },
     };
 
-    // Single-pass extraction: regular entries are extracted immediately,
-    // hardlinks are collected and resolved in a post-pass. This is required
-    // because tar entries stream from a gzip decoder — storing entries for
-    // a second pass would consume and invalidate their data.
-    //
-    // Security: every entry path is validated to stay within the cellar, and
-    // extraction goes through `Entry::unpack_in(cellar)` which refuses `..`,
-    // absolute paths, and symlinks that would escape the destination.
-    for entry in archive.entries()? {
-        entry_count += 1;
-        if entry_count > MAX_ARCHIVE_ENTRIES {
-            return Err(Error::InvalidBottle(format!(
-                "bottle exceeds maximum entry count of {}",
-                MAX_ARCHIVE_ENTRIES
-            )));
-        }
-        let mut entry = entry?;
-        let path = entry.path()?.to_path_buf();
+    extract_tar(decoder, cellar, &options, &mut hook)?;
 
-        // Reject any path with `..`/root/prefix components up-front.
-        validate_relative_path(&path)?;
-
-        // Normalise away a leading `./` (common in tarballs) so it cannot
-        // defeat the keg-root prefix check below.
-        let rel: PathBuf = path
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(s),
-                _ => None,
-            })
-            .collect();
-
-        // Determine install path from the first entry, which must establish
-        // the keg root (`<name>/<version>`). Entries seen before the root is
-        // known are otherwise unconstrained, and a bottle could use one (for
-        // example a single-component `git` file) to make `remove_existing`
-        // delete an unrelated installed package.
-        if install_path.is_none() {
-            let normals: Vec<&std::ffi::OsStr> = rel
-                .components()
-                .filter_map(|c| match c {
-                    Component::Normal(s) => Some(s),
-                    _ => None,
-                })
-                .collect();
-
-            if normals.len() < 2 {
-                return Err(Error::InvalidBottle(format!(
-                    "bottle entry '{}' is not inside a <name>/<version> keg",
-                    path.display()
-                )));
-            }
-
-            {
-                let pkg_name = normals[0].to_string_lossy();
-                let version = normals[1].to_string_lossy();
-                if !is_safe_component(&pkg_name) || !is_safe_component(&version) {
-                    return Err(Error::InvalidBottle(format!(
-                        "unsafe package name/version in bottle: {}/{}",
-                        pkg_name, version
-                    )));
-                }
-
-                // Never install through a symlinked `name`/`version` path.
-                reject_symlinked_ancestor(cellar, &[&pkg_name, &version])?;
-
-                let dest_path = cellar.join(&*pkg_name).join(&*version);
-
-                // Move an existing keg aside (restored on failure) instead of
-                // deleting it before the new archive has been validated.
-                if dest_path.symlink_metadata().is_ok() {
-                    let backup = dest_path.parent().unwrap_or(cellar).join(format!(
-                        ".{}.stout-old-{}",
-                        version,
-                        std::process::id()
-                    ));
-                    remove_existing(&backup)?;
-                    debug!(
-                        "Moving existing keg aside: {} -> {}",
-                        dest_path.display(),
-                        backup.display()
-                    );
-                    std::fs::rename(&dest_path, &backup)?;
-                    rollback.backup = Some(backup);
-                }
-                rollback.dest = Some(dest_path.clone());
-
-                install_rel = Some(PathBuf::from(&*pkg_name).join(&*version));
-                install_path = Some(dest_path);
-            }
-        }
-
-        // Every entry must live inside the keg root established by the first
-        // entry. Without this, a bottle could publish `wget/1.0/...` and then
-        // smuggle `git/2.0/bin/git` into another installed package.
-        if let Some(rel_root) = &install_rel {
-            if !rel.starts_with(rel_root) {
-                return Err(Error::InvalidBottle(format!(
-                    "bottle entry '{}' is outside '{}'",
-                    path.display(),
-                    rel_root.display()
-                )));
-            }
-        }
-
-        let dest = cellar.join(&rel);
-
-        // Reject writes that would traverse a symlink out of the keg. This is
-        // checked at extraction time because later entries can create the
-        // symlink that an earlier lexical check would have missed.
-        if let Some(root) = &install_path {
-            ensure_within_root(root, &dest)?;
-        }
-
-        match entry.header().entry_type() {
-            EntryType::Link => {
-                let link_target = entry.link_name()?.unwrap_or_default().into_owned();
-                validate_hardlink_target(cellar, &link_target)?;
-                hardlinks.push((rel, link_target));
-            }
-            EntryType::Directory => {
-                create_dir_all_force(&dest)?;
-            }
-            EntryType::Symlink => {
-                // The keg root itself must be a real directory. If it is a
-                // symlink, every later containment check resolves through it
-                // and the attacker-chosen target becomes the trusted root,
-                // letting the bottle overwrite other installed kegs.
-                if install_rel.as_deref() == Some(rel.as_path()) {
-                    return Err(Error::InvalidBottle(
-                        "bottle keg root must not be a symlink".to_string(),
-                    ));
-                }
-                let link_target = entry.link_name()?.unwrap_or_default().into_owned();
-                validate_symlink_target(&symlink_root, &dest, &link_target)?;
-                if let Some(parent) = dest.parent() {
-                    create_dir_all_force(parent)?;
-                }
-                remove_existing(&dest)?;
-                entry.set_unpack_xattrs(false);
-                if !entry.unpack_in(cellar)? {
-                    return Err(Error::InvalidBottle(format!(
-                        "refused to extract unsafe symlink entry: {}",
-                        path.display()
-                    )));
-                }
-            }
-            ty if ty.is_file() => {
-                // Create parent directories
-                if let Some(parent) = dest.parent() {
-                    create_dir_all_force(parent)?;
-                }
-
-                // Remove existing file/symlink/dir before unpacking.
-                remove_existing(&dest)?;
-
-                entry.set_unpack_xattrs(false);
-                if !entry.unpack_in(cellar)? {
-                    return Err(Error::InvalidBottle(format!(
-                        "refused to extract unsafe entry: {}",
-                        path.display()
-                    )));
-                }
-            }
-            other => {
-                // FIFOs, block/char devices and unknown entry types must never
-                // be materialised (especially when running as root).
-                return Err(Error::InvalidBottle(format!(
-                    "unsupported entry type {:?} for '{}'",
-                    other,
-                    path.display()
-                )));
-            }
-        }
-    }
-
-    // If the decoder hit the decompression cap, the archive was truncated: the
-    // `Take` reader is exhausted (limit == 0) rather than at real EOF.
-    if archive.into_inner().limit() == 0 {
-        return Err(Error::InvalidBottle(format!(
-            "bottle exceeds maximum decompressed size of {} bytes",
-            MAX_EXTRACTED_BYTES
-        )));
-    }
-
-    // Post-pass: resolve hardlinks
-    for (link_path, target_path) in hardlinks {
-        let link_dest = cellar.join(&link_path);
-        let target_dest = cellar.join(&target_path);
-
-        if let Some(root) = &install_path {
-            ensure_within_root(root, &link_dest)?;
-            ensure_within_root(root, &target_dest)?;
-        }
-
-        // Hardlink targets must be regular files inside the same keg. Refuse
-        // symlinks so the copy fallback cannot follow one out of the tree.
-        match target_dest.symlink_metadata() {
-            Ok(meta) if meta.file_type().is_file() => {}
-            _ => {
-                return Err(Error::InvalidBottle(format!(
-                    "hardlink target '{}' is not a regular extracted file",
-                    target_path.display()
-                )));
-            }
-        }
-
-        if let Some(parent) = link_dest.parent() {
-            create_dir_all_force(parent)?;
-        }
-
-        remove_existing(&link_dest)?;
-
-        debug!(
-            "Creating hardlink: {} -> {}",
-            link_dest.display(),
-            target_dest.display()
-        );
-
-        if let Err(e) = std::fs::hard_link(&target_dest, &link_dest) {
-            warn!(
-                "Failed to create hardlink {} -> {}: {}. Falling back to copy.",
-                link_dest.display(),
-                target_dest.display(),
-                e
-            );
-            std::fs::copy(&target_dest, &link_dest)?;
-        }
-    }
-
-    let install_path = install_path.ok_or_else(|| {
+    let install_path = hook.install_path.take().ok_or_else(|| {
         Error::InvalidBottle("Could not determine install path from bottle".to_string())
     })?;
 
@@ -617,8 +214,121 @@ pub fn extract_bottle_pending(
     info!("Extracted to {}", install_path.display());
     Ok(PendingBottle {
         path: install_path,
-        rollback,
+        rollback: hook.rollback,
     })
+}
+
+/// Bottle-specific validation: establishes the `<name>/<version>` keg root,
+/// rejects entries outside it, and moves an existing keg aside so it can be
+/// restored if the shared extractor fails.
+struct BottleHook<'a> {
+    cellar: &'a Path,
+    install_path: Option<PathBuf>,
+    install_rel: Option<PathBuf>,
+    rollback: ExtractionRollback,
+}
+
+impl ExtractHook for BottleHook<'_> {
+    fn on_entry<R: Read>(
+        &mut self,
+        entry: &mut tar::Entry<'_, R>,
+        rel: &Path,
+    ) -> std::result::Result<(), ExtractError> {
+        if self.install_path.is_none() {
+            let normals: Vec<&std::ffi::OsStr> = rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+
+            if normals.len() < 2 {
+                return Err(ExtractError::Invalid(format!(
+                    "bottle entry '{}' is not inside a <name>/<version> keg",
+                    rel.display()
+                )));
+            }
+
+            let pkg_name = normals[0].to_string_lossy();
+            let version = normals[1].to_string_lossy();
+            if !is_safe_component(&pkg_name) || !is_safe_component(&version) {
+                return Err(ExtractError::Invalid(format!(
+                    "unsafe package name/version in bottle: {}/{}",
+                    pkg_name, version
+                )));
+            }
+
+            // Never install through a symlinked `name`/`version` path.
+            reject_symlinked_ancestor(self.cellar, &[&pkg_name, &version])
+                .map_err(|e| ExtractError::UnsafePath(e.to_string()))?;
+
+            let dest_path = self.cellar.join(&*pkg_name).join(&*version);
+
+            // Move an existing keg aside (restored on failure) instead of
+            // deleting it before the new archive has been validated.
+            if dest_path.symlink_metadata().is_ok() {
+                let backup = dest_path.parent().unwrap_or(self.cellar).join(format!(
+                    ".{}.stout-old-{}",
+                    version,
+                    std::process::id()
+                ));
+                remove_existing(&backup)
+                    .map_err(|e| ExtractError::Io(std::io::Error::other(e.to_string())))?;
+                debug!(
+                    "Moving existing keg aside: {} -> {}",
+                    dest_path.display(),
+                    backup.display()
+                );
+                std::fs::rename(&dest_path, &backup)?;
+                self.rollback.backup = Some(backup);
+            }
+            self.rollback.dest = Some(dest_path.clone());
+
+            self.install_rel = Some(PathBuf::from(&*pkg_name).join(&*version));
+            self.install_path = Some(dest_path);
+        }
+
+        // Every entry must live inside the keg root established by the first
+        // entry. Without this, a bottle could publish `wget/1.0/...` and then
+        // smuggle `git/2.0/bin/git` into another installed package.
+        let rel_root = self.install_rel.as_ref().expect("keg root set above");
+        if !rel.starts_with(rel_root) {
+            return Err(ExtractError::Invalid(format!(
+                "bottle entry '{}' is outside '{}'",
+                rel.display(),
+                rel_root.display()
+            )));
+        }
+
+        let dest = self.cellar.join(rel);
+        let root = self.install_path.as_ref().expect("keg root set above");
+
+        // Reject writes that would traverse a symlink out of the keg. This is
+        // checked at extraction time because later entries can create the
+        // symlink that an earlier lexical check would have missed.
+        ensure_within_root(root, &dest).map_err(|e| ExtractError::UnsafePath(e.to_string()))?;
+
+        // The keg root itself must be a real directory. If it is a symlink,
+        // every later containment check resolves through it and the
+        // attacker-chosen target becomes the trusted root.
+        if rel_root.as_path() == rel && entry.header().entry_type() == tar::EntryType::Symlink {
+            return Err(ExtractError::Invalid(
+                "bottle keg root must not be a symlink".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn on_hardlink(&mut self, link: &Path, target: &Path) -> std::result::Result<(), ExtractError> {
+        if let Some(root) = &self.install_path {
+            ensure_within_root(root, link).map_err(|e| ExtractError::UnsafePath(e.to_string()))?;
+            ensure_within_root(root, target)
+                .map_err(|e| ExtractError::UnsafePath(e.to_string()))?;
+        }
+        Ok(())
+    }
 }
 
 /// Homebrew placeholder byte patterns used in bottle binaries and text files.
@@ -872,60 +582,7 @@ pub fn relocate_bottle(install_path: impl AsRef<Path>, prefix: impl AsRef<Path>)
 /// `entry.file_type()`, which reports a link without following it, so the walk
 /// never descends through a symlinked directory.
 pub fn verify_extracted_tree(root: &Path) -> Result<()> {
-    if !root.exists() {
-        return Ok(());
-    }
-
-    let mut stack = vec![root.to_path_buf()];
-
-    while let Some(dir) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) => {
-                warn!(
-                    "Could not read {} while verifying extraction: {}",
-                    dir.display(),
-                    e
-                );
-                continue;
-            }
-        };
-
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => continue,
-            };
-
-            let path = entry.path();
-            let file_type = match entry.file_type() {
-                Ok(file_type) => file_type,
-                Err(_) => continue,
-            };
-
-            if file_type.is_symlink() {
-                let target = fs::read_link(&path)?;
-                let resolved = if target.is_absolute() {
-                    target.clone()
-                } else {
-                    path.parent().unwrap_or(root).join(&target)
-                };
-                // Follows existing symlink chains too, so `a -> ..` combined
-                // with `b -> a/../../etc/passwd` cannot slip through.
-                if ensure_within_root(root, &resolved).is_err() {
-                    return Err(Error::Archive(format!(
-                        "symlink escapes extraction directory: {} -> {}",
-                        path.display(),
-                        target.display()
-                    )));
-                }
-            } else if file_type.is_dir() {
-                stack.push(path);
-            }
-        }
-    }
-
-    Ok(())
+    stout_util::path::verify_symlink_tree(root, &[]).map_err(Error::Archive)
 }
 
 /// Recursively walk a directory and return all file paths
@@ -1040,11 +697,13 @@ fn relocate_file(path: &Path, prefix: &str, cellar: &str) -> Result<bool> {
 
     // Perform replacements
     let library = format!("{}/Library", prefix);
+    let perl = perl_path(prefix);
     let mut pairs: Vec<(&[u8], &[u8])> = vec![
         (PH_PREFIX, prefix.as_bytes()),
         (PH_CELLAR, cellar.as_bytes()),
         (PH_LIBRARY, library.as_bytes()),
         (PH_REPOSITORY, prefix.as_bytes()),
+        (PH_PERL, perl.as_bytes()),
     ];
     // Only spawn `/usr/libexec/java_home` when the java placeholder is actually
     // present, and resolve it at most once per process.
@@ -1120,6 +779,71 @@ fn replace_bytes_padded(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> O
     result.extend_from_slice(&haystack[start..]);
     Some(result)
 }
+
+/// Replace occurrences of `needle` inside NUL-terminated C strings, allowing the
+/// replacement to be longer than the needle.
+///
+/// Mach-O binaries keep embedded paths as C strings in `__TEXT`/`__DATA`.
+/// Sections cannot move, but compilers and linkers usually leave NUL padding
+/// after string literals. A replacement may therefore grow into that padding as
+/// long as the result plus its terminator still fits the slot. This is how a
+/// 20-byte `/opt/homebrew/Cellar` replaces the 19-byte `@@HOMEBREW_CELLAR@@` on
+/// Apple Silicon without rewriting the Mach-O layout.
+///
+/// Occurrences that are not NUL-terminated or that do not have enough padding
+/// are left untouched; the caller can detect them and warn.
+#[cfg(target_os = "macos")]
+fn replace_bytes_in_cstrings(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        return haystack.to_vec();
+    }
+
+    let finder = memmem::Finder::new(needle);
+    let mut out = haystack.to_vec();
+    let mut search_from = 0usize;
+
+    while search_from < out.len() {
+        let Some(rel) = finder.find(&out[search_from..]) else {
+            break;
+        };
+        let pos = search_from + rel;
+
+        // The string body starts just after the previous NUL (or at the start of
+        // the file) and ends at the next NUL.
+        let start = out[..pos]
+            .iter()
+            .rposition(|&b| b == 0)
+            .map_or(0, |i| i + 1);
+        let Some(body_len) = out[pos..].iter().position(|&b| b == 0) else {
+            // Not NUL-terminated: cannot grow it safely.
+            search_from = pos + 1;
+            continue;
+        };
+        let body_end = pos + body_len;
+
+        // Absorb the run of NULs after the body. One NUL must remain as the
+        // terminator, so the usable slot ends at the last NUL.
+        let mut slot_end = body_end;
+        while slot_end < out.len() && out[slot_end] == 0 {
+            slot_end += 1;
+        }
+
+        let body = &out[start..body_end];
+        let new_body = replace_bytes(body, needle, replacement);
+        if new_body.len() < slot_end - start {
+            out[start..start + new_body.len()].copy_from_slice(&new_body);
+            out[start + new_body.len()..slot_end].fill(0);
+            search_from = slot_end;
+        } else {
+            // This slot cannot hold the grown string; leave it for the caller
+            // to report and keep scanning after this occurrence.
+            search_from = pos + 1;
+        }
+    }
+
+    out
+}
+
 /// Remove an installed package from the Cellar
 pub fn remove_package(cellar: impl AsRef<Path>, name: &str, version: &str) -> Result<()> {
     if !is_safe_component(name) || !is_safe_component(version) {
@@ -1148,6 +872,7 @@ pub fn remove_package(cellar: impl AsRef<Path>, name: &str, version: &str) -> Re
 }
 
 const PH_REPOSITORY: &[u8] = b"@@HOMEBREW_REPOSITORY@@";
+const PH_PERL: &[u8] = b"@@HOMEBREW_PERL@@";
 const PH_JAVA: &[u8] = b"@@HOMEBREW_JAVA@@";
 
 /// RAII guard that restores file permissions on drop.
@@ -1280,7 +1005,18 @@ fn replace_homebrew_placeholders(s: &str, prefix: &str, cellar: &str) -> String 
         .replace("@@HOMEBREW_CELLAR@@", cellar)
         .replace("@@HOMEBREW_LIBRARY@@", &library)
         .replace("@@HOMEBREW_REPOSITORY@@", prefix)
+        .replace("@@HOMEBREW_PERL@@", &perl_path(prefix))
         .replace("@@HOMEBREW_JAVA@@", &java_home_path())
+}
+
+/// Resolve Homebrew's `@@HOMEBREW_PERL@@` placeholder: the system perl on
+/// macOS, matching Homebrew, or the brewed perl dependency on Linux.
+fn perl_path(prefix: &str) -> String {
+    if cfg!(target_os = "macos") {
+        "/usr/bin/perl".to_string()
+    } else {
+        format!("{}/opt/perl/bin/perl", prefix)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1437,11 +1173,13 @@ fn relocate_macho_binary(path: &Path, prefix: &str, cellar: &str) -> Result<bool
     // (Python, Ruby) embed the prefix in their __TEXT segment for sys.prefix.
     // LC_DYLD_ENVIRONMENT entries are also handled here.
     let library = format!("{}/Library", prefix);
+    let perl = perl_path(prefix);
     let pairs: &[(&[u8], &[u8])] = &[
         (PH_PREFIX, prefix.as_bytes()),
         (PH_CELLAR, cellar.as_bytes()),
         (PH_LIBRARY, library.as_bytes()),
         (PH_REPOSITORY, prefix.as_bytes()),
+        (PH_PERL, perl.as_bytes()),
     ];
 
     let mut new_contents = post_contents;
@@ -1450,14 +1188,20 @@ fn relocate_macho_binary(path: &Path, prefix: &str, cellar: &str) -> Result<bool
     for &(needle, replacement) in pairs {
         if replacement.len() > needle.len() {
             // Longer replacements (CELLAR/LIBRARY on ARM Mac, or PREFIX under a
-            // long custom prefix) are handled by install_name_tool for load
-            // commands. Embedded strings would need the file to grow, which we
-            // cannot do without parsing Mach-O structure.
+            // long custom prefix) cannot replace bytes in place unless the
+            // surrounding C string has trailing NUL padding to absorb the
+            // growth. Load commands were already handled by install_name_tool.
+            let next = replace_bytes_in_cstrings(&new_contents, needle, replacement);
+            if next != new_contents {
+                new_contents = next;
+                embedded_modified = true;
+            }
             if memmem::find(&new_contents, needle).is_some() {
                 warn!(
                     "Could not relocate placeholder {} in embedded strings of {}: \
-                     replacement '{}' is longer than the placeholder. The \
-                     installed binary may still reference the original path.",
+                     replacement '{}' is longer than the placeholder and no C \
+                     string has enough padding. The installed binary may still \
+                     reference the original path.",
                     std::str::from_utf8(needle).unwrap_or("???"),
                     path.display(),
                     String::from_utf8_lossy(replacement)
@@ -1512,6 +1256,45 @@ fn relocate_macho_binary(path: &Path, prefix: &str, cellar: &str) -> Result<bool
     Ok(modified)
 }
 
+/// Longest Homebrew placeholder we recognize. The scan carry buffer keeps this
+/// many trailing bytes so a placeholder split across chunk boundaries can still
+/// be matched.
+const MAX_PLACEHOLDER_LEN: usize = 64;
+
+/// Placeholders that may legitimately remain in a Mach-O binary. Some tools
+/// embed Homebrew's relocation table as data rather than as a path, and the
+/// Java path can be longer than any C-string slot available to grow into.
+/// Text files still get this placeholder replaced by `relocate_file`.
+const INFORMATIONAL_MACHO_PLACEHOLDERS: &[&[u8]] = &[PH_JAVA];
+
+/// Whether `haystack` contains a placeholder that relocation should resolve.
+///
+/// Incomplete placeholders at the end of the buffer are ignored here; the
+/// caller's carry buffer will include them in the next chunk.
+fn contains_actionable_placeholder(haystack: &[u8], is_macho: bool) -> bool {
+    let finder = memmem::Finder::new(HOMEBREW_MARKER);
+    let mut rest = haystack;
+
+    while let Some(pos) = finder.find(rest) {
+        let candidate = &rest[pos..];
+        let Some(after_marker) = candidate.get(HOMEBREW_MARKER.len()..) else {
+            return false;
+        };
+        let Some(rel) = after_marker.windows(2).position(|w| w == b"@@") else {
+            return false;
+        };
+        let end = HOMEBREW_MARKER.len() + rel + 2;
+        let placeholder = &candidate[..end];
+        let informational = is_macho && INFORMATIONAL_MACHO_PLACEHOLDERS.contains(&placeholder);
+        if !informational {
+            return true;
+        }
+        rest = &candidate[end..];
+    }
+
+    false
+}
+
 /// Scan a directory for files containing unresolved @@HOMEBREW_*@@ placeholders.
 ///
 /// Scans all files including binaries and dylibs so they can be reported.
@@ -1519,8 +1302,6 @@ fn relocate_macho_binary(path: &Path, prefix: &str, cellar: &str) -> Result<bool
 pub fn scan_unrelocated_files(install_path: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     let install_path = install_path.as_ref();
     let mut unrelocated = Vec::new();
-
-    let finder = memmem::Finder::new(HOMEBREW_MARKER);
 
     for entry in walkdir(install_path)? {
         let metadata = match fs::symlink_metadata(&entry) {
@@ -1532,12 +1313,14 @@ pub fn scan_unrelocated_files(install_path: impl AsRef<Path>) -> Result<Vec<Path
             continue;
         }
 
+        let is_macho = is_macho_binary(&entry);
+
         if let Ok(mut file) = File::open(&entry) {
             // Stream the file in chunks instead of loading it wholesale, so
             // scanning a Cellar does not read every executable into RAM.
             let mut chunk = vec![0u8; 64 * 1024];
             let mut carry: Vec<u8> = Vec::new();
-            let keep = HOMEBREW_MARKER.len().saturating_sub(1);
+            let keep = MAX_PLACEHOLDER_LEN;
             let mut found = false;
 
             loop {
@@ -1548,7 +1331,7 @@ pub fn scan_unrelocated_files(install_path: impl AsRef<Path>) -> Result<Vec<Path
                         window.extend_from_slice(&carry);
                         window.extend_from_slice(&chunk[..n]);
 
-                        if finder.find(&window).is_some() {
+                        if contains_actionable_placeholder(&window, is_macho) {
                             found = true;
                             break;
                         }
@@ -1671,5 +1454,63 @@ mod tool_resolution_tests {
             let path = trusted_tool_path("otool").expect("otool should be found");
             assert!(path.is_absolute());
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod cstring_relocation_tests {
+    use super::*;
+
+    #[test]
+    fn longer_replacement_grows_into_nul_padding() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"\0@@HOMEBREW_CELLAR@@/opt/homebrew");
+        data.extend_from_slice(&[0u8; 10]);
+        data.extend_from_slice(b"tail");
+
+        let out = replace_bytes_in_cstrings(&data, PH_CELLAR, b"/opt/homebrew/Cellar");
+
+        assert_eq!(out.len(), data.len());
+        assert_eq!(&out[..35], b"\0/opt/homebrew/Cellar/opt/homebrew\0");
+        assert!(out.ends_with(b"tail"));
+    }
+
+    #[test]
+    fn longer_replacement_without_padding_is_left_alone() {
+        let data = b"\0@@HOMEBREW_CELLAR@@\0next";
+        let out = replace_bytes_in_cstrings(data, PH_CELLAR, b"/opt/homebrew/Cellar");
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn replacement_spans_multiple_occurrences_in_one_string() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"\0@@HOMEBREW_LIBRARY@@/x@@HOMEBREW_LIBRARY@@");
+        data.extend_from_slice(&[0u8; 4]);
+        data.extend_from_slice(b"z");
+
+        let out = replace_bytes_in_cstrings(&data, PH_LIBRARY, b"/opt/homebrew/Library");
+        assert_eq!(out.len(), data.len());
+        assert_eq!(
+            &out[..46],
+            b"\0/opt/homebrew/Library/x/opt/homebrew/Library\0"
+        );
+        assert!(out.ends_with(b"z"));
+    }
+
+    #[test]
+    fn lone_java_placeholder_is_informational_in_macho() {
+        assert!(!contains_actionable_placeholder(
+            b"\0@@HOMEBREW_JAVA@@window size\0",
+            true
+        ));
+        // In a text file the Java placeholder is relocatable, so it stays
+        // actionable.
+        assert!(contains_actionable_placeholder(b"@@HOMEBREW_JAVA@@", false));
+        assert!(contains_actionable_placeholder(b"@@HOMEBREW_PERL@@", true));
+        assert!(contains_actionable_placeholder(
+            b"@@HOMEBREW_JAVA@@@@HOMEBREW_CELLAR@@",
+            true
+        ));
     }
 }

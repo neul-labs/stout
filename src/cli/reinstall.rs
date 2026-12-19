@@ -277,7 +277,7 @@ pub async fn run(args: Args) -> Result<()> {
         // read-modify-write re-reads the file so a concurrent run's entries are
         // preserved. Persisting per package means an error on a later package
         // cannot discard the state of packages already reinstalled.
-        installed = InstalledPackages::update(&paths, |state| match &state_update {
+        installed = InstalledPackages::update_async(&paths, |state| match &state_update {
             StateUpdate::Head {
                 short_sha,
                 full_sha,
@@ -306,7 +306,8 @@ pub async fn run(args: Args) -> Result<()> {
                     }
                 }
             }
-        })?;
+        })
+        .await?;
 
         // Remove old version from cellar if different. Compare against the
         // composed Cellar name (bare version + revision), not the raw stored

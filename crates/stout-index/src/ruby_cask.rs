@@ -6,7 +6,7 @@
 use crate::cask::{Cask, CaskArtifact, CaskDependsOn, CaskSha256, UrlSpec};
 use crate::error::{Error, Result};
 use crate::ruby::{extract_quoted, quoted_after_key, quoted_list};
-use crate::ruby_formula::{find_matching_end, strip_block_bodies};
+use crate::ruby::{find_matching_end, strip_block_bodies};
 use std::collections::{HashMap, HashSet};
 
 /// Parse a Homebrew Ruby cask file and extract key fields into a `Cask`.

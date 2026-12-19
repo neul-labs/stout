@@ -144,11 +144,7 @@ impl ParallelInstaller {
                 .await
                 .map_err(|e| crate::error::Error::Other(format!("Task join error: {}", e)))??;
 
-                debug!(
-                    "Extracted {} to {}",
-                    name,
-                    pending.path().display()
-                );
+                debug!("Extracted {} to {}", name, pending.path().display());
                 Ok(Some((idx, name, pending)))
             });
         }
@@ -190,6 +186,86 @@ impl ParallelInstaller {
 
         info!("Extracted {} bottles", ordered.len());
         Ok(ordered)
+    }
+
+    /// Extract bottles in parallel, reporting each package independently.
+    ///
+    /// Unlike [`extract_bottles`](Self::extract_bottles), a failure does not
+    /// abort the batch: the failing package's keg (and any replaced version) is
+    /// rolled back when its `Result` is dropped, while the remaining
+    /// extractions proceed. `upgrade` uses this so it can report per-package
+    /// errors and still upgrade the rest.
+    ///
+    /// The returned vector is aligned with `bottles` (same order).
+    pub async fn extract_bottles_individually(
+        &self,
+        bottles: Vec<BottleInfo>,
+        cellar: &Path,
+        prefix: &Path,
+    ) -> Vec<Result<PendingBottle>> {
+        info!(
+            "Extracting {} bottles with {} concurrent workers (independent)",
+            bottles.len(),
+            self.config.max_concurrent_extractions
+        );
+
+        let cellar = cellar.to_path_buf();
+        let prefix = prefix.to_path_buf();
+        let semaphore: Arc<Semaphore> = Arc::clone(&self.extract_semaphore);
+        let mut join_set = JoinSet::new();
+        let mut slots: Vec<Option<Result<PendingBottle>>> =
+            (0..bottles.len()).map(|_| None).collect();
+
+        for (idx, bottle) in bottles.into_iter().enumerate() {
+            let cellar = cellar.clone();
+            let prefix = prefix.clone();
+            let semaphore = Arc::clone(&semaphore);
+
+            join_set.spawn(async move {
+                let result = async {
+                    let _permit = semaphore.acquire().await.map_err(|e| {
+                        crate::error::Error::Other(format!("Semaphore error: {}", e))
+                    })?;
+
+                    let name = bottle.name.clone();
+                    let bottle_path = bottle.bottle_path.clone();
+                    let pending = tokio::task::spawn_blocking(move || {
+                        let pending = extract_bottle_pending(&bottle_path, &cellar)?;
+                        relocate_bottle(pending.path(), &prefix)?;
+                        Ok::<_, crate::error::Error>(pending)
+                    })
+                    .await
+                    .map_err(|e| crate::error::Error::Other(format!("Task join error: {}", e)))??;
+
+                    debug!("Extracted {} to {}", name, pending.path().display());
+                    Ok::<_, crate::error::Error>(pending)
+                }
+                .await;
+                (idx, result)
+            });
+        }
+
+        let mut panic_error: Option<String> = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((idx, result)) => slots[idx] = Some(result),
+                Err(e) => panic_error = Some(format!("Task panic: {}", e)),
+            }
+        }
+
+        slots
+            .into_iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                slot.unwrap_or_else(|| {
+                    Err(crate::error::Error::Other(
+                        panic_error.clone().unwrap_or_else(|| {
+                            format!("extraction task for index {idx} did not complete")
+                        }),
+                    ))
+                })
+            })
+            .collect()
     }
 
     /// Link multiple packages in parallel
@@ -246,10 +322,7 @@ impl ParallelInstaller {
                             // `link_package` may have created some links before
                             // failing. Remove them so the rollback cannot leave
                             // dangling symlinks pointing at a removed keg.
-                            match crate::link::unlink_package(
-                                &link_install_path,
-                                &prefix_clone,
-                            ) {
+                            match crate::link::unlink_package(&link_install_path, &prefix_clone) {
                                 Ok(unlinked) => debug!(
                                     "Unlinked {} partial link(s) for {} after failure",
                                     unlinked.len(),
@@ -367,18 +440,16 @@ impl ParallelInstaller {
         let results: Vec<PackageInstallResult> = extracted
             .into_iter()
             .zip(linked)
-            .map(
-                |((name, pending), (_, link_result))| {
-                    let install_path = pending.path().to_path_buf();
-                    pending.commit();
-                    PackageInstallResult {
-                        name,
-                        install_path,
-                        linked_files: link_result.linked,
-                        overwritten_files: link_result.overwritten,
-                    }
-                },
-            )
+            .map(|((name, pending), (_, link_result))| {
+                let install_path = pending.path().to_path_buf();
+                pending.commit();
+                PackageInstallResult {
+                    name,
+                    install_path,
+                    linked_files: link_result.linked,
+                    overwritten_files: link_result.overwritten,
+                }
+            })
             .collect();
 
         Ok(results)
@@ -536,6 +607,54 @@ mod tests {
         assert!(
             cellar.join("alpha/1.0").symlink_metadata().is_err(),
             "keg extracted by the failed call must be removed (error: {err})"
+        );
+    }
+
+    #[tokio::test]
+    async fn individual_extraction_reports_each_package_without_aborting() {
+        let tmp = tempdir().unwrap();
+        let source_keg = tmp.path().join("source/alpha/1.0");
+        write_fake_keg(&source_keg);
+
+        let good_bottle = tmp.path().join("alpha-1.0.bottle.tar.gz");
+        create_bottle(&source_keg, &good_bottle, "alpha", "1.0").unwrap();
+
+        let broken_bottle = tmp.path().join("broken-1.0.bottle.tar.gz");
+        std::fs::write(&broken_bottle, b"not a bottle archive").unwrap();
+
+        let cellar = tmp.path().join("Cellar");
+        let prefix = tmp.path().join("prefix");
+        std::fs::create_dir_all(&prefix).unwrap();
+
+        let mut results = serial_installer()
+            .extract_bottles_individually(
+                vec![
+                    BottleInfo {
+                        name: "alpha".to_string(),
+                        bottle_path: good_bottle,
+                    },
+                    BottleInfo {
+                        name: "broken".to_string(),
+                        bottle_path: broken_bottle,
+                    },
+                ],
+                &cellar,
+                &prefix,
+            )
+            .await;
+
+        // The failure is reported, but the good extraction is still returned.
+        assert_eq!(results.len(), 2);
+        assert!(
+            results[1].is_err(),
+            "the broken bottle must be reported as a failure"
+        );
+        let pending = results.swap_remove(0).expect("alpha extraction succeeds");
+        assert!(pending.path().join("bin/tool").exists());
+        pending.commit();
+        assert!(
+            cellar.join("broken").symlink_metadata().is_err(),
+            "a failed package must not leave a keg behind"
         );
     }
 

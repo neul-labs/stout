@@ -522,7 +522,7 @@ async fn install_tap_formulas(
                 // tap installs in the Cellar but untracked. The short locked
                 // update re-reads the file, so entries recorded by a concurrent
                 // run survive; the caller's snapshot is refreshed from it.
-                *installed = InstalledPackages::update(paths, |state| {
+                *installed = InstalledPackages::update_async(paths, |state| {
                     state.add_with_deps(
                         formula_name,
                         &formula.version,
@@ -530,7 +530,8 @@ async fn install_tap_formulas(
                         true,
                         formula.runtime_deps().to_vec(),
                     );
-                })?;
+                })
+                .await?;
 
                 crate::outln!("  {} {}", style("✓").green(), name,);
 
@@ -924,11 +925,12 @@ async fn install_formulas(
     // update (they are re-added as they are reinstalled). Kept out of the dry
     // run path, which must not touch state.
     if !reinstall_stale.is_empty() {
-        installed = InstalledPackages::update(paths, |state| {
+        installed = InstalledPackages::update_async(paths, |state| {
             for name in &reinstall_stale {
                 state.remove(name);
             }
-        })?;
+        })
+        .await?;
     }
 
     // Targeted Cellar pre-check: detect packages already in Cellar at target version
@@ -1160,7 +1162,7 @@ async fn install_formulas(
         // package would rescan the Cellar and fsync the state file N times.
         // State is written before receipts so a receipt failure leaves the keg
         // tracked rather than installed but invisible.
-        InstalledPackages::update(paths, |state| {
+        InstalledPackages::update_async(paths, |state| {
             for (step, formula) in &bottle_installs {
                 state.add_with_deps(
                     &step.name,
@@ -1178,7 +1180,8 @@ async fn install_formulas(
                     }
                 }
             }
-        })?;
+        })
+        .await?;
 
         for ((step, formula), result) in bottle_installs.iter().zip(install_results.iter()) {
             let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
@@ -1245,7 +1248,7 @@ async fn install_formulas(
 
         // One state update for the whole source phase; per-package updates
         // would rescan the Cellar and fsync the state file each time.
-        InstalledPackages::update(paths, |state| {
+        InstalledPackages::update_async(paths, |state| {
             for (step, formula, _) in &source_results {
                 state.add_with_deps(
                     &step.name,
@@ -1255,7 +1258,8 @@ async fn install_formulas(
                     formula.runtime_deps().to_vec(),
                 );
             }
-        })?;
+        })
+        .await?;
 
         for (step, formula, install_path) in &source_results {
             let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
@@ -1294,7 +1298,7 @@ async fn install_formulas(
         }
 
         // One state update for the whole HEAD phase.
-        InstalledPackages::update(paths, |state| {
+        InstalledPackages::update_async(paths, |state| {
             for (step, formula, _, short_sha, commit_sha) in &head_results {
                 state.add_head(
                     &step.name,
@@ -1304,7 +1308,8 @@ async fn install_formulas(
                     formula.runtime_deps().to_vec(),
                 );
             }
-        })?;
+        })
+        .await?;
 
         for (step, formula, install_path, short_sha, _) in &head_results {
             let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
@@ -1558,22 +1563,19 @@ pub(crate) async fn resolve_casks(
     // One client/pool/signature verifier for the whole batch instead of one per
     // cask, and bounded concurrency so a large Brewfile cannot open an
     // unbounded number of HTTP requests.
-    let sync = match IndexSync::with_security_policy(
-        Some(&index_base_url),
-        &stout_dir,
-        security_policy,
-    ) {
-        Ok(sync) => Arc::new(sync),
-        Err(e) => {
-            let message = format!("failed to create sync: {}", e);
-            return tokens
-                .iter()
-                .map(|token| {
-                    CaskDownload::failure(token.clone(), anyhow::anyhow!("{}", message))
-                })
-                .collect();
-        }
-    };
+    let sync =
+        match IndexSync::with_security_policy(Some(&index_base_url), &stout_dir, security_policy) {
+            Ok(sync) => Arc::new(sync),
+            Err(e) => {
+                let message = format!("failed to create sync: {}", e);
+                return tokens
+                    .iter()
+                    .map(|token| {
+                        CaskDownload::failure(token.clone(), anyhow::anyhow!("{}", message))
+                    })
+                    .collect();
+            }
+        };
     let semaphore = Arc::new(tokio::sync::Semaphore::new(
         config.install.parallel_downloads.max(1) as usize,
     ));

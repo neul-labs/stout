@@ -167,9 +167,10 @@ pub async fn run(args: Args) -> Result<()> {
         // recorded by a concurrent run is not dropped, and only the packages
         // actually removed here are dropped.
         if !args.dry_run && removed_from_state {
-            installed = InstalledPackages::update(&paths, |state| {
+            installed = InstalledPackages::update_async(&paths, |state| {
                 state.remove(name);
-            })?;
+            })
+            .await?;
         }
     }
 

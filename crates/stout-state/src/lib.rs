@@ -52,7 +52,9 @@ pub use config::{Config, SyncConfig};
 pub use error::{Error, Result};
 pub use history::{HistoryAction, HistoryEntry, PackageHistory};
 pub use installed::{InstalledPackage, InstalledPackages};
-pub use io::{write_atomic, StateLock, DEFAULT_LOCK_TIMEOUT, STALE_LOCK_AGE};
+pub use io::{
+    sync_dir, write_atomic, write_atomic_unsynced, StateLock, DEFAULT_LOCK_TIMEOUT, STALE_LOCK_AGE,
+};
 pub use lockfile::{LockedPackage, Lockfile};
 pub use paths::{detect_homebrew_prefix, is_safe_component, Paths};
 pub use tap::{Tap, TapManager};

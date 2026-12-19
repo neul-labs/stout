@@ -92,6 +92,19 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     stout_state::write_atomic(path, bytes).map_err(Error::from)
 }
 
+/// Write bytes atomically without a per-file `fsync`.
+///
+/// Used inside mirror-generation loops; call [`sync_dir`] once per touched
+/// directory at the end instead of paying one `fsync` per metadata file.
+pub fn write_atomic_deferred(path: &Path, bytes: &[u8]) -> Result<()> {
+    stout_state::write_atomic_unsynced(path, bytes).map_err(Error::from)
+}
+
+/// Best-effort `fsync` of a directory after deferred writes.
+pub fn sync_dir(dir: &Path) {
+    stout_state::sync_dir(dir);
+}
+
 /// Compress `bytes` with zstd and write the result to `path` atomically.
 pub fn write_zstd_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let compressed = zstd::encode_all(bytes, 19)?;

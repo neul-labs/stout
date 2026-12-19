@@ -279,4 +279,38 @@ impl Config {
             Ok((state, out))
         })
     }
+
+    /// Async counterpart of [`load_locked`](Self::load_locked).
+    pub async fn load_locked_async(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
+        let lock = crate::io::StateLock::acquire_async(paths.config_file()).await?;
+        let state = Self::load(paths)?;
+        Ok((lock, state))
+    }
+
+    /// Async counterpart of [`update`](Self::update).
+    pub async fn update_async<F>(paths: &Paths, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::update_with_async(paths, |state| {
+            f(state);
+            Ok(())
+        })
+        .await
+        .map(|(state, ())| state)
+    }
+
+    /// Async counterpart of [`update_with`](Self::update_with).
+    pub async fn update_with_async<F, T>(paths: &Paths, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        crate::io::with_state_lock_async(paths.config_file(), |lock| {
+            let mut state = Self::load(paths)?;
+            let out = f(&mut state)?;
+            state.save_locked(paths, lock)?;
+            Ok((state, out))
+        })
+        .await
+    }
 }

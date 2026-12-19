@@ -262,7 +262,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
         // Apply all missing taps in one locked read-modify-write: the tap list
         // is small, so nothing slow happens while the state lock is held and a
         // concurrent `stout tap add` is preserved.
-        TapManager::update(&paths, |tap_manager| {
+        TapManager::update_async(&paths, |tap_manager| {
             for tap in &taps_to_add {
                 crate::outln!("  {} {}...", style("Adding").cyan(), tap.name);
 
@@ -282,7 +282,8 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
                     pinned: false,
                 });
             }
-        })?;
+        })
+        .await?;
     }
 
     // Install formulas through the real install path so artifacts are
@@ -347,10 +348,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
             {
                 Ok(c) => c,
                 Err(e) => {
-                    crate::output::warn(format!(
-                        "Failed to fetch cask '{}': {}",
-                        cask.name, e
-                    ));
+                    crate::output::warn(format!("Failed to fetch cask '{}': {}", cask.name, e));
                     cask_failures += 1;
                     continue;
                 }
@@ -366,10 +364,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
                     );
                 }
                 Err(e) => {
-                    crate::output::warn(format!(
-                        "Failed to install '{}': {}",
-                        cask.name, e
-                    ));
+                    crate::output::warn(format!("Failed to install '{}': {}", cask.name, e));
                     cask_failures += 1;
                 }
             }

@@ -851,7 +851,10 @@ fn test_extract_rejects_symlinked_package_dir() {
     write_bottle(&bottle, &[file_header(b"wget/1.0.0/bin/wget", b"x")]);
 
     let result = extract_bottle(&bottle, &cellar);
-    assert!(matches!(result, Err(Error::InvalidName(_))));
+    assert!(matches!(
+        result,
+        Err(Error::InvalidName(_) | Error::InvalidBottle(_))
+    ));
     assert!(!outside.join("1.0.0").exists());
 }
 

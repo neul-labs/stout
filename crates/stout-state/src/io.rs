@@ -42,8 +42,20 @@ pub const STALE_LOCK_AGE: Duration = Duration::from_secs(60);
 /// On success readers either observe the old file or the complete new file,
 /// never a partial write.
 pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Result<()> {
-    let path = path.as_ref();
+    write_atomic_impl(path.as_ref(), contents.as_ref(), true)
+}
 
+/// Like [`write_atomic`] but skips the `fsync` of the file and its directory.
+///
+/// The rename is still atomic with respect to concurrent readers, but a power
+/// loss can lose the new contents. Use this only for bulk, regenerable output
+/// (for example mirror metadata) where the caller syncs directories in one
+/// batch afterwards via [`sync_dir`].
+pub fn write_atomic_unsynced(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Result<()> {
+    write_atomic_impl(path.as_ref(), contents.as_ref(), false)
+}
+
+fn write_atomic_impl(path: &Path, contents: &[u8], sync: bool) -> Result<()> {
     // Persist requires the temp file to live on the same filesystem as the
     // destination, so always create it next to the target. A bare filename has
     // no parent, in which case the current directory is used.
@@ -68,13 +80,17 @@ pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Resul
         tmp.as_file()
             .set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
-    tmp.write_all(contents.as_ref())?;
-    tmp.as_file_mut().sync_all()?;
+    tmp.write_all(contents)?;
+    if sync {
+        tmp.as_file_mut().sync_all()?;
+    }
     tmp.persist(path).map_err(|e| e.error)?;
 
     // Persist the rename itself: fsync the containing directory so the new
     // directory entry survives a power loss.
-    sync_dir(&parent);
+    if sync {
+        sync_dir(&parent);
+    }
 
     Ok(())
 }
@@ -83,7 +99,7 @@ pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Resul
 ///
 /// Directory fsync is not supported on every platform/filesystem, so failures
 /// are ignored rather than turned into hard errors.
-fn sync_dir(dir: &Path) {
+pub fn sync_dir(dir: &Path) {
     if let Ok(file) = std::fs::File::open(dir) {
         let _ = file.sync_all();
     }
@@ -109,6 +125,20 @@ where
     f(&lock)
 }
 
+/// Async counterpart of [`with_state_lock`].
+///
+/// The (potentially long) wait for a contended lock happens on the blocking
+/// pool via [`StateLock::acquire_async`], so an async caller never parks a
+/// tokio worker thread polling `flock`. The closure itself runs on the calling
+/// task once the lock is held.
+pub async fn with_state_lock_async<T, F>(target: impl AsRef<Path>, f: F) -> Result<T>
+where
+    F: FnOnce(&StateLock) -> Result<T>,
+{
+    let lock = StateLock::acquire_async(target).await?;
+    f(&lock)
+}
+
 /// An advisory, exclusive lock guarding a single state file.
 ///
 /// On Unix the lock is taken with `flock(2)` on a sibling `.lock` file. The
@@ -131,6 +161,26 @@ impl StateLock {
     /// Acquire the lock for `target`, waiting up to [`DEFAULT_LOCK_TIMEOUT`].
     pub fn acquire(target: impl AsRef<Path>) -> Result<Self> {
         Self::acquire_timeout(target, DEFAULT_LOCK_TIMEOUT)
+    }
+
+    /// Async counterpart of [`acquire`](Self::acquire).
+    ///
+    /// The blocking `flock` retry loop is dispatched to
+    /// [`tokio::task::spawn_blocking`], so waiting for a lock held by another
+    /// process does not occupy a runtime worker thread.
+    pub async fn acquire_async(target: impl AsRef<Path>) -> Result<Self> {
+        Self::acquire_timeout_async(target, DEFAULT_LOCK_TIMEOUT).await
+    }
+
+    /// Async counterpart of [`acquire_timeout`](Self::acquire_timeout).
+    pub async fn acquire_timeout_async(
+        target: impl AsRef<Path>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let target = target.as_ref().to_path_buf();
+        tokio::task::spawn_blocking(move || Self::acquire_timeout(target, timeout))
+            .await
+            .map_err(|e| Error::State(format!("state lock task failed: {e}")))?
     }
 
     /// Acquire the lock for `target`, waiting at most `timeout`.

@@ -300,6 +300,7 @@ impl MirrorClient {
                 max_bytes: MAX_MIRROR_FILE_SIZE,
                 progress: None,
                 bearer_token: None,
+                sync_to_disk: true,
             })
             .await
             .map_err(|e| map_fetch_error(e, name))

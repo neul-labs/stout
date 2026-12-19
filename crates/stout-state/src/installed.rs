@@ -326,6 +326,42 @@ impl InstalledPackages {
         })
     }
 
+    /// Async counterpart of [`load_locked`](Self::load_locked).
+    pub async fn load_locked_async(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
+        let file_path = paths.installed_file();
+        let lock = crate::io::StateLock::acquire_async(&file_path).await?;
+        let state = Self::load(paths)?;
+        Ok((lock, state))
+    }
+
+    /// Async counterpart of [`update`](Self::update): the lock is awaited on the
+    /// blocking pool instead of parking a runtime worker thread.
+    pub async fn update_async<F>(paths: &Paths, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::update_with_async(paths, |state| {
+            f(state);
+            Ok(())
+        })
+        .await
+        .map(|(state, ())| state)
+    }
+
+    /// Async counterpart of [`update_with`](Self::update_with).
+    pub async fn update_with_async<F, T>(paths: &Paths, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        crate::io::with_state_lock_async(paths.installed_file(), |lock| {
+            let mut state = Self::load(paths)?;
+            let out = f(&mut state)?;
+            state.save_locked(paths, lock)?;
+            Ok((state, out))
+        })
+        .await
+    }
+
     /// Add or update a package
     pub fn add(&mut self, name: &str, version: &str, revision: u32, requested: bool) {
         self.add_with_deps(name, version, revision, requested, Vec::new());

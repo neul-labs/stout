@@ -146,6 +146,42 @@ impl Lockfile {
         })
     }
 
+    /// Async counterpart of [`load_locked`](Self::load_locked).
+    pub async fn load_locked_async(path: impl AsRef<Path>) -> Result<(crate::io::StateLock, Self)> {
+        let path = path.as_ref();
+        let lock = crate::io::StateLock::acquire_async(path).await?;
+        let state = Self::load_or_new(path)?;
+        Ok((lock, state))
+    }
+
+    /// Async counterpart of [`update`](Self::update).
+    pub async fn update_async<F>(path: impl AsRef<Path>, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::update_with_async(path, |state| {
+            f(state);
+            Ok(())
+        })
+        .await
+        .map(|(state, ())| state)
+    }
+
+    /// Async counterpart of [`update_with`](Self::update_with).
+    pub async fn update_with_async<F, T>(path: impl AsRef<Path>, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        let path = path.as_ref().to_path_buf();
+        crate::io::with_state_lock_async(&path, |lock| {
+            let mut state = Self::load_or_new(&path)?;
+            let out = f(&mut state)?;
+            state.save_locked(&path, lock)?;
+            Ok((state, out))
+        })
+        .await
+    }
+
     /// Add or update a package
     pub fn add_package(&mut self, name: &str, package: LockedPackage) {
         self.packages.insert(name.to_string(), package);

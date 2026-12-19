@@ -1,10 +1,15 @@
 //! Small shared helpers used across the stout crates.
 
+pub mod extract;
 mod hash;
 mod http;
+pub mod path;
 mod platform;
 mod tool;
 
+pub use extract::{
+    extract_tar, ExtractError, ExtractHook, ExtractLimits, ExtractOptions, NoopHook,
+};
 pub use hash::{json_hash_matches, sha256_bytes, sha256_file};
 pub use http::{read_all_capped, read_capped, Error, MAX_DOWNLOAD_SIZE};
 pub use platform::{detect_platform, macos_codename_for_major, Arch};
