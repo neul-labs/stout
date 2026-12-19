@@ -176,18 +176,20 @@ async fn start_service(name: &str) -> Result<()> {
                 style("✓").green(),
                 name
             ));
+            Ok(())
         } else {
             let detail = match status.last_exit_status {
                 Some(code) => format!(" (last exit status {}{})", code, exit_status_note(code)),
                 None => String::new(),
             };
-            crate::output::warn(format!("{} was loaded but is not running{}", name, detail));
-            crate::output::warn(format!(
-                "Check the service log and its plist, then run `stout services restart {}`",
+            bail!(
+                "{} was loaded but is not running{}. Check the service log and its plist, \
+                 then run `stout services restart {}`",
+                name,
+                detail,
                 name
-            ));
+            );
         }
-        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -226,6 +228,7 @@ async fn stop_service(name: &str) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
+        let mut failures = Vec::new();
         for plist in service_files {
             let output = std::process::Command::new("launchctl")
                 .args(["unload", "-w"])
@@ -234,8 +237,12 @@ async fn stop_service(name: &str) -> Result<()> {
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                crate::output::warn(stderr.trim());
+                failures.push(stderr.trim().to_string());
             }
+        }
+
+        if !failures.is_empty() {
+            bail!("Failed to stop {}: {}", name, failures.join("; "));
         }
 
         crate::output::say(format!(
@@ -287,6 +294,7 @@ async fn run_service(name: &str) -> Result<()> {
 
     #[cfg(target_os = "macos")]
     {
+        let mut failures = Vec::new();
         for plist in &service_files {
             // `launchctl start` takes a job *label*, not a plist path. The
             // label is conventionally the plist filename stem.
@@ -303,8 +311,12 @@ async fn run_service(name: &str) -> Result<()> {
 
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
-                crate::output::warn(stderr.trim());
+                failures.push(format!("{}: {}", label, stderr.trim()));
             }
+        }
+
+        if !failures.is_empty() {
+            bail!("Failed to run {}: {}", name, failures.join("; "));
         }
 
         Ok(())
@@ -379,10 +391,9 @@ async fn cleanup_services() -> Result<()> {
         style("==>").blue().bold()
     ));
 
-    // This would remove orphaned plist files
-    crate::output::say(format!("{}", style("No unused services found.").dim()));
-
-    Ok(())
+    // Orphaned plist detection/removal is not implemented. Reporting "No
+    // unused services found" would be a lie, so fail explicitly instead.
+    bail!("service cleanup is not implemented yet")
 }
 
 /// Find service files (launchd plists or systemd units) for a package

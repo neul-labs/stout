@@ -37,8 +37,8 @@ pub use cellar::{
 };
 pub use error::{BuildError, Error, Result};
 pub use extract::{
-    extract_bottle, is_safe_component, relocate_bottle, remove_package, scan_cellar_unrelocated,
-    scan_unrelocated_files, verify_extracted_tree,
+    extract_bottle, extract_bottle_pending, is_safe_component, relocate_bottle, remove_package,
+    scan_cellar_unrelocated, scan_unrelocated_files, verify_extracted_tree,
 };
 pub use link::{link_package, unlink_package, LinkResult};
 pub use parallel::{BottleInfo, LinkInfo, PackageInstallResult, ParallelConfig, ParallelInstaller};

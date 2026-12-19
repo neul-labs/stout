@@ -1,6 +1,6 @@
 //! Sync command — reconcile Stout's state with Homebrew (Cellar + Caskroom)
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_cask::InstalledCasks;
@@ -151,7 +151,8 @@ pub fn detect_drift(installed: &InstalledPackages, paths: &Paths) -> Result<Vec<
     }
 
     // Scan Casks
-    let brew_casks = scan_caskroom(&paths.prefix).unwrap_or_default();
+    let brew_casks = scan_caskroom(&paths.prefix)
+        .context("failed to scan the Caskroom; refusing to treat it as empty")?;
     let cask_state = InstalledCasks::load(paths)?;
 
     // Check for casks installed but not in state, or version changed

@@ -178,6 +178,7 @@ fn print_entry(_name: &str, entry: &stout_state::HistoryEntry) {
         HistoryAction::Downgrade => style("downgrade").yellow(),
         HistoryAction::Reinstall => style("reinstall").cyan(),
         HistoryAction::Uninstall => style("uninstall").red(),
+        HistoryAction::Unknown => style("unknown").dim(),
     };
 
     let version_str = if entry.revision > 0 {

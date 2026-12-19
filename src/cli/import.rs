@@ -1,7 +1,7 @@
 //! Import command — import existing Homebrew packages into Stout's state
 
 use super::CliContext;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_cask::InstalledCasks;
@@ -171,7 +171,8 @@ pub async fn run(args: Args) -> Result<()> {
 /// Import installed Homebrew casks into Stout's cask state.
 fn import_brew_casks(paths: &Paths, dry_run: bool, overwrite: bool) -> Result<()> {
     let verbose = crate::output::is_verbose();
-    let brew_casks = scan_caskroom(&paths.prefix).unwrap_or_default();
+    let brew_casks = scan_caskroom(&paths.prefix)
+        .context("failed to scan the Caskroom; refusing to treat it as empty")?;
     if brew_casks.is_empty() {
         return Ok(());
     }

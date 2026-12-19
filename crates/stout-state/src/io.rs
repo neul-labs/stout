@@ -56,6 +56,12 @@ pub fn write_atomic_unsynced(path: impl AsRef<Path>, contents: impl AsRef<[u8]>)
 }
 
 fn write_atomic_impl(path: &Path, contents: &[u8], sync: bool) -> Result<()> {
+    // Users keep state files such as `~/.stout/config.toml` as symlinks into a
+    // dotfiles repo. Renaming over the link would replace it with a regular
+    // file and silently detach it from the repo, so write to the link target.
+    let resolved = resolve_symlink_target(path)?;
+    let path = resolved.as_path();
+
     // Persist requires the temp file to live on the same filesystem as the
     // destination, so always create it next to the target. A bare filename has
     // no parent, in which case the current directory is used.
@@ -93,6 +99,37 @@ fn write_atomic_impl(path: &Path, contents: &[u8], sync: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Follow a chain of symlinks and return the path that should be written.
+///
+/// Returns the original path when it is not a symlink (including when it does
+/// not exist yet). Dangling links are resolved lexically relative to the link's
+/// parent, so writing through a link to a not-yet-created dotfiles file works.
+fn resolve_symlink_target(path: &Path) -> Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..32 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current)?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::new)
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(target)
+                };
+            }
+            _ => return Ok(current),
+        }
+    }
+    Err(Error::State(format!(
+        "too many levels of symbolic links: {}",
+        path.display()
+    )))
 }
 
 /// Best-effort `fsync` of a directory so a preceding rename is durable.
@@ -341,4 +378,32 @@ fn is_stale(lock_path: &Path) -> bool {
                 .unwrap_or(false)
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_atomic_preserves_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles-config.toml");
+        std::fs::write(&target, b"old").unwrap();
+        let link = dir.path().join("config.toml");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(not(unix))]
+        {
+            // Symlinks are the behaviour under test; skip elsewhere.
+            return;
+        }
+
+        write_atomic(&link, b"new").unwrap();
+
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    }
 }

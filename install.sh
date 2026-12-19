@@ -264,10 +264,10 @@ main() {
         local archive_url="${base_url}/${archive_name}"
         local checksum_url="${base_url}/${archive_name}.sha256"
 
-        # Create temp directory
-        local tmp_dir
+        # Create temp directory. `tmp_dir` is deliberately not `local`: the
+        # EXIT trap runs after this function has returned, when locals are gone.
         tmp_dir=$(mktemp -d)
-        trap "rm -rf $tmp_dir" EXIT
+        trap 'rm -rf -- "$tmp_dir"' EXIT
 
         # Download archive and checksum
         local archive_path="${tmp_dir}/${archive_name}"
@@ -286,7 +286,7 @@ main() {
             success "stout installed successfully via cargo!"
             echo ""
             if command_exists stout; then
-                printf "  ${BOLD}Version${NC}:  $(stout --version)\n"
+                printf '  %sVersion%s:  %s\n' "$BOLD" "$NC" "$(stout --version)"
             fi
             echo ""
             printf "  Run ${CYAN}stout update${NC} to download the formula index.\n"
@@ -337,8 +337,8 @@ main() {
     if "$binary_path" --version >/dev/null 2>&1; then
         success "stout $version installed successfully!"
         echo ""
-        printf "  ${BOLD}Location${NC}: $binary_path\n"
-        printf "  ${BOLD}Version${NC}:  $("$binary_path" --version)\n"
+        printf '  %sLocation%s: %s\n' "$BOLD" "$NC" "$binary_path"
+        printf '  %sVersion%s:  %s\n' "$BOLD" "$NC" "$("$binary_path" --version)"
         echo ""
         printf "  Run ${CYAN}stout update${NC} to download the formula index.\n"
         printf "  Run ${CYAN}stout --help${NC} to get started.\n"

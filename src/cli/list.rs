@@ -49,7 +49,10 @@ pub async fn run(args: Args) -> Result<()> {
     let CliContext { paths, .. } = CliContext::load()?;
 
     let show_formulas = !args.cask;
-    let show_casks = !args.formula;
+    // The remaining filters describe formula-only metadata (source, requested,
+    // pinning); casks track none of it, so an active filter must not leave the
+    // unfiltered cask section behind.
+    let show_casks = !args.formula && !formula_only_filter_active(&args);
 
     // `--json` emits a single valid JSON document covering whichever kinds
     // were selected, rather than interleaving JSON with the text output.
@@ -71,6 +74,11 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Whether a filter that only makes sense for formulas is active.
+fn formula_only_filter_active(args: &Args) -> bool {
+    args.source.is_some() || args.requested || args.deps || args.pinned
 }
 
 /// Apply the `--source`/`--requested`/`--deps`/`--pinned` filters and sort.
@@ -322,4 +330,44 @@ fn list_casks(args: &Args, paths: &Paths) -> Result<()> {
 
     crate::outln!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args() -> Args {
+        Args {
+            versions: false,
+            paths: false,
+            source: None,
+            requested: false,
+            deps: false,
+            pinned: false,
+            cask: false,
+            formula: false,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn formula_only_filters_suppress_casks() {
+        assert!(!formula_only_filter_active(&args()));
+
+        let mut by_source = args();
+        by_source.source = Some("brew".into());
+        assert!(formula_only_filter_active(&by_source));
+
+        let mut requested = args();
+        requested.requested = true;
+        assert!(formula_only_filter_active(&requested));
+
+        let mut deps = args();
+        deps.deps = true;
+        assert!(formula_only_filter_active(&deps));
+
+        let mut pinned = args();
+        pinned.pinned = true;
+        assert!(formula_only_filter_active(&pinned));
+    }
 }

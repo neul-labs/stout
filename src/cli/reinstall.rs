@@ -7,7 +7,7 @@ use console::style;
 use std::sync::Arc;
 use stout_fetch::{DownloadCache, DownloadClient, ProgressReporter};
 use stout_index::Database;
-use stout_install::{extract_bottle, link_package, relocate_bottle, unlink_package};
+use stout_install::{extract_bottle_pending, link_package, relocate_bottle, unlink_package};
 use stout_state::{version_string, InstalledPackages};
 
 /// The state mutation owed for one package, applied in a single locked update
@@ -189,16 +189,16 @@ pub async fn run(args: Args) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("No bottle was downloaded for {}", name))?;
 
                 crate::outln!("  {} Extracting...", style("•").dim());
-                let install_path = extract_bottle(bottle_path, &paths.cellar)?;
+                let pending = extract_bottle_pending(bottle_path, &paths.cellar)?;
 
-                // Relocate Homebrew placeholders to actual paths
-                if let Err(e) = relocate_bottle(&install_path, &paths.prefix) {
-                    crate::errln!(
-                        "  {} Warning: relocation failed: {}",
-                        style("!").yellow(),
-                        e
-                    );
-                }
+                // Relocate Homebrew placeholders to actual paths. This is
+                // fatal (as in the install path): dropping `pending` removes
+                // the new keg and restores any version it replaced, so a
+                // broken install is never reported as a successful reinstall.
+                relocate_bottle(pending.path(), &paths.prefix)
+                    .with_context(|| format!("Failed to relocate {} after extraction", name))?;
+                let install_path = pending.path().to_path_buf();
+                pending.commit();
 
                 // Cleanup bottle if not keeping
                 if !args.keep_bottles {
