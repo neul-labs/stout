@@ -26,7 +26,9 @@ pub use install::{
 };
 pub use state::{now_timestamp, InstalledCask, InstalledCasks};
 use stout_index::Cask;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use tracing::warn;
 
 /// Reject cask tokens that could escape a directory when used as a filename
 /// (e.g. a server-supplied token of `../../x` from an untrusted index).
@@ -36,6 +38,189 @@ pub(crate) fn is_safe_filename_component(token: &str) -> bool {
     }
     !token.contains('/') && !token.contains('\\') && !token.contains('\0')
 }
+
+/// Validate a cask token for safe use in filesystem paths.
+///
+/// Tokens end up in temp-dir names, mount points, etc., so a malformed token
+/// must not be able to traverse out of its directory.
+pub(crate) fn validate_token(token: &str) -> Result<()> {
+    if token.is_empty() {
+        return Err(Error::InvalidInput(
+            "cask token cannot be empty".to_string(),
+        ));
+    }
+    if token.contains("..") || token.contains('/') || token.contains('\0') {
+        return Err(Error::InvalidInput(format!(
+            "cask token '{}' contains invalid characters for file path",
+            token
+        )));
+    }
+    Ok(())
+}
+
+/// Lexical containment test: true if every component of `root` is a prefix of
+/// `child`. Neither path needs to exist.
+pub(crate) fn is_within(child: &Path, root: &Path) -> bool {
+    let mut c = child.components();
+    for rc in root.components() {
+        match c.next() {
+            Some(cc) if cc == rc => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Remove a directory tree only if it is a genuine child of the temp dir.
+pub(crate) fn remove_temp_dir(path: &Path) -> Result<()> {
+    let base = std::env::temp_dir();
+    if path == base || !is_within(path, &base) {
+        return Err(Error::InvalidInput(format!(
+            "refusing to remove non-temp directory: {}",
+            path.display()
+        )));
+    }
+    if path.exists() {
+        std::fs::remove_dir_all(path)?;
+    }
+    Ok(())
+}
+
+/// RAII guard for temporary directory cleanup.
+pub(crate) struct TempDirGuard(pub(crate) PathBuf);
+
+impl TempDirGuard {
+    #[allow(dead_code)]
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            if let Err(e) = remove_temp_dir(&self.0) {
+                warn!(
+                    "Failed to clean up temp directory {}: {}",
+                    self.0.display(),
+                    e
+                );
+            }
+        }
+    }
+}
+
+/// Reject archive member names that would escape the extraction directory.
+pub(crate) fn validate_archive_member(name: &str, root: &Path) -> Result<()> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(Error::InstallFailed(format!(
+            "archive contains an invalid member name: {:?}",
+            name
+        )));
+    }
+    let p = Path::new(name);
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::InstallFailed(format!(
+                    "archive member has an unsafe path: {}",
+                    name
+                )));
+            }
+            _ => {}
+        }
+    }
+    if !is_within(&root.join(p), root) {
+        return Err(Error::InstallFailed(format!(
+            "archive member escapes extraction directory: {}",
+            name
+        )));
+    }
+    Ok(())
+}
+
+/// List archive members with a system tool and reject unsafe names *before*
+/// extraction.
+pub(crate) fn validate_archive_members(
+    cmd: &str,
+    list_args: &[&str],
+    archive: &Path,
+    root: &Path,
+) -> Result<()> {
+    let output = Command::new(cmd)
+        .args(list_args)
+        .arg(archive)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| Error::CommandFailed {
+            cmd: cmd.to_string(),
+            message: e.to_string(),
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::InstallFailed(format!(
+            "failed to list archive {}: {}",
+            archive.display(),
+            stderr
+        )));
+    }
+
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let name = line.trim();
+        if name.is_empty() {
+            continue;
+        }
+        validate_archive_member(name, root)?;
+    }
+    Ok(())
+}
+
+/// Normalize a path lexically (resolving `.` and `..` without touching disk).
+pub(crate) fn normalize_lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Walk an extracted tree and refuse any symlink whose target escapes `root`.
+pub(crate) fn verify_extracted_tree(root: &Path) -> Result<()> {
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+    {
+        let entry =
+            entry.map_err(|e| Error::InstallFailed(format!("failed to walk extracted tree: {}", e)))?;
+        if !entry.file_type().is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let target = std::fs::read_link(path)?;
+        let resolved = if target.is_absolute() {
+            target.clone()
+        } else {
+            path.parent().unwrap_or(root).join(&target)
+        };
+        let normalized = normalize_lexical(&resolved);
+        if !is_within(&normalized, root) {
+            return Err(Error::InstallFailed(format!(
+                "archive symlink escapes extraction directory: {} -> {}",
+                path.display(),
+                target.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 
 /// Home-directory locations where casks legitimately install artifacts.
 ///

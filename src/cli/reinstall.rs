@@ -60,7 +60,10 @@ pub async fn run(args: Args) -> Result<()> {
     for name in &args.formulas {
         // Check if installed
         let old_pkg = installed.get(name).cloned().ok_or_else(|| {
-            anyhow::anyhow!("{} is not installed, use 'stout install' instead", name)
+            stout_install::Error::PackageNotFound(format!(
+                "{} is not installed, use 'stout install' instead",
+                name
+            ))
         })?;
 
         println!(

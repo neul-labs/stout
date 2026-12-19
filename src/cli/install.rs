@@ -378,7 +378,13 @@ async fn install_tap_formulas(
                 }
 
                 // Create install directory (use formula_name without tap path)
-                let install_path = paths.cellar.join(formula_name).join(&formula.version);
+                let install_path = paths
+                    .cellar
+                    .join(formula_name)
+                    .join(crate::cli::upgrade::version_string(
+                        &formula.version,
+                        formula.revision,
+                    ));
                 std::fs::create_dir_all(&install_path)?;
 
                 // Handle archives that extract to a single top-level directory
@@ -981,6 +987,9 @@ async fn install_formulas(
                     result.overwritten_files.len()
                 );
             }
+            // Persist after each package so an error on a later package cannot
+            // discard the state of bottles already installed.
+            installed.save(paths)?;
         }
     }
 
@@ -1055,6 +1064,9 @@ async fn install_formulas(
             let _ = std::fs::remove_dir_all(&work_dir);
 
             println!("  {} {} {}", style("✓").green(), step.name, step.version);
+            // Persist after each package so an error on a later package cannot
+            // discard the state of source builds already installed.
+            installed.save(paths)?;
         }
     }
 
@@ -1126,6 +1138,9 @@ async fn install_formulas(
                 step.name,
                 result.short_sha
             );
+            // Persist after each package so an error on a later package cannot
+            // discard the state of HEAD builds already installed.
+            installed.save(paths)?;
         }
     }
 
@@ -1207,24 +1222,34 @@ async fn install_casks(
     // created (app bundle, binaries, ... plus zap targets), so only resolve the
     // casks up front and skip a redundant transfer here.
     let downloads = resolve_casks(casks, db, config, paths).await;
-    let mut errors = collect_download_errors(&downloads);
 
     if args.dry_run {
-        for dl in &downloads {
-            if dl.error.is_none() {
-                println!("  {} {} [dry-run]", style("✓").green(), dl.token);
+        let mut first_error: Option<(String, anyhow::Error)> = None;
+        let mut error_count = 0usize;
+        for dl in downloads {
+            match dl.error {
+                Some(e) => {
+                    println!(
+                        "  {} {} - {}",
+                        style("✗").red(),
+                        style(&dl.token).yellow(),
+                        style(&e).dim()
+                    );
+                    error_count += 1;
+                    if first_error.is_none() {
+                        first_error = Some((dl.token, e));
+                    }
+                }
+                None => {
+                    println!("  {} {} [dry-run]", style("✓").green(), dl.token);
+                }
             }
         }
-        if !errors.is_empty() {
-            for (token, e) in &errors {
-                eprintln!(
-                    "  {} {} - {}",
-                    style("✗").red(),
-                    style(token).yellow(),
-                    style(e).dim()
-                );
-            }
-            bail!("Failed to resolve {} cask(s)", errors.len());
+        if let Some((token, err)) = first_error {
+            return Err(err.context(format!(
+                "Failed to resolve {} cask(s) (starting with {})",
+                error_count, token
+            )));
         }
         return Ok(0);
     }
@@ -1234,6 +1259,7 @@ async fn install_casks(
     // `StateLock`, writes atomically, and records the full artifact list so that
     // uninstall and `--zap` can later remove everything that was installed.
     let mut installed_count: usize = 0;
+    let mut errors: Vec<(String, anyhow::Error)> = Vec::new();
 
     for dl in downloads {
         let CaskDownload {
@@ -1298,7 +1324,7 @@ async fn install_casks(
                 );
                 errors.push((
                     token,
-                    format!("install timed out after {}s", CASK_INSTALL_TIMEOUT_SECS),
+                    anyhow::anyhow!("install timed out after {}s", CASK_INSTALL_TIMEOUT_SECS),
                 ));
             }
             Ok(Ok(_install_path)) => {
@@ -1325,13 +1351,18 @@ async fn install_casks(
                     style(&token).yellow(),
                     style(&e).dim()
                 );
-                errors.push((token, format!("install failed: {}", e)));
+                errors.push((token, anyhow::Error::new(e).context("install failed")));
             }
         }
     }
 
     if !errors.is_empty() {
-        bail!("Failed to install {} cask(s)", errors.len());
+        let count = errors.len();
+        let (token, err) = errors.into_iter().next().expect("errors is non-empty");
+        return Err(err.context(format!(
+            "Failed to install {} cask(s) (starting with {})",
+            count, token
+        )));
     }
 
     Ok(installed_count)
@@ -1343,18 +1374,18 @@ pub(crate) struct CaskDownload {
     pub cask: Option<stout_index::Cask>,
     pub version: Option<String>,
     pub artifact_type: stout_cask::ArtifactType,
-    pub error: Option<String>,
+    pub error: Option<anyhow::Error>,
 }
 
 impl CaskDownload {
     /// Build a resolution-failure entry for a token.
-    fn failure(token: String, message: String) -> Self {
+    fn failure(token: String, error: anyhow::Error) -> Self {
         Self {
             token,
             cask: None,
             version: None,
             artifact_type: stout_cask::ArtifactType::Dmg,
-            error: Some(message),
+            error: Some(error),
         }
     }
 }
@@ -1396,8 +1427,8 @@ pub(crate) async fn resolve_casks(
                             return (
                                 idx,
                                 CaskDownload::failure(
-                                    token,
-                                    "cask not found in database".to_string(),
+                                    token.clone(),
+                                    stout_index::Error::CaskNotFound(token).into(),
                                 ),
                             )
                         }
@@ -1406,7 +1437,7 @@ pub(crate) async fn resolve_casks(
                                 idx,
                                 CaskDownload::failure(
                                     token,
-                                    format!("database error: {}", e),
+                                    anyhow::Error::new(e).context("database error"),
                                 ),
                             )
                         }
@@ -1424,7 +1455,7 @@ pub(crate) async fn resolve_casks(
                             idx,
                             CaskDownload::failure(
                                 token,
-                                format!("failed to create sync: {}", e),
+                                anyhow::Error::new(e).context("failed to create sync"),
                             ),
                         )
                     }
@@ -1437,7 +1468,7 @@ pub(crate) async fn resolve_casks(
                             idx,
                             CaskDownload::failure(
                                 token,
-                                format!("failed to fetch cask: {}", e),
+                                anyhow::Error::new(e).context("failed to fetch cask"),
                             ),
                         )
                     }
@@ -1446,7 +1477,10 @@ pub(crate) async fn resolve_casks(
                 let url = match cask.download_url() {
                     Some(u) => u.to_string(),
                     None => {
-                        return (idx, CaskDownload::failure(token, "no download URL".to_string()))
+                        return (
+                            idx,
+                            CaskDownload::failure(token, anyhow::anyhow!("no download URL")),
+                        )
                     }
                 };
 
@@ -1469,7 +1503,12 @@ pub(crate) async fn resolve_casks(
 
     // Collect results preserving original order
     let mut results: Vec<CaskDownload> = (0..tokens.len())
-        .map(|i| CaskDownload::failure(tokens[i].clone(), "resolution not completed".to_string()))
+        .map(|i| {
+            CaskDownload::failure(
+                tokens[i].clone(),
+                anyhow::anyhow!("resolution not completed"),
+            )
+        })
         .collect();
 
     while let Some((idx, dl)) = futures.next().await {
@@ -1477,16 +1516,6 @@ pub(crate) async fn resolve_casks(
     }
 
     results
-}
-
-/// Collect errors from resolution results for reporting.
-
-/// Collect errors from download results for reporting.
-pub(crate) fn collect_download_errors(downloads: &[CaskDownload]) -> Vec<(String, String)> {
-    downloads
-        .iter()
-        .filter_map(|dl| dl.error.as_ref().map(|e| (dl.token.clone(), e.clone())))
-        .collect()
 }
 
 fn format_bytes(bytes: u64) -> String {
