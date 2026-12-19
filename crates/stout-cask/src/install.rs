@@ -114,9 +114,27 @@ pub async fn install_cask(
     };
 
     // Re-read under the state lock so a concurrent install's entry is not
-    // overwritten by the snapshot loaded before the (long) download.
+    // overwritten by the snapshot loaded before the (long) download. Merge
+    // artifact lists rather than replacing them: the other process may have
+    // installed paths this run did not record.
     InstalledCasks::update(state_path, |state| {
-        state.add(token, installed);
+        let mut entry = installed.clone();
+        if let Some(existing) = state.get(token) {
+            for artifact in &existing.artifacts {
+                match entry
+                    .artifacts
+                    .iter_mut()
+                    .find(|a| a.installed_path == artifact.installed_path)
+                {
+                    Some(current) => {
+                        // If stout created the path in either run, it owns it.
+                        current.preexisting &= artifact.preexisting;
+                    }
+                    None => entry.artifacts.push(artifact.clone()),
+                }
+            }
+        }
+        state.add(token, entry);
     })?;
 
     debug!("Installed {} to {}", token, install_result.display());
@@ -173,19 +191,30 @@ pub async fn uninstall_cask(token: &str, state_path: &Path, zap: bool) -> Result
         .ok_or_else(|| Error::UninstallFailed(format!("{} is not installed", token)))?;
 
     // Collect every recorded path, plus the primary artifact path. Zap paths
-    // (preferences/caches) are only touched when `zap` is requested.
-    let mut targets: Vec<PathBuf> = vec![installed.artifact_path.clone()];
+    // (preferences/caches) are only touched when `zap` is requested. Paths that
+    // already existed and were left untouched during install (`preexisting`)
+    // are never removed: stout did not create them.
+    let mut preexisting: Vec<PathBuf> = Vec::new();
+    let mut targets: Vec<PathBuf> = Vec::new();
     let mut zap_count = 0usize;
     for artifact in &installed.artifacts {
         let is_zap = artifact.artifact_type == "zap";
         if is_zap {
             zap_count += 1;
         }
+        if artifact.preexisting {
+            preexisting.push(artifact.installed_path.clone());
+            continue;
+        }
         // Always remove the real artifacts; zap (preferences/caches) only when
         // explicitly requested. `--zap` is a superset, not an exclusive filter.
         if !is_zap || zap {
             targets.push(artifact.installed_path.clone());
         }
+    }
+
+    if !preexisting.contains(&installed.artifact_path) {
+        targets.push(installed.artifact_path.clone());
     }
 
     // De-duplicate while preserving order.
@@ -311,6 +340,7 @@ fn collect_zap_artifacts(cask: &Cask) -> Vec<InstalledArtifact> {
                     artifact_type: "zap".to_string(),
                     source,
                     installed_path: path,
+                    preexisting: false,
                 });
             }
         }

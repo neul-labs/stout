@@ -114,11 +114,13 @@ fn install_appimage_sync(
             artifact_type: "appimage".to_string(),
             source: token.clone(),
             installed_path: dest.clone(),
+            preexisting: false,
         },
         InstalledArtifact {
             artifact_type: "binary".to_string(),
             source: token.clone(),
             installed_path: bin_link,
+            preexisting: false,
         },
     ];
 
@@ -237,6 +239,7 @@ fn install_from_archive_sync(
             artifact_type: "binary".to_string(),
             source: token.clone(),
             installed_path: dest.clone(),
+            preexisting: false,
         }];
         return Ok((dest, artifacts));
     }

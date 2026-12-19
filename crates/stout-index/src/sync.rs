@@ -4,6 +4,7 @@ use crate::cask::Cask;
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::formula::{Formula, HomebrewFormula};
+use crate::schema::meta_keys;
 use crate::signature::{SignatureVerifier, SignedManifest};
 use crate::DEFAULT_INDEX_URL;
 use reqwest::Client;
@@ -26,6 +27,12 @@ const MAX_MANIFEST_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB
 /// Per-formula/cask JSON documents are small too.
 const MAX_JSON_COMPRESSED_SIZE: u64 = 32 * 1024 * 1024; // 32 MiB
 const MAX_JSON_DECOMPRESSED_SIZE: u64 = 64 * 1024 * 1024; // 64 MiB
+/// Ruby source files in taps are a few KiB; cap hostile/large responses.
+const MAX_TAP_FILE_SIZE: u64 = 1024 * 1024; // 1 MiB
+/// Maximum age of a cached JSON document when no expected index hash is known.
+/// Bounds staleness for documents fetched from the Homebrew API fallback while
+/// still deduplicating lookups within a command (and across quick re-runs).
+const JSON_CACHE_TTL_SECS: u64 = 600; // 10 minutes
 
 /// Best-effort check that `remote` is strictly older than `local`.
 ///
@@ -45,6 +52,30 @@ fn version_is_older(remote: &str, local: &str) -> bool {
         return false;
     }
     remote < local
+}
+
+/// Whether `manifest` describes a newer index than the local database.
+///
+/// `version` is not covered by the manifest signature, so prefer the signed
+/// `signed_at` (and `index_version` as a tie-breaker). Fall back to `version`
+/// only for legacy manifests/databases that predate this metadata.
+fn manifest_is_newer_than(manifest: &Manifest, db: &Database) -> Result<bool> {
+    let Some(local_version) = db.version()? else {
+        return Ok(true);
+    };
+    let local_signed_at = db
+        .get_meta(meta_keys::SIGNED_AT)?
+        .and_then(|value| value.parse::<u64>().ok());
+
+    if let (Some(remote), Some(local)) = (manifest.signed_at, local_signed_at) {
+        if remote != local {
+            return Ok(remote > local);
+        }
+        let local_index_version = db.get_meta(meta_keys::INDEX_VERSION)?.unwrap_or_default();
+        return Ok(manifest.index_version != local_index_version);
+    }
+
+    Ok(manifest.version != local_version)
 }
 
 /// Stream a response body into memory, aborting as soon as `max` bytes have
@@ -116,6 +147,25 @@ fn write_cache_entry(cache_path: &Path, contents: &str, expected_hash: Option<&s
 /// expected index hash. Returns false for a missing/foreign sidecar or a
 /// modified payload so the caller re-fetches.
 fn cache_entry_valid(cache_path: &Path, expected_hash: Option<&str>) -> bool {
+    // Without an index hash there is nothing binding the document to the
+    // current index, so only trust it briefly (it may have come from the
+    // Homebrew API fallback). Index updates clear the cache outright.
+    if expected_hash.is_none() {
+        let Ok(meta) = std::fs::metadata(cache_path) else {
+            return false;
+        };
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        if modified
+            .elapsed()
+            .map(|age| age.as_secs() > JSON_CACHE_TTL_SECS)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+    }
+
     let Ok(sidecar) = std::fs::read_to_string(cache_hash_path(cache_path)) else {
         return false;
     };
@@ -477,21 +527,39 @@ impl IndexSync {
     /// Check if an update is available
     pub async fn check_update(&self, db: &Database) -> Result<Option<Manifest>> {
         let manifest = self.fetch_manifest().await?;
-        let local_version = db.version()?;
+        // Do not trust unsigned metadata (`version` is not part of the signed
+        // payload) before deciding an update is unnecessary.
+        self.verify_manifest_signature(&manifest)?;
 
-        match local_version {
-            Some(v) if v == manifest.version => {
-                debug!("Index is up to date ({})", v);
-                Ok(None)
-            }
-            Some(v) => {
-                info!("Update available: {} -> {}", v, manifest.version);
-                Ok(Some(manifest))
-            }
-            None => {
-                info!("No local index, will download {}", manifest.version);
-                Ok(Some(manifest))
-            }
+        if manifest_is_newer_than(&manifest, db)? {
+            info!(
+                "Update available: {} -> {}",
+                db.version()?.unwrap_or_else(|| "none".to_string()),
+                manifest.version
+            );
+            Ok(Some(manifest))
+        } else {
+            debug!(
+                "Index is up to date ({})",
+                db.version()?.unwrap_or_else(|| "unknown".to_string())
+            );
+            Ok(None)
+        }
+    }
+
+    /// Refuse to downgrade an existing index. Prefer the signed `signed_at`
+    /// when both sides have it; fall back to the (unsigned) version string for
+    /// legacy databases/manifests.
+    fn is_downgrade(manifest: &Manifest, existing: &Database) -> Result<bool> {
+        let local_signed_at = existing
+            .get_meta(meta_keys::SIGNED_AT)?
+            .and_then(|value| value.parse::<u64>().ok());
+        if let (Some(remote), Some(local)) = (manifest.signed_at, local_signed_at) {
+            return Ok(remote < local);
+        }
+        match existing.version()? {
+            Some(local) => Ok(version_is_older(&manifest.version, &local)),
+            None => Ok(false),
         }
     }
 
@@ -542,13 +610,12 @@ impl IndexSync {
         // (but still validly signed) manifest must not be able to roll the
         // client back to known-vulnerable data.
         if let Ok(existing) = Database::open(db_path.as_ref()) {
-            if let Ok(Some(local)) = existing.version() {
-                if version_is_older(&manifest.version, &local) {
-                    return Err(Error::InvalidIndex(format!(
-                        "refusing to downgrade index from {local} to {}",
-                        manifest.version
-                    )));
-                }
+            if Self::is_downgrade(&manifest, &existing)? {
+                return Err(Error::InvalidIndex(format!(
+                    "refusing to downgrade index from {} to {}",
+                    existing.version()?.unwrap_or_default(),
+                    manifest.version
+                )));
             }
         }
 
@@ -584,6 +651,18 @@ impl IndexSync {
         std::fs::write(&temp_path, &decompressed)?;
         std::fs::rename(&temp_path, db_path)?;
 
+        // Persist the signed metadata used by `check_update`/anti-downgrade.
+        // These values are covered by the manifest signature, unlike `version`.
+        {
+            let db = Database::open_rw_existing(db_path)?;
+            if let Some(signed_at) = manifest.signed_at {
+                db.set_meta(meta_keys::SIGNED_AT, &signed_at.to_string())?;
+            }
+            if !manifest.index_version.is_empty() {
+                db.set_meta(meta_keys::INDEX_VERSION, &manifest.index_version)?;
+            }
+        }
+
         info!(
             "Index updated to {} ({} formulas)",
             manifest.version,
@@ -597,6 +676,9 @@ impl IndexSync {
                 // Don't fail the whole update if cask sync fails
             }
         }
+
+        // Formula/cask JSON fetched from the previous index is now stale.
+        self.invalidate_json_cache();
 
         Ok(manifest)
     }
@@ -645,12 +727,39 @@ impl IndexSync {
         // Import casks from cask_db to main_db
         let cask_count = main_db.import_casks_from(&cask_db)?;
 
+        // `cask_count` is covered by the manifest signature; the cask index
+        // hash itself is not (legacy protocol). At least reject a truncated or
+        // padded index.
+        let expected_count = manifest.cask_count();
+        if expected_count > 0 && cask_count != expected_count {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(Error::ChecksumMismatch(format!(
+                "cask index contains {cask_count} casks, manifest signed {expected_count}"
+            )));
+        }
+
         // Clean up temp file
         std::fs::remove_file(&temp_path)?;
 
         info!("Cask index updated ({} casks)", cask_count);
+        self.invalidate_json_cache();
 
         Ok(())
+    }
+
+    /// Drop cached formula/cask JSON documents.
+    ///
+    /// Called after an index update so subsequent lookups cannot keep using
+    /// metadata (URLs, versions, checksums) from the previous index.
+    fn invalidate_json_cache(&self) {
+        for sub in ["formulas", "casks"] {
+            let dir = self.cache_dir.join(sub);
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!("Failed to clear JSON cache {}: {}", dir.display(), e);
+                }
+            }
+        }
     }
 
     /// Fetch a formula's full JSON data
@@ -684,7 +793,11 @@ impl IndexSync {
         // Try stout-index first
         match self.fetch_formula_from_index(name, expected_hash).await {
             Ok(formula) => Ok(formula),
-            Err(Error::FormulaNotFound(_)) => {
+            // When the caller supplied a hash from the signed index, the
+            // formula is known to exist; a miss means the mirror is broken or
+            // hostile. Falling back would return an unauthenticated document,
+            // silently bypassing the hash check.
+            Err(Error::FormulaNotFound(_)) if expected_hash.is_none() => {
                 // Fall back to Homebrew API
                 debug!(
                     "Formula {} not found in stout-index, trying Homebrew API",
@@ -830,14 +943,25 @@ impl IndexSync {
             .join("formulas")
             .join(format!("{}.json", safe_name));
 
-        // Check cache. The entry is only trusted when it was written for the
-        // same expected index hash and its bytes still match the recorded
-        // digest. The old check hashed the re-serialized pretty JSON and
-        // compared it to the server's raw JSON hash, so it never matched.
-        if expected_hash.is_some() && cache_entry_valid(&cache_path, expected_hash) {
-            let cached = std::fs::read_to_string(&cache_path)?;
-            debug!("Using cached formula for {}", name);
-            return Ok(serde_json::from_str(&cached)?);
+        // Check cache. The entry is trusted when its bytes still match the
+        // recorded digest (and, if known, the expected index hash). The cache
+        // is cleared whenever the index is updated, so it cannot pin stale
+        // metadata indefinitely.
+        if cache_entry_valid(&cache_path, expected_hash) {
+            match std::fs::read_to_string(&cache_path)
+                .map_err(Error::from)
+                .and_then(|cached| serde_json::from_str(&cached).map_err(Error::from))
+            {
+                Ok(formula) => {
+                    debug!("Using cached formula for {}", name);
+                    return Ok(formula);
+                }
+                Err(e) => {
+                    // A cache written by an older schema must not break the
+                    // lookup; fall through and fetch a fresh document.
+                    debug!("Ignoring unreadable cached formula {}: {}", name, e);
+                }
+            }
         }
 
         // Fetch fresh (and verify against the signed index hash, if known)
@@ -880,7 +1004,9 @@ impl IndexSync {
         // Try stout-index first
         match self.fetch_cask_from_index(token, expected_hash).await {
             Ok(cask) => Ok(cask),
-            Err(Error::CaskNotFound(_)) => {
+            // See `fetch_formula_checked`: a hash from the signed index means
+            // the cask must come from the mirror, authenticated.
+            Err(Error::CaskNotFound(_)) if expected_hash.is_none() => {
                 // Fall back to Homebrew API
                 debug!(
                     "Cask {} not found in stout-index, trying Homebrew API",
@@ -973,10 +1099,19 @@ impl IndexSync {
             .join(format!("{}.json", safe_token));
 
         // Check cache (see `fetch_formula_cached` for the validation rationale).
-        if expected_hash.is_some() && cache_entry_valid(&cache_path, expected_hash) {
-            let cached = std::fs::read_to_string(&cache_path)?;
-            debug!("Using cached cask for {}", token);
-            return Ok(serde_json::from_str(&cached)?);
+        if cache_entry_valid(&cache_path, expected_hash) {
+            match std::fs::read_to_string(&cache_path)
+                .map_err(Error::from)
+                .and_then(|cached| serde_json::from_str(&cached).map_err(Error::from))
+            {
+                Ok(cask) => {
+                    debug!("Using cached cask for {}", token);
+                    return Ok(cask);
+                }
+                Err(e) => {
+                    debug!("Ignoring unreadable cached cask {}: {}", token, e);
+                }
+            }
         }
 
         // Fetch fresh (and verify against the signed index hash, if known)
@@ -1017,7 +1152,14 @@ impl IndexSync {
                     let response = self.client.get(&url).send().await?;
 
                     if response.status().is_success() {
-                        return Ok(Some(response.text().await?));
+                        let body = read_capped(response, MAX_TAP_FILE_SIZE).await?;
+                        let text = String::from_utf8(body).map_err(|e| {
+                            Error::InvalidInput(format!(
+                                "tap {} file is not valid UTF-8: {e}",
+                                kind
+                            ))
+                        })?;
+                        return Ok(Some(text));
                     }
                 }
             }
@@ -1167,6 +1309,27 @@ mod tests {
         assert!(!version_is_older("2024.01.01", "2024.01.01"));
         // Unfamiliar/opaque version schemes are never treated as older.
         assert!(!version_is_older("abc", "def"));
+    }
+
+    #[test]
+    fn signed_at_controls_update_and_downgrade_decisions() {
+        let db = Database::open_memory().unwrap();
+        db.set_meta(meta_keys::VERSION, "v1").unwrap();
+        db.set_meta(meta_keys::SIGNED_AT, "100").unwrap();
+        db.set_meta(meta_keys::INDEX_VERSION, "2024.01.01").unwrap();
+
+        let same = manifest(None, "sha", 100);
+        assert!(!manifest_is_newer_than(&same, &db).unwrap());
+        assert!(!IndexSync::is_downgrade(&same, &db).unwrap());
+
+        // `version` is unsigned: a rewritten value must not freeze updates
+        // when the signed timestamp is newer.
+        let mut newer = manifest(None, "sha", 101);
+        newer.version = "v1".to_string();
+        assert!(manifest_is_newer_than(&newer, &db).unwrap());
+
+        let older = manifest(None, "sha", 99);
+        assert!(IndexSync::is_downgrade(&older, &db).unwrap());
     }
 
     #[test]

@@ -52,6 +52,18 @@ impl Database {
         Ok(Self { conn, path })
     }
 
+    /// Open an existing database read-write without initializing its schema.
+    ///
+    /// Use this to annotate a database produced by an external builder (for
+    /// example to record the signed manifest metadata) without running
+    /// `CREATE INDEX`/`CREATE TABLE` statements against a possibly different
+    /// schema.
+    pub fn open_rw_existing(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let conn = Connection::open(&path)?;
+        Ok(Self { conn, path })
+    }
+
     /// Open an in-memory database (for testing)
     pub fn open_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
@@ -520,27 +532,37 @@ impl Database {
 
         const BATCH_SIZE: usize = 1000;
 
-        // Build a query that works with the source schema. The source may have
-        // different columns than our local schema.
-        let has_artifact_type = source_columns.contains("artifact_type");
-
-        let query = if has_artifact_type {
-            r#"
-            SELECT token, name, version, desc, homepage, tap,
-                   deprecated, disabled, artifact_type, json_hash
-            FROM casks
-            ORDER BY token
-            LIMIT ? OFFSET ?
-            "#
-        } else {
-            r#"
-            SELECT token, name, version, desc, homepage, tap,
-                   deprecated, disabled, NULL as artifact_type, json_hash
-            FROM casks
-            ORDER BY token
-            LIMIT ? OFFSET ?
-            "#
+        // Build the SELECT from the columns the source actually has. Older or
+        // third-party index builders may omit `json_hash` and other columns;
+        // hard-selecting them made the whole cask sync fail silently.
+        for required in ["token", "version"] {
+            if !source_columns.contains(required) {
+                return Err(crate::error::Error::InvalidIndex(format!(
+                    "cask index is missing required column '{required}'"
+                )));
+            }
+        }
+        let col = |name: &str, fallback: &str| {
+            if source_columns.contains(name) {
+                name.to_string()
+            } else {
+                fallback.to_string()
+            }
         };
+        let query = format!(
+            "SELECT {}, {}, {}, {}, {}, {}, {}, {}, {}, {} \
+             FROM casks ORDER BY token LIMIT ? OFFSET ?",
+            col("token", "NULL AS token"),
+            col("name", "NULL AS name"),
+            col("version", "NULL AS version"),
+            col("desc", "NULL AS desc"),
+            col("homepage", "NULL AS homepage"),
+            col("tap", "'' AS tap"),
+            col("deprecated", "0 AS deprecated"),
+            col("disabled", "0 AS disabled"),
+            col("artifact_type", "NULL AS artifact_type"),
+            col("json_hash", "NULL AS json_hash"),
+        );
 
         // Single transaction: clear + re-import atomically.
         let tx = self.conn.transaction()?;
@@ -549,7 +571,7 @@ impl Database {
 
         // Prepare the SELECT once; re-preparing it on every batch was wasted
         // work. The INSERT is likewise prepared once below.
-        let mut select_stmt = source.conn.prepare(query)?;
+        let mut select_stmt = source.conn.prepare(&query)?;
 
         let mut offset = 0;
         let mut count = 0u32;
@@ -828,5 +850,53 @@ impl<'a> Transaction<'a> {
     pub fn commit(self) -> Result<()> {
         self.tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    fn database_with(conn: Connection) -> Database {
+        Database {
+            conn,
+            path: PathBuf::from(":memory:"),
+        }
+    }
+
+    #[test]
+    fn imports_from_a_minimal_cask_schema() {
+        let source_conn = Connection::open_in_memory().unwrap();
+        source_conn
+            .execute_batch(
+                "CREATE TABLE casks (token TEXT PRIMARY KEY, version TEXT NOT NULL);
+                 INSERT INTO casks (token, version) VALUES ('legacy', '1.2.3');",
+            )
+            .unwrap();
+        let source = database_with(source_conn);
+
+        let mut db = Database::open_memory().unwrap();
+        assert_eq!(db.import_casks_from(&source).unwrap(), 1);
+
+        let cask = db.get_cask("legacy").unwrap().unwrap();
+        assert_eq!(cask.version, "1.2.3");
+        assert_eq!(cask.tap, "");
+        assert_eq!(cask.artifact_type, None);
+        assert_eq!(cask.json_hash, None);
+        assert!(!cask.deprecated);
+        assert!(!cask.disabled);
+    }
+
+    #[test]
+    fn rejects_a_cask_schema_without_required_columns() {
+        let source_conn = Connection::open_in_memory().unwrap();
+        source_conn
+            .execute_batch("CREATE TABLE casks (token TEXT PRIMARY KEY);")
+            .unwrap();
+        let source = database_with(source_conn);
+
+        let mut db = Database::open_memory().unwrap();
+        let err = db.import_casks_from(&source).unwrap_err();
+        assert!(err.to_string().contains("required column 'version'"));
     }
 }

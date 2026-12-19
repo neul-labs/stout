@@ -536,40 +536,37 @@ fn resolve_cask_variable_inner(
                                 changed = true;
                             }
                         }
-                        // Resolve #{other_var} where other_var is a cask-local variable
+                        // Resolve #{other_var} where other_var is a cask-local variable.
+                        // Only scan the value being expanded: scanning every
+                        // line in the file would recurse into unrelated
+                        // variables (and report false cycles for valid chains
+                        // such as a -> b -> c).
                         let mut new_result = result.clone();
-                        for l in content.lines() {
-                            let t = l.trim();
-                            if t.contains("#{") && t.contains('}') {
-                                // Extract inner variable names
-                                let mut rest = t;
-                                while let Some(start) = rest.find("#{") {
-                                    if let Some(end) = rest[start..].find('}') {
-                                        let inner_var = &rest[start + 2..start + end];
-                                        // Avoid self-reference and known prefixes
-                                        if inner_var != var
-                                            && !["HOMEBREW_PREFIX", "appdir", "staged_path"]
-                                                .contains(&inner_var)
-                                        {
-                                            if let Some(inner_val) = resolve_cask_variable_inner(
-                                                content,
-                                                inner_var,
-                                                visiting,
-                                                depth + 1,
-                                            )? {
-                                                let ph = format!("#{{{}}}", inner_var);
-                                                if new_result.contains(&ph) {
-                                                    new_result =
-                                                        new_result.replace(&ph, &inner_val);
-                                                    changed = true;
-                                                }
-                                            }
+                        let mut rest = result.as_str();
+                        while let Some(start) = rest.find("#{") {
+                            if let Some(end) = rest[start..].find('}') {
+                                let inner_var = &rest[start + 2..start + end];
+                                // Avoid self-reference and known prefixes
+                                if inner_var != var
+                                    && !["HOMEBREW_PREFIX", "appdir", "staged_path"]
+                                        .contains(&inner_var)
+                                {
+                                    if let Some(inner_val) = resolve_cask_variable_inner(
+                                        content,
+                                        inner_var,
+                                        visiting,
+                                        depth + 1,
+                                    )? {
+                                        let ph = format!("#{{{}}}", inner_var);
+                                        if new_result.contains(&ph) {
+                                            new_result = new_result.replace(&ph, &inner_val);
+                                            changed = true;
                                         }
-                                        rest = &rest[start + end + 1..];
-                                    } else {
-                                        break;
                                     }
                                 }
+                                rest = &rest[start + end + 1..];
+                            } else {
+                                break;
                             }
                         }
                         result = new_result;
@@ -799,6 +796,30 @@ end
             cask.url.as_deref(),
             Some("https://example.com/plain-2.0.dmg")
         );
+    }
+
+    #[test]
+    fn test_resolve_cask_variable_chain() {
+        // a -> b -> c must resolve without a false cycle: only the value of
+        // each variable is scanned, not every line in the file.
+        let content = r##"
+a = "#{b}"
+b = "#{c}"
+c = "#{HOMEBREW_PREFIX}/thing"
+"##;
+        assert_eq!(
+            resolve_cask_variable(content, "a").unwrap(),
+            Some("$HOMEBREW_PREFIX/thing".to_string())
+        );
+    }
+
+    #[test]
+    fn test_resolve_cask_variable_detects_real_cycle() {
+        let content = r##"
+a = "#{b}"
+b = "#{a}"
+"##;
+        assert!(resolve_cask_variable(content, "a").is_err());
     }
 
     #[test]
