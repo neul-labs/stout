@@ -9,7 +9,7 @@ use reqwest::{Client, Url};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, RwLock as StdRwLock};
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{RwLock, Semaphore};
@@ -131,12 +131,35 @@ pub struct DownloadClient {
     allow_unverified: bool,
 }
 
-/// Parse a `file://` URL into a local path.
+/// Roots beneath which `file://` downloads are permitted.
+///
+/// `file://` is only produced for offline mirror bundles, so without a
+/// registered root an attacker-controlled tap could point a metadata URL at any
+/// file the user can read and have stout copy it into a shared cache.
+static LOCAL_SOURCE_ROOTS: LazyLock<StdRwLock<Vec<PathBuf>>> =
+    LazyLock::new(|| StdRwLock::new(Vec::new()));
+
+/// Permit `file://` downloads from files beneath `root`.
+///
+/// Roots accumulate because several bundles (and tests) can be active in one
+/// process. Registering a root does not grant access to anything outside it.
+pub fn allow_local_source_root(root: impl Into<PathBuf>) {
+    let root = root.into();
+    let root = root.canonicalize().unwrap_or(root);
+    let mut roots = LOCAL_SOURCE_ROOTS
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !roots.contains(&root) {
+        roots.push(root);
+    }
+}
+
+/// Parse a `file://` URL into a local path, without checking confinement.
 ///
 /// Accepts `file:///abs/path`, `file://localhost/abs/path`, and the
 /// percent-encoded form produced by `Url::from_file_path`. Returns `None` for
 /// every other scheme, which keeps the HTTP path untouched.
-fn local_path(url: &str) -> Option<PathBuf> {
+fn file_url_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     // A literal `%` in the path would fail to decode; fall back to the raw
@@ -145,6 +168,41 @@ fn local_path(url: &str) -> Option<PathBuf> {
         .map(|c| c.into_owned())
         .unwrap_or_else(|_| rest.to_string());
     Some(PathBuf::from(decoded))
+}
+
+/// Resolve a `file://` source to a canonical path, confined to a registered
+/// offline-mirror root.
+///
+/// `Ok(None)` means the URL is not a `file://` URL. A `file://` URL with no
+/// registered root, a relative path, or a target that escapes every root is an
+/// error: silently ignoring it would let a hostile source bypass the offline
+/// mode that is the only thing `file://` exists to serve.
+fn resolve_local_source(url: &str) -> Result<Option<PathBuf>> {
+    let Some(path) = file_url_path(url) else {
+        return Ok(None);
+    };
+    if !path.is_absolute() {
+        return Err(Error::DownloadFailed(format!(
+            "refusing relative file:// source: {url}"
+        )));
+    }
+
+    let canonical = path.canonicalize().map_err(Error::Io)?;
+    let roots = LOCAL_SOURCE_ROOTS
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err(Error::DownloadFailed(format!(
+            "refusing file:// source outside an allowed offline-mirror root: {}",
+            path.display()
+        )));
+    }
+    Ok(Some(canonical))
+}
+
+/// Whether `url` names a local file rather than a network resource.
+fn is_local_url(url: &str) -> bool {
+    file_url_path(url).is_some()
 }
 
 impl DownloadClient {
@@ -287,26 +345,40 @@ impl DownloadClient {
             });
         }
 
+        // The cache key is derived from the expected digest when one is known,
+        // and from the URL otherwise, so an artifact cached for one source is
+        // never mistaken for the same name/version from another source.
+        let source_key = if expected_sha256.is_empty() {
+            url
+        } else {
+            expected_sha256
+        };
+
         // Check cache first
-        if let Some(path) = self.cache.get_bottle(name, version, platform, revision)? {
+        if let Some(path) = self
+            .cache
+            .get_bottle(name, version, platform, revision, source_key)?
+        {
             // When no checksum is available (e.g. tap formulas without an
-            // indexed sha256) we cannot verify the cached file. Do not trust
-            // it silently — warn, then use it rather than refetching.
+            // indexed sha256) a cached file cannot be authenticated. Never
+            // trust it: discard and re-download. `allow_unverified` is the
+            // caller's explicit opt-out of verification for the download, not
+            // permission to reuse an unauthenticated cache entry.
             if expected_sha256.is_empty() {
                 warn!(
-                    "Using cached bottle for {} without checksum verification (no expected sha256)",
+                    "Discarding cached bottle for {} without checksum verification (no expected sha256)",
                     name
                 );
-                return Ok(path);
-            }
-            // Verify cached file
-            if crate::verify::verify_sha256(&path, expected_sha256).is_ok() {
+                self.cache
+                    .remove_bottle(name, version, platform, revision, source_key)?;
+            } else if crate::verify::verify_sha256(&path, expected_sha256).is_ok() {
                 debug!("Using cached bottle for {}", name);
                 return Ok(path);
+            } else {
+                // Cache corrupted, remove it
+                self.cache
+                    .remove_bottle(name, version, platform, revision, source_key)?;
             }
-            // Cache corrupted, remove it
-            self.cache
-                .remove_bottle(name, version, platform, revision)?;
         }
 
         // Use the shared download stack for streaming/retry/verification.
@@ -318,7 +390,9 @@ impl DownloadClient {
             None => None,
         };
         let mut refreshed = false;
-        let dest = self.cache.bottle_path(name, version, platform, revision)?;
+        let dest = self
+            .cache
+            .bottle_path(name, version, platform, revision, source_key)?;
         let label = format!("{name}-{version}");
         let downloader = FileDownloader::from_client(self.client.clone());
 
@@ -469,9 +543,12 @@ impl FileDownloader {
     /// Download `req.url` to `req.dest`, retrying transient failures.
     pub async fn download(&self, req: FileDownload<'_>) -> Result<PathBuf> {
         // A `file://` copy fails or succeeds deterministically, so retrying
-        // would only add delay before the same error is reported.
-        if local_path(req.url).is_some() {
-            return self.download_once(&req).await;
+        // would only add delay before the same error is reported. Resolve the
+        // source here so an unconfined path fails before any work is done.
+        match resolve_local_source(req.url) {
+            Ok(Some(_)) => return self.download_once(&req).await,
+            Ok(None) => {}
+            Err(e) => return Err(e),
         }
 
         let mut last_error: Option<Error> = None;
@@ -513,7 +590,7 @@ impl FileDownloader {
             stout_util::redact_url(req.url)
         );
 
-        if let Some(source) = local_path(req.url) {
+        if let Some(source) = resolve_local_source(req.url)? {
             return self.copy_local(req, &source).await;
         }
 
@@ -721,9 +798,11 @@ impl FileDownloader {
             ),
         }
 
-        // NamedTempFile is 0600; downloaded artifacts should be readable.
+        // NamedTempFile is 0600; network artifacts should be readable. Local
+        // copies keep the private mode: widening a copied file's permissions
+        // is exactly what turns a stray `file://` into an information leak.
         #[cfg(unix)]
-        {
+        if !is_local_url(req.url) {
             use std::os::unix::fs::PermissionsExt;
             tmp.as_file()
                 .set_permissions(std::fs::Permissions::from_mode(0o644))
@@ -804,7 +883,7 @@ mod tests {
         let data = b"test bottle content";
         let _hash = sha256_bytes(data);
         let path = cache
-            .bottle_path("test", "1.0.0", "x86_64_linux", 0)
+            .bottle_path("test", "1.0.0", "x86_64_linux", 0, "src")
             .unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, data).unwrap();
@@ -814,7 +893,7 @@ mod tests {
         // Should find it in cache
         assert!(client
             .cache()
-            .has_bottle("test", "1.0.0", "x86_64_linux", 0));
+            .has_bottle("test", "1.0.0", "x86_64_linux", 0, "src"));
     }
 
     // ========================================================================

@@ -11,6 +11,8 @@ use axum::{
     routing::get,
     Router,
 };
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -18,12 +20,19 @@ use std::time::Duration;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::services::ServeDir;
 use tower_http::timeout::TimeoutLayer;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Upper bound for generating a response. Bodies are streamed afterwards, so
 /// this does not cut off large bottle transfers; it stops a slow or stalled
 /// request from pinning a handler task indefinitely.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Deadline for a client to finish sending its HTTP/1 request headers.
+///
+/// Without this a slowloris client holds a connection and file descriptor
+/// forever by trickling header bytes. `axum::serve` does not expose hyper's
+/// header-read timeout, so `serve_mirror` drives connections directly.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Static serving is read-only, so no request should carry a meaningful body.
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
@@ -168,10 +177,60 @@ pub async fn serve_mirror(config: ServeConfig) -> Result<()> {
         .await
         .map_err(|e| Error::Server(format!("Failed to bind: {}", e)))?;
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| Error::Server(format!("Server error: {}", e)))?;
+    // Drive hyper directly rather than via `axum::serve` so a client that never
+    // finishes its request headers is disconnected. Each connection gets its
+    // own builder; the config is cheap and this avoids sharing/moving it.
+    let mut connections = tokio::task::JoinSet::new();
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                info!("Shutdown requested; draining in-flight requests");
+                break;
+            }
+            accepted = listener.accept() => {
+                let (stream, _peer) = accepted
+                    .map_err(|e| Error::Server(format!("Accept failed: {}", e)))?;
+                let service = TowerToHyperService::new(app.clone());
+                connections.spawn(async move {
+                    let mut builder = hyper_util::server::conn::auto::Builder::new(
+                        TokioExecutor::new(),
+                    )
+                    .http1_only();
+                    builder
+                        .http1()
+                        .header_read_timeout(HEADER_READ_TIMEOUT)
+                        .timer(TokioTimer::new());
+                    if let Err(e) = builder
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                    {
+                        debug!("Connection closed: {}", e);
+                    }
+                });
+            }
+        }
+    }
+
+    // Give in-flight responses a bounded drain window, then abort stragglers so
+    // a slow client cannot keep the process alive after Ctrl+C.
+    let drain = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(drain);
+    loop {
+        tokio::select! {
+            _ = &mut drain => {
+                connections.abort_all();
+                break;
+            }
+            joined = connections.join_next() => {
+                if joined.is_none() {
+                    break;
+                }
+            }
+        }
+    }
 
     Ok(())
 }

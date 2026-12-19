@@ -14,9 +14,16 @@ use stout_state::{Config, InstalledPackages, Paths};
 
 #[derive(ClapArgs)]
 pub struct Args {
-    /// Automatically fix issues that can be repaired
+    /// Apply local, unprivileged repairs. Network installs/reinstalls and
+    /// ownership changes via sudo additionally require --yes.
     #[arg(long)]
     pub fix: bool,
+
+    /// Consent to the privileged/network parts of --fix: downloading packages,
+    /// reinstalling kegs, and running `sudo chown`. Without it those steps are
+    /// reported but not performed, so --fix stays safe in a pipeline.
+    #[arg(long)]
+    pub yes: bool,
 }
 
 /// Results from fixing upgrade-related issues
@@ -38,14 +45,15 @@ pub struct UpgradeFixResults {
 /// If packages is empty, checks/fixes all packages in Cellar (used by doctor).
 /// If packages is non-empty, checks/fixes only those packages (used by upgrade).
 /// If should_fix is false, only scans and counts issues without modifying files.
-/// If should_fix is true, applies fixes and reinstalls packages with unfixable signatures.
+/// If should_fix is true, applies local repairs. Packages with unfixable
+/// signatures are reinstalled only when allow_network is also true.
 pub async fn fix_upgrade_issues(
     packages: Vec<String>,
     paths: &Paths,
     should_fix: bool,
 ) -> Result<UpgradeFixResults> {
     let cellar_packages = scan_cellar(&paths.cellar)?;
-    fix_upgrade_issues_with_cellar(packages, &cellar_packages, paths, should_fix).await
+    fix_upgrade_issues_with_cellar(packages, &cellar_packages, paths, should_fix, should_fix).await
 }
 
 /// [`fix_upgrade_issues`] with a pre-scanned Cellar, so callers that already
@@ -55,6 +63,8 @@ pub async fn fix_upgrade_issues_with_cellar(
     cellar_packages: &[CellarPackage],
     paths: &Paths,
     should_fix: bool,
+    // Only consulted by the macOS signature-reinstall path.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] allow_network: bool,
 ) -> Result<UpgradeFixResults> {
     use rayon::prelude::*;
 
@@ -148,7 +158,7 @@ pub async fn fix_upgrade_issues_with_cellar(
         }
 
         // Reinstall packages that still have broken signatures (only when fixing)
-        if should_fix && !packages_to_reinstall.is_empty() {
+        if should_fix && allow_network && !packages_to_reinstall.is_empty() {
             let reinstall_args = crate::cli::reinstall::Args {
                 formulas: packages_to_reinstall.clone(),
                 build_from_source: false,
@@ -237,8 +247,9 @@ fn check_and_fix_signatures(pkg_path: &std::path::Path) -> (usize, Vec<std::path
 /// Restore ownership of root-owned managed paths to the invoking user.
 /// Returns `(fixed, failed)`.
 ///
-/// When running as root (e.g. `sudo stout doctor --fix`) this chowns directly;
-/// otherwise it invokes `sudo chown` (prompting for a password if needed).
+/// When running as root (e.g. `sudo stout doctor --fix --yes`) this chowns
+/// directly; otherwise it invokes `sudo chown` (prompting for a password if
+/// needed). Only reached when the caller consented via `--yes`.
 #[cfg(unix)]
 fn fix_ownership(
     root_owned: &[std::path::PathBuf],
@@ -494,7 +505,7 @@ pub async fn run(args: Args) -> Result<()> {
         let root_owned = paths.root_owned_paths();
         if root_owned.is_empty() {
             crate::outln!("{}", style("✓").green());
-        } else if args.fix {
+        } else if args.fix && args.yes {
             let (fixed, failed) = fix_ownership(&root_owned);
             for path in &fixed {
                 crate::outln!(
@@ -512,6 +523,17 @@ pub async fn run(args: Args) -> Result<()> {
                 );
                 issues += 1;
             }
+        } else if args.fix {
+            // `--fix` alone must not escalate privileges in a pipeline.
+            crate::outln!("{} ({} root-owned)", style("!").yellow(), root_owned.len());
+            for path in &root_owned {
+                crate::outln!("    {}", style(path.display().to_string()).dim());
+            }
+            crate::outln!(
+                "    {}",
+                style("Re-run with 'stout doctor --fix --yes' to restore ownership via sudo").dim()
+            );
+            issues += 1;
         } else {
             crate::outln!("{} ({} root-owned)", style("!").yellow(), root_owned.len());
             for path in &root_owned {
@@ -519,7 +541,7 @@ pub async fn run(args: Args) -> Result<()> {
             }
             crate::outln!(
                 "    {}",
-                style("Run 'stout doctor --fix' to restore ownership").dim()
+                style("Run 'stout doctor --fix --yes' to restore ownership").dim()
             );
             issues += 1;
         }
@@ -690,7 +712,15 @@ pub async fn run(args: Args) -> Result<()> {
             crate::outln!();
             // Use fix_upgrade_issues_with_cellar with should_fix flag to control
             // behavior, reusing the Cellar scan done above.
-            match fix_upgrade_issues_with_cellar(vec![], cellar_packages, &paths, args.fix).await {
+            match fix_upgrade_issues_with_cellar(
+                vec![],
+                cellar_packages,
+                &paths,
+                args.fix,
+                args.fix && args.yes,
+            )
+            .await
+            {
                 Ok(results) => {
                     for failure in &results.scan_failures {
                         crate::outln!("    {} {}", style("✗").red(), failure);
@@ -874,12 +904,23 @@ pub async fn run(args: Args) -> Result<()> {
                         for pkg in &to_install {
                             crate::outln!("      {} {}", style("•").dim(), pkg);
                         }
-                        let install_args = crate::cli::install::Args {
-                            formulas: to_install.clone(),
-                            ..Default::default()
-                        };
-                        if let Err(e) = crate::cli::install::run(install_args).await {
-                            crate::outln!("    {} Install failed: {}", style("✗").red(), e);
+                        // Downloading and installing is a network action; do not
+                        // let a non-interactive `--fix` fetch packages silently.
+                        if args.yes {
+                            let install_args = crate::cli::install::Args {
+                                formulas: to_install.clone(),
+                                ..Default::default()
+                            };
+                            if let Err(e) = crate::cli::install::run(install_args).await {
+                                crate::outln!("    {} Install failed: {}", style("✗").red(), e);
+                                issues += 1;
+                            }
+                        } else {
+                            crate::outln!(
+                                "    {}",
+                                style("Re-run with 'stout doctor --fix --yes' to install them")
+                                    .dim()
+                            );
                             issues += 1;
                         }
                     }
@@ -948,7 +989,7 @@ pub async fn run(args: Args) -> Result<()> {
                     }
                     crate::outln!(
                         "    {}",
-                        style("Run 'stout doctor --fix' to install missing dependencies, or 'stout upgrade <package>' if the dependency soname changed").dim()
+                        style("Run 'stout doctor --fix --yes' to install missing dependencies, or 'stout upgrade <package>' if the dependency soname changed").dim()
                     );
                     issues += 1;
                 }
@@ -1348,7 +1389,7 @@ mod scan_tests {
             receipt: None,
         }];
 
-        let results = fix_upgrade_issues_with_cellar(vec![], &packages, &paths, false)
+        let results = fix_upgrade_issues_with_cellar(vec![], &packages, &paths, false, false)
             .await
             .unwrap();
 
