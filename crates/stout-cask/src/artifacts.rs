@@ -68,12 +68,7 @@ pub(crate) fn derive_installed_artifacts(
             }
             "binary" => {
                 if let Some(name) = name {
-                    record(
-                        &mut out,
-                        "binary",
-                        source,
-                        destinations.bin_dir.join(name),
-                    );
+                    record(&mut out, "binary", source, destinations.bin_dir.join(name));
                 }
             }
             "font" => {
@@ -190,7 +185,9 @@ pub(crate) fn expand_vars(s: &str, prefix: &Path, appdir: &Path) -> String {
     out
 }
 
-pub(crate) fn extract_target_from_stanza(stanza: &Option<Vec<serde_json::Value>>) -> Option<String> {
+pub(crate) fn extract_target_from_stanza(
+    stanza: &Option<Vec<serde_json::Value>>,
+) -> Option<String> {
     let vals = stanza.as_ref()?;
     for v in vals {
         if let Some(obj) = v.as_object() {

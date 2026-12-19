@@ -417,10 +417,7 @@ fn create_dirs_under(base: &Path, rel: &Path) -> Result<(), ExtractError> {
 /// Used by callers that are about to create a path (or remove beneath it) and
 /// must not follow a symlink planted in the directory hierarchy. Missing
 /// components are fine: the caller is about to create them.
-pub fn reject_symlinked_ancestor(
-    base: &Path,
-    components: &[&str],
-) -> Result<(), ExtractError> {
+pub fn reject_symlinked_ancestor(base: &Path, components: &[&str]) -> Result<(), ExtractError> {
     let mut current = base.to_path_buf();
     for component in components {
         current.push(component);

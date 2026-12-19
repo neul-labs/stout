@@ -110,7 +110,6 @@ fn confine_dest(dest: &Path, allowed: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-
 /// Synchronous version for use with spawn_blocking.
 ///
 /// Returns the primary installed path together with every artifact path that

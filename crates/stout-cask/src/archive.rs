@@ -110,7 +110,10 @@ fn run_extract_tool(
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn find_file_by_extension(dir: &Path, ext: &str) -> Result<Option<PathBuf>> {
     let suffix = format!(".{}", ext);
-    for entry in walkdir::WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+    for entry in walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -127,7 +130,10 @@ pub(crate) fn find_file_by_extension(dir: &Path, ext: &str) -> Result<Option<Pat
 /// Recursively find the first regular file named exactly `name`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn find_file_recursive(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
-    for entry in walkdir::WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+    for entry in walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if entry.file_type().is_file() && entry.file_name().to_string_lossy() == name {
             return Ok(Some(entry.path().to_path_buf()));
         }
@@ -142,7 +148,10 @@ pub(crate) fn find_file_recursive(dir: &Path, name: &str) -> Result<Option<PathB
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn find_executable(dir: &Path, preferred_name: &str) -> Result<Option<PathBuf>> {
     let mut fallback = None;
-    for entry in walkdir::WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+    for entry in walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if !entry.file_type().is_file() || !is_executable(entry.path()) {
             continue;
         }
