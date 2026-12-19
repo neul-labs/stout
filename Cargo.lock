@@ -2149,6 +2149,7 @@ dependencies = [
  "axum",
  "dirs",
  "humansize",
+ "hyper-util",
  "reqwest",
  "rusqlite",
  "serde",

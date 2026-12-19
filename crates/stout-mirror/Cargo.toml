@@ -30,7 +30,10 @@ tempfile.workspace = true
 # HTTP server for `mirror serve` (optional; enable with the `serve` feature)
 axum = { version = "0.8", optional = true }
 tower-http = { version = "0.7", optional = true, features = ["fs", "compression-gzip", "timeout", "limit"] }
+# Manual connection loop (instead of `axum::serve`) so HTTP/1 header reads get
+# an explicit deadline; axum's serve API does not expose one.
+hyper-util = { version = "0.1", optional = true, features = ["server", "http1", "service", "tokio"] }
 
 [features]
 default = []
-serve = ["dep:axum", "dep:tower-http"]
+serve = ["dep:axum", "dep:tower-http", "dep:hyper-util"]

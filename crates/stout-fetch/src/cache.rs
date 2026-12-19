@@ -1,6 +1,7 @@
 //! Download cache management
 
 use crate::error::{Error, Result};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
@@ -16,6 +17,17 @@ fn validate_name(name: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Short, filesystem-safe tag identifying a download's source or content.
+///
+/// Hashing the source keeps the cache key bounded and safe even when the
+/// expected digest or URL comes from an untrusted index. When a checksum is
+/// available it is used as the tag, so identical artifacts from different
+/// sources share an entry while different content never collides.
+fn source_tag(source: &str) -> String {
+    let digest = Sha256::digest(source.as_bytes());
+    hex::encode(&digest[..8])
 }
 
 /// Cache for downloaded bottles
@@ -42,29 +54,42 @@ impl DownloadCache {
 
     /// Get the path for a cached bottle.
     ///
-    /// The key includes the formula `revision` so that a rebuilt bottle with
-    /// the same version but a different revision (different contents) does not
-    /// collide with a previously cached one.
+    /// The key includes the formula `revision` and a tag derived from `source`
+    /// (the expected digest when known, otherwise the URL) so that a rebuilt
+    /// bottle, or a same-name artifact from a different source, cannot collide
+    /// with a previously cached one.
     pub fn bottle_path(
         &self,
         name: &str,
         version: &str,
         platform: &str,
         revision: u32,
+        source: &str,
     ) -> Result<PathBuf> {
         validate_name(name)?;
         validate_name(version)?;
         validate_name(platform)?;
 
         Ok(self.downloads_dir().join(format!(
-            "{}-{}-{}.r{}.tar.gz",
-            name, version, platform, revision
+            "{}-{}-{}.r{}.{}.tar.gz",
+            name,
+            version,
+            platform,
+            revision,
+            source_tag(source)
         )))
     }
 
     /// Check if a bottle is cached
-    pub fn has_bottle(&self, name: &str, version: &str, platform: &str, revision: u32) -> bool {
-        self.bottle_path(name, version, platform, revision)
+    pub fn has_bottle(
+        &self,
+        name: &str,
+        version: &str,
+        platform: &str,
+        revision: u32,
+        source: &str,
+    ) -> bool {
+        self.bottle_path(name, version, platform, revision, source)
             .is_ok_and(|p| p.exists())
     }
 
@@ -75,8 +100,9 @@ impl DownloadCache {
         version: &str,
         platform: &str,
         revision: u32,
+        source: &str,
     ) -> Result<Option<PathBuf>> {
-        let path = self.bottle_path(name, version, platform, revision)?;
+        let path = self.bottle_path(name, version, platform, revision, source)?;
         if path.exists() {
             Ok(Some(path))
         } else {
@@ -91,8 +117,9 @@ impl DownloadCache {
         version: &str,
         platform: &str,
         revision: u32,
+        source: &str,
     ) -> Result<()> {
-        let path = self.bottle_path(name, version, platform, revision)?;
+        let path = self.bottle_path(name, version, platform, revision, source)?;
         if path.exists() {
             std::fs::remove_file(&path)?;
         }

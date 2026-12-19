@@ -329,6 +329,12 @@ fn load_bundle(base_url: &str) -> Result<Option<MirrorBundle>> {
     let manifest: MirrorManifest = serde_json::from_value(value)
         .with_context(|| format!("{} is not a valid bundle manifest", manifest_path.display()))?;
 
+    // The bundle is the only legitimate source of `file://` downloads, so
+    // confine the fetch layer to its root. Without this, a `file://` URL from
+    // any formula/cask metadata could copy an arbitrary readable file into the
+    // cache.
+    stout_fetch::allow_local_source_root(&root);
+
     debug!(
         "Detected mirror bundle at {} ({} formulas, {} casks)",
         root.display(),

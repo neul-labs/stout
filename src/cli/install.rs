@@ -39,6 +39,62 @@ pub(crate) enum CaskBatchEvent<'a> {
     },
 }
 
+/// Rolls back kegs built during a source/HEAD install if a later step fails.
+///
+/// Each recorded keg is unlinked and removed from the Cellar on drop unless
+/// [`KegRollback::commit`] is called once state has been persisted. Without
+/// this, a failed multi-package build leaves earlier packages extracted and
+/// linked but absent from `InstalledPackages`.
+struct KegRollback {
+    kegs: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    armed: bool,
+}
+
+impl KegRollback {
+    fn new() -> Self {
+        Self {
+            kegs: Vec::new(),
+            armed: true,
+        }
+    }
+
+    /// Track a keg as soon as it exists, so a subsequent link failure also
+    /// removes it.
+    fn record(&mut self, install_path: std::path::PathBuf, prefix: &std::path::Path) {
+        self.kegs.push((install_path, prefix.to_path_buf()));
+    }
+
+    /// Keep the recorded kegs. Consumes the guard so it cannot roll back after
+    /// state has been written.
+    fn commit(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for KegRollback {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for (install_path, prefix) in self.kegs.drain(..).rev() {
+            if let Err(e) = stout_install::unlink_package(&install_path, &prefix) {
+                tracing::warn!(
+                    "Failed to unlink {} during rollback: {}",
+                    install_path.display(),
+                    e
+                );
+            }
+            if let Err(e) = std::fs::remove_dir_all(&install_path) {
+                tracing::warn!(
+                    "Failed to remove {} during rollback: {}",
+                    install_path.display(),
+                    e
+                );
+            }
+        }
+    }
+}
+
 /// Install one prepared cask under the standard timeout.
 async fn install_prepared_timed(
     prepared: stout_cask::PreparedCaskInstall,
@@ -1254,6 +1310,7 @@ async fn install_formulas(
         crate::outln!("\n{}...", style("Building from source").cyan());
 
         let mut source_results: Vec<(&InstallStep, &Formula, std::path::PathBuf)> = Vec::new();
+        let mut rollback = KegRollback::new();
         for (step, formula) in &source_installs {
             crate::outln!(
                 "  {} {} {} (from source)",
@@ -1272,8 +1329,23 @@ async fn install_formulas(
             )
             .await?;
 
+            // Track the keg before linking so a link failure removes it too.
+            rollback.record(result.install_path.clone(), &paths.prefix);
             let _link_result = link_package(&result.install_path, &paths.prefix, false)?;
             source_results.push((step, formula, result.install_path));
+        }
+
+        // Write receipts before persisting state: a failure here rolls the
+        // whole phase back instead of leaving untracked kegs behind.
+        for (step, formula, install_path) in &source_results {
+            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
+            super::pipeline::write_install_receipt(
+                install_path,
+                formula,
+                !step.is_dependency,
+                true,
+                runtime_deps,
+            )?;
         }
 
         // One state update for the whole source phase; per-package updates
@@ -1291,15 +1363,10 @@ async fn install_formulas(
         })
         .await?;
 
-        for (step, formula, install_path) in &source_results {
-            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
-            super::pipeline::write_install_receipt(
-                install_path,
-                formula,
-                !step.is_dependency,
-                true,
-                runtime_deps,
-            )?;
+        // State is durable; keep the kegs.
+        rollback.commit();
+
+        for (step, _, _) in &source_results {
             crate::outln!("  {} {} {}", style("✓").green(), step.name, step.version);
         }
     }
@@ -1310,6 +1377,7 @@ async fn install_formulas(
 
         let mut head_results: Vec<(&InstallStep, &Formula, std::path::PathBuf, String, String)> =
             Vec::new();
+        let mut rollback = KegRollback::new();
         for (step, formula) in &head_installs {
             crate::outln!("  {} {} (from HEAD)", style("Building").yellow(), step.name);
 
@@ -1317,6 +1385,8 @@ async fn install_formulas(
                 super::pipeline::build_from_head(&step.name, formula, paths, &build_options)
                     .await?;
 
+            // Track the keg before linking so a link failure removes it too.
+            rollback.record(result.install_path.clone(), &paths.prefix);
             let _link_result = link_package(&result.install_path, &paths.prefix, false)?;
             head_results.push((
                 step,
@@ -1325,6 +1395,18 @@ async fn install_formulas(
                 result.short_sha,
                 result.commit_sha,
             ));
+        }
+
+        // Write receipts before persisting state so a failure rolls back.
+        for (step, formula, install_path, _, _) in &head_results {
+            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
+            super::pipeline::write_install_receipt(
+                install_path,
+                formula,
+                !step.is_dependency,
+                true,
+                runtime_deps,
+            )?;
         }
 
         // One state update for the whole HEAD phase.
@@ -1341,15 +1423,10 @@ async fn install_formulas(
         })
         .await?;
 
-        for (step, formula, install_path, short_sha, _) in &head_results {
-            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
-            super::pipeline::write_install_receipt(
-                install_path,
-                formula,
-                !step.is_dependency,
-                true,
-                runtime_deps,
-            )?;
+        // State is durable; keep the kegs.
+        rollback.commit();
+
+        for (step, _, _, short_sha, _) in &head_results {
             crate::outln!("  {} {} {}", style("✓").green(), step.name, short_sha);
         }
     }

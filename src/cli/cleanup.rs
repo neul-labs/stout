@@ -17,6 +17,15 @@ use crate::cli::util::format_bytes;
 /// Default cleanup age in days (same as Homebrew's HOMEBREW_CLEANUP_MAX_AGE_DAYS)
 const DEFAULT_CLEANUP_DAYS: u64 = 120;
 
+/// Minimum age before an old keg may be scrubbed.
+///
+/// A concurrent install/upgrade extracts and links its new keg before the state
+/// file records it, and cleanup does not share a lock with that phase. During
+/// that window the new keg looks like an "old, unlinked" version. Leave kegs
+/// modified within this grace period alone so cleanup cannot delete a keg that
+/// is still being installed.
+const CLEANUP_KEG_GRACE_SECS: u64 = 60 * 60;
+
 #[derive(ClapArgs)]
 pub struct Args {
     /// Specific formulas/casks to clean up (default: all)
@@ -252,6 +261,20 @@ fn clean_json_cache(paths: &Paths, dry_run: bool) -> Result<(u64, usize)> {
     Ok((total_size, count))
 }
 
+/// Whether `path` was modified less than `grace` ago.
+///
+/// Returns `true` (treat as recent) when the mtime cannot be read or lies in the
+/// future, so an unreadable or clock-skewed keg is never deleted.
+fn is_within_grace(path: &Path, now: std::time::SystemTime, grace: std::time::Duration) -> bool {
+    match std::fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(modified) => now
+            .duration_since(modified)
+            .map(|age| age < grace)
+            .unwrap_or(true),
+        Err(_) => true,
+    }
+}
+
 /// Scrub old versions from Cellar (keep only the current/linked one).
 ///
 /// Safety: an untracked package (no state entry) is only touched when the user
@@ -266,8 +289,26 @@ fn scrub_old_versions(
     formulas: &[String],
     dry_run: bool,
 ) -> Result<(u64, usize)> {
+    scrub_old_versions_with_grace(
+        paths,
+        installed,
+        formulas,
+        dry_run,
+        std::time::Duration::from_secs(CLEANUP_KEG_GRACE_SECS),
+    )
+}
+
+/// [`scrub_old_versions`] with an explicit grace window (tests pass zero).
+fn scrub_old_versions_with_grace(
+    paths: &Paths,
+    installed: &InstalledPackages,
+    formulas: &[String],
+    dry_run: bool,
+    grace: std::time::Duration,
+) -> Result<(u64, usize)> {
     let mut total_size = 0u64;
     let mut count = 0usize;
+    let now = std::time::SystemTime::now();
 
     if !paths.cellar.exists() {
         return Ok((0, 0));
@@ -325,6 +366,13 @@ fn scrub_old_versions(
 
             // Skip current / linked / latest versions
             if keep.iter().any(|k| k == &version) {
+                continue;
+            }
+
+            // A keg modified inside the grace window may belong to an install
+            // that has extracted but not yet linked/recorded it. Skip it (and
+            // fail safe if the mtime cannot be read).
+            if is_within_grace(&version_entry.path(), now, grace) {
                 continue;
             }
 
@@ -550,7 +598,9 @@ mod tests {
         std::fs::create_dir_all(pkg.join("2.0")).unwrap();
 
         let installed = InstalledPackages::default();
-        let (freed, count) = scrub_old_versions(paths, &installed, &[], false).unwrap();
+        let (freed, count) =
+            scrub_old_versions_with_grace(paths, &installed, &[], false, std::time::Duration::ZERO)
+                .unwrap();
 
         assert_eq!(count, 0);
         assert_eq!(freed, 0);
@@ -570,7 +620,9 @@ mod tests {
         installed.add("foo", "2.0", 0, true);
         installed.save(paths).unwrap();
 
-        let (_freed, count) = scrub_old_versions(paths, &installed, &[], false).unwrap();
+        let (_freed, count) =
+            scrub_old_versions_with_grace(paths, &installed, &[], false, std::time::Duration::ZERO)
+                .unwrap();
 
         assert_eq!(count, 1);
         assert!(!pkg.join("1.0").exists());
@@ -595,7 +647,9 @@ mod tests {
         installed.add("foo", "1.0", 0, true);
         installed.save(paths).unwrap();
 
-        let (_freed, count) = scrub_old_versions(paths, &installed, &[], false).unwrap();
+        let (_freed, count) =
+            scrub_old_versions_with_grace(paths, &installed, &[], false, std::time::Duration::ZERO)
+                .unwrap();
 
         assert_eq!(count, 0);
         assert!(pkg.join("1.0").exists());
@@ -613,8 +667,14 @@ mod tests {
         std::fs::create_dir_all(pkg.join("2.0")).unwrap();
 
         let installed = InstalledPackages::default();
-        let (_freed, count) =
-            scrub_old_versions(paths, &installed, &["foo".to_string()], false).unwrap();
+        let (_freed, count) = scrub_old_versions_with_grace(
+            paths,
+            &installed,
+            &["foo".to_string()],
+            false,
+            std::time::Duration::ZERO,
+        )
+        .unwrap();
 
         assert_eq!(count, 1);
         assert!(!pkg.join("1.0").exists());
@@ -634,9 +694,33 @@ mod tests {
         installed.add("foo", "2.0", 0, true);
         installed.save(paths).unwrap();
 
-        let (_freed, count) = scrub_old_versions(paths, &installed, &[], true).unwrap();
+        let (_freed, count) =
+            scrub_old_versions_with_grace(paths, &installed, &[], true, std::time::Duration::ZERO)
+                .unwrap();
 
         assert_eq!(count, 1);
+        assert!(pkg.join("1.0").exists());
+        assert!(pkg.join("2.0").exists());
+    }
+
+    /// A keg extracted by a concurrent install/upgrade but not yet linked or
+    /// recorded must not be scrubbed.
+    #[test]
+    fn cleanup_skips_recently_modified_keg() {
+        let tp = temp_paths("grace");
+        let paths = &tp.paths;
+        let pkg = paths.cellar.join("foo");
+        std::fs::create_dir_all(pkg.join("1.0")).unwrap();
+        std::fs::create_dir_all(pkg.join("2.0")).unwrap();
+
+        let mut installed = InstalledPackages::default();
+        installed.add("foo", "2.0", 0, true);
+        installed.save(paths).unwrap();
+
+        // Freshly created kegs are inside any non-zero grace window.
+        let (_freed, count) = scrub_old_versions(paths, &installed, &[], false).unwrap();
+
+        assert_eq!(count, 0);
         assert!(pkg.join("1.0").exists());
         assert!(pkg.join("2.0").exists());
     }

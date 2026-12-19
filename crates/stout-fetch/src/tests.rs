@@ -24,11 +24,12 @@ fn test_cache_bottle_path() {
     let cache = DownloadCache::new(tmp.path());
 
     let path = cache
-        .bottle_path("wget", "1.24.5", "x86_64_linux", 0)
+        .bottle_path("wget", "1.24.5", "x86_64_linux", 0, "src")
         .unwrap();
     assert!(path
         .to_string_lossy()
-        .contains("wget-1.24.5-x86_64_linux.r0.tar.gz"));
+        .contains("wget-1.24.5-x86_64_linux.r0."));
+    assert!(path.to_string_lossy().ends_with(".tar.gz"));
     assert!(path.to_string_lossy().contains("downloads"));
 }
 
@@ -37,7 +38,7 @@ fn test_cache_has_bottle_empty() {
     let tmp = tempdir().unwrap();
     let cache = DownloadCache::new(tmp.path());
 
-    assert!(!cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0));
+    assert!(!cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0, "src"));
 }
 
 #[test]
@@ -47,15 +48,15 @@ fn test_cache_get_bottle() {
 
     let data = b"test bottle content";
     let path = cache
-        .bottle_path("wget", "1.0.0", "x86_64_linux", 0)
+        .bottle_path("wget", "1.0.0", "x86_64_linux", 0, "src")
         .unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, data).unwrap();
 
-    assert!(cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0));
+    assert!(cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0, "src"));
 
     let got = cache
-        .get_bottle("wget", "1.0.0", "x86_64_linux", 0)
+        .get_bottle("wget", "1.0.0", "x86_64_linux", 0, "src")
         .unwrap();
     assert_eq!(got.as_deref(), Some(path.as_path()));
     assert_eq!(std::fs::read(&path).unwrap(), data);
@@ -67,7 +68,7 @@ fn test_cache_get_missing() {
     let cache = DownloadCache::new(tmp.path());
 
     let got = cache
-        .get_bottle("nonexistent", "1.0.0", "x86_64_linux", 0)
+        .get_bottle("nonexistent", "1.0.0", "x86_64_linux", 0, "src")
         .unwrap();
     assert!(got.is_none());
 }
@@ -78,16 +79,16 @@ fn test_cache_remove_bottle() {
     let cache = DownloadCache::new(tmp.path());
 
     let path = cache
-        .bottle_path("wget", "1.0.0", "x86_64_linux", 0)
+        .bottle_path("wget", "1.0.0", "x86_64_linux", 0, "src")
         .unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"test").unwrap();
-    assert!(cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0));
+    assert!(cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0, "src"));
 
     cache
-        .remove_bottle("wget", "1.0.0", "x86_64_linux", 0)
+        .remove_bottle("wget", "1.0.0", "x86_64_linux", 0, "src")
         .unwrap();
-    assert!(!cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0));
+    assert!(!cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0, "src"));
 }
 
 #[test]
@@ -96,7 +97,7 @@ fn test_cache_remove_nonexistent() {
     let cache = DownloadCache::new(tmp.path());
 
     // Should not fail when removing non-existent bottle
-    let result = cache.remove_bottle("nonexistent", "1.0.0", "x86_64_linux", 0);
+    let result = cache.remove_bottle("nonexistent", "1.0.0", "x86_64_linux", 0, "src");
     assert!(result.is_ok());
 }
 
@@ -105,8 +106,8 @@ fn test_cache_revision_separates_entries() {
     let tmp = tempdir().unwrap();
     let cache = DownloadCache::new(tmp.path());
 
-    let r0 = cache.bottle_path("wget", "1.0.0", "linux", 0).unwrap();
-    let r1 = cache.bottle_path("wget", "1.0.0", "linux", 1).unwrap();
+    let r0 = cache.bottle_path("wget", "1.0.0", "linux", 0, "src").unwrap();
+    let r1 = cache.bottle_path("wget", "1.0.0", "linux", 1, "src").unwrap();
 
     // Same version but different revisions must not collide.
     assert_ne!(r0, r1);
@@ -118,9 +119,30 @@ fn test_cache_revision_separates_entries() {
     assert_eq!(std::fs::read(&r1).unwrap(), b"rev1");
 
     // Removing one revision leaves the other intact.
-    cache.remove_bottle("wget", "1.0.0", "linux", 0).unwrap();
+    cache.remove_bottle("wget", "1.0.0", "linux", 0, "src").unwrap();
     assert!(!r0.exists());
     assert!(r1.exists());
+}
+
+#[test]
+fn test_cache_source_separates_entries() {
+    let tmp = tempdir().unwrap();
+    let cache = DownloadCache::new(tmp.path());
+
+    let from_a = cache
+        .bottle_path("wget", "1.0.0", "linux", 0, "sha256:aaaa")
+        .unwrap();
+    let from_b = cache
+        .bottle_path("wget", "1.0.0", "linux", 0, "sha256:bbbb")
+        .unwrap();
+
+    // Same name/version/revision but different content must not collide.
+    assert_ne!(from_a, from_b);
+
+    std::fs::create_dir_all(from_a.parent().unwrap()).unwrap();
+    std::fs::write(&from_a, b"a").unwrap();
+    assert!(cache.has_bottle("wget", "1.0.0", "linux", 0, "sha256:aaaa"));
+    assert!(!cache.has_bottle("wget", "1.0.0", "linux", 0, "sha256:bbbb"));
 }
 
 // ============================================================================
@@ -476,6 +498,7 @@ async fn bottle_download_rejects_missing_checksum() {
 #[tokio::test]
 async fn zero_concurrency_client_still_downloads() {
     let tmp = tempdir().unwrap();
+    crate::allow_local_source_root(tmp.path());
     let source = tmp.path().join("bottle.tar.gz");
     std::fs::write(&source, b"offline bottle").unwrap();
     let digest = sha256_bytes(b"offline bottle");
@@ -511,6 +534,7 @@ async fn zero_concurrency_client_still_downloads() {
 #[tokio::test]
 async fn file_url_copies_and_verifies() {
     let tmp = tempdir().unwrap();
+    crate::allow_local_source_root(tmp.path());
     let source = tmp.path().join("bottle.tar.gz");
     std::fs::write(&source, b"offline bottle").unwrap();
     let digest = sha256_bytes(b"offline bottle");
@@ -538,6 +562,7 @@ async fn file_url_copies_and_verifies() {
 #[tokio::test]
 async fn file_url_rejects_checksum_mismatch() {
     let tmp = tempdir().unwrap();
+    crate::allow_local_source_root(tmp.path());
     let source = tmp.path().join("bottle.tar.gz");
     std::fs::write(&source, b"tampered").unwrap();
     let dest = tmp.path().join("out").join("bottle.tar.gz");
@@ -564,6 +589,7 @@ async fn file_url_rejects_checksum_mismatch() {
 #[tokio::test]
 async fn file_url_reports_missing_source() {
     let tmp = tempdir().unwrap();
+    crate::allow_local_source_root(tmp.path());
     let dest = tmp.path().join("out").join("bottle.tar.gz");
 
     let downloader = crate::client::FileDownloader::new().unwrap();
@@ -587,6 +613,7 @@ async fn file_url_reports_missing_source() {
 #[tokio::test]
 async fn file_url_accepts_percent_encoded_paths() {
     let tmp = tempdir().unwrap();
+    crate::allow_local_source_root(tmp.path());
     let dir = tmp.path().join("with space");
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("bottle.tar.gz");
@@ -615,6 +642,7 @@ async fn file_url_accepts_percent_encoded_paths() {
 #[tokio::test]
 async fn file_url_enforces_max_bytes() {
     let tmp = tempdir().unwrap();
+    crate::allow_local_source_root(tmp.path());
     let source = tmp.path().join("big.bin");
     std::fs::write(&source, vec![0u8; 32]).unwrap();
     let dest = tmp.path().join("out").join("big.bin");
@@ -635,4 +663,87 @@ async fn file_url_enforces_max_bytes() {
         .unwrap_err();
 
     assert!(matches!(err, Error::DownloadFailed(_)));
+}
+
+#[tokio::test]
+async fn file_url_outside_allowed_root_is_refused() {
+    let allowed = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    crate::allow_local_source_root(allowed.path());
+
+    let source = other.path().join("secret");
+    std::fs::write(&source, b"do not copy").unwrap();
+    let dest = allowed.path().join("out").join("secret");
+
+    let downloader = crate::client::FileDownloader::new().unwrap();
+    let err = downloader
+        .download(crate::client::FileDownload {
+            label: "secret",
+            url: &format!("file://{}", source.display()),
+            dest: &dest,
+            expected_sha256: Some("no_check"),
+            max_bytes: 1024,
+            progress: None,
+            bearer_token: None,
+            sync_to_disk: false,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, Error::DownloadFailed(ref m) if m.contains("outside")));
+    assert!(!dest.exists(), "an unconfined file must not be copied");
+}
+
+#[tokio::test]
+async fn file_url_relative_path_is_refused() {
+    let tmp = tempdir().unwrap();
+    crate::allow_local_source_root(tmp.path());
+    let dest = tmp.path().join("out").join("secret");
+
+    let downloader = crate::client::FileDownloader::new().unwrap();
+    let err = downloader
+        .download(crate::client::FileDownload {
+            label: "secret",
+            url: "file://relative/secret",
+            dest: &dest,
+            expected_sha256: Some("no_check"),
+            max_bytes: 1024,
+            progress: None,
+            bearer_token: None,
+            sync_to_disk: false,
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, Error::DownloadFailed(ref m) if m.contains("relative")));
+}
+
+#[tokio::test]
+async fn unverified_cache_entry_is_not_trusted() {
+    let tmp = tempdir().unwrap();
+    crate::allow_local_source_root(tmp.path());
+
+    let cache = DownloadCache::new(tmp.path().join("cache"));
+    let source = tmp.path().join("bottle.tar.gz");
+    std::fs::write(&source, b"fresh").unwrap();
+    let url = format!("file://{}", source.display());
+
+    // Plant a stale entry at the URL-keyed cache path.
+    let stale = cache
+        .bottle_path("jq", "1.7", "x86_64_linux", 0, &url)
+        .unwrap();
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::write(&stale, b"stale").unwrap();
+
+    let client = crate::client::DownloadClient::new(cache, 1)
+        .unwrap()
+        .allow_unverified(true);
+    let path = client
+        .download_bottle("jq", "1.7", "x86_64_linux", &url, "", None)
+        .await
+        .unwrap();
+
+    // Without a checksum the cached bytes cannot be authenticated, so the
+    // fresh source must win.
+    assert_eq!(std::fs::read(path).unwrap(), b"fresh");
 }

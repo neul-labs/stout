@@ -23,6 +23,13 @@ const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Maximum number of entries accepted from a bottle archive.
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 
+/// Largest file rewritten in memory while relocating placeholders.
+///
+/// Relocation reads the whole file and `replace_bytes` makes a second copy.
+/// A marker planted in an otherwise huge file would otherwise let a bottle
+/// force multi-gigabyte allocations per rayon worker.
+const MAX_RELOCATE_IN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+
 /// The directory a bottle symlink is allowed to resolve within.
 ///
 /// Homebrew bottles legitimately contain symlinks that leave the Cellar but stay
@@ -686,6 +693,16 @@ fn file_contains_marker(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Whether `path` is too large to rewrite in memory during relocation.
+///
+/// Metadata failures are treated as too large (skip) so a file we cannot size
+/// is never read blindly into memory.
+fn too_large_to_relocate(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.len() > MAX_RELOCATE_IN_MEMORY_BYTES)
+        .unwrap_or(true)
+}
+
 /// Relocate a single file, replacing Homebrew placeholders
 fn relocate_file(path: &Path, prefix: &str, cellar: &str) -> Result<bool> {
     let _guard = match WriteGuard::acquire(path) {
@@ -709,6 +726,15 @@ fn relocate_file(path: &Path, prefix: &str, cellar: &str) -> Result<bool> {
             );
             return Ok(false);
         }
+    }
+
+    if too_large_to_relocate(path) {
+        warn!(
+            "Skipping relocation of {}: larger than the {} byte in-memory limit",
+            path.display(),
+            MAX_RELOCATE_IN_MEMORY_BYTES
+        );
+        return Ok(false);
     }
 
     // Read the file
@@ -1143,6 +1169,15 @@ fn relocate_macho_binary(path: &Path, prefix: &str, cellar: &str) -> Result<bool
         }
     }
 
+    if too_large_to_relocate(path) {
+        warn!(
+            "Skipping relocation of {}: larger than the {} byte in-memory limit",
+            path.display(),
+            MAX_RELOCATE_IN_MEMORY_BYTES
+        );
+        return Ok(false);
+    }
+
     // Read file and check for any Homebrew placeholders
     let mut file = match File::open(path) {
         Ok(f) => f,
@@ -1540,6 +1575,22 @@ pub(crate) fn create_dir_all_force(path: &Path, overwrite: bool) -> std::io::Res
 #[cfg(test)]
 mod tool_resolution_tests {
     use super::*;
+
+    #[test]
+    fn oversized_files_are_not_buffered_for_relocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let small = tmp.path().join("small");
+        std::fs::write(&small, b"x").unwrap();
+        assert!(!too_large_to_relocate(&small));
+
+        let large = tmp.path().join("large");
+        let file = File::create(&large).unwrap();
+        file.set_len(MAX_RELOCATE_IN_MEMORY_BYTES + 1).unwrap();
+        assert!(too_large_to_relocate(&large));
+
+        // An unreadable/missing path must fail safe (skip).
+        assert!(too_large_to_relocate(&tmp.path().join("missing")));
+    }
 
     #[test]
     fn trusted_tool_returns_absolute_path_when_found() {

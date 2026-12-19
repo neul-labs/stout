@@ -827,15 +827,77 @@ async fn run_verify(path: PathBuf, packages: Vec<String>) -> Result<()> {
 
     let mut errors = 0;
     let mut verified = 0;
+    let filter = !packages.is_empty();
 
-    // Check manifest
+    // Hash the manifest itself: "verified" should reflect actually reading the
+    // file, not just incrementing a counter.
     crate::outprint!("  Checking manifest.json... ");
-    crate::outln!("{}", style("✓").green());
-    verified += 1;
+    match stout_util::sha256_file(&manifest_path) {
+        Ok(hash) => {
+            crate::outln!("{} {}", style("✓").green(), style(&hash[..16]).dim());
+            verified += 1;
+        }
+        Err(e) => {
+            crate::outln!("{} {}", style("✗").red(), e);
+            errors += 1;
+        }
+    }
 
-    // Check formula bottles
-    for name in packages_to_check {
-        if let Some(info) = manifest.formulas.packages.get(name) {
+    // Verify every file the manifest records a checksum for. This covers the
+    // formula and cask index databases, which were previously never checked.
+    if !filter {
+        for (rel, expected) in &manifest.checksums {
+            if verbose {
+                crate::outprint!("  Checking {rel}... ");
+            }
+            match verify_file_checksum(&path.join(rel), expected) {
+                Ok(()) => {
+                    if verbose {
+                        crate::outln!("{}", style("✓").green());
+                    }
+                    verified += 1;
+                }
+                Err(e) => {
+                    crate::outln!("{} {rel}: {e}", style("✗").red());
+                    errors += 1;
+                }
+            }
+        }
+    }
+
+    // Reject explicitly requested packages that this mirror does not contain.
+    if filter {
+        for name in &packages {
+            if !manifest.formulas.packages.contains_key(name)
+                && !manifest.casks.packages.contains_key(name)
+                && !manifest.linux_apps.packages.contains_key(name)
+            {
+                crate::outln!("{} {name}: not in mirror", style("✗").red());
+                errors += 1;
+            }
+        }
+    }
+
+    // Check formula metadata JSONs and bottles.
+    for name in &packages_to_check {
+        if let Some(info) = manifest.formulas.packages.get(*name) {
+            if verbose {
+                crate::outprint!("  Checking {name} metadata... ");
+            }
+            if path.join(&info.json_path).exists() {
+                if verbose {
+                    crate::outln!("{}", style("✓").green());
+                }
+                verified += 1;
+            } else {
+                crate::outln!(
+                    "{} {name}: missing {}",
+                    style("✗").red(),
+                    info.json_path
+                );
+                errors += 1;
+            }
+
             for (platform, bottle) in &info.bottles {
                 let bottle_path = path.join(&bottle.path);
                 if verbose {
@@ -860,6 +922,97 @@ async fn run_verify(path: PathBuf, packages: Vec<String>) -> Result<()> {
                         crate::outln!("{}", style("✗ missing").red());
                     }
                     errors += 1;
+                }
+            }
+        }
+    }
+
+    // Check cask metadata JSONs and artifacts (DMG/PKG/ZIP). These were
+    // previously skipped entirely, so corrupt cask downloads went unnoticed.
+    let casks_to_check: Vec<&String> = if filter {
+        packages.iter().collect()
+    } else {
+        manifest.casks.packages.keys().collect()
+    };
+    for token in casks_to_check {
+        if let Some(info) = manifest.casks.packages.get(token) {
+            if verbose {
+                crate::outprint!("  Checking {token} metadata... ");
+            }
+            if path.join(&info.json_path).exists() {
+                if verbose {
+                    crate::outln!("{}", style("✓").green());
+                }
+                verified += 1;
+            } else {
+                crate::outln!(
+                    "{} {token}: missing {}",
+                    style("✗").red(),
+                    info.json_path
+                );
+                errors += 1;
+            }
+
+            if let Some(artifact) = &info.artifact {
+                if verbose {
+                    crate::outprint!("  Checking {token} artifact... ");
+                }
+                match verify_file_checksum(&path.join(&artifact.path), &artifact.sha256) {
+                    Ok(()) => {
+                        if verbose {
+                            crate::outln!("{}", style("✓").green());
+                        }
+                        verified += 1;
+                    }
+                    Err(e) => {
+                        crate::outln!("{} {token}: {e}", style("✗").red());
+                        errors += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Check Linux app metadata JSONs and AppImages.
+    let linux_to_check: Vec<&String> = if filter {
+        packages.iter().collect()
+    } else {
+        manifest.linux_apps.packages.keys().collect()
+    };
+    for name in linux_to_check {
+        if let Some(info) = manifest.linux_apps.packages.get(name) {
+            if verbose {
+                crate::outprint!("  Checking {name} metadata... ");
+            }
+            if path.join(&info.json_path).exists() {
+                if verbose {
+                    crate::outln!("{}", style("✓").green());
+                }
+                verified += 1;
+            } else {
+                crate::outln!(
+                    "{} {name}: missing {}",
+                    style("✗").red(),
+                    info.json_path
+                );
+                errors += 1;
+            }
+
+            if let Some(appimage) = &info.appimage {
+                if verbose {
+                    crate::outprint!("  Checking {name} appimage... ");
+                }
+                match verify_file_checksum(&path.join(&appimage.path), &appimage.sha256) {
+                    Ok(()) => {
+                        if verbose {
+                            crate::outln!("{}", style("✓").green());
+                        }
+                        verified += 1;
+                    }
+                    Err(e) => {
+                        crate::outln!("{} {name}: {e}", style("✗").red());
+                        errors += 1;
+                    }
                 }
             }
         }

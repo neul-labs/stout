@@ -60,7 +60,12 @@ impl Default for MirrorConfig {
     }
 }
 
-/// Create a mirror with the specified packages
+/// Create a mirror with the specified packages.
+///
+/// The mirror is built in a sibling staging directory and published with
+/// `manifest.json` last, so a failure (network, checksum, missing data) leaves
+/// any existing mirror untouched. `manifest.json` is the commit point: clients
+/// never observe a new index or bottles paired with a stale manifest.
 pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<MirrorManifest> {
     info!("Creating mirror at {:?}", config.output);
 
@@ -71,15 +76,41 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
         )));
     }
 
+    // Serialize concurrent creations that target the same final directory.
+    // Without this, two `mirror create` (or create + update) runs write the
+    // same manifest/index/bottles and the last writer wins with a mixture.
+    let _creation_lock = stout_state::StateLock::acquire_async(&config.output).await?;
+
+    let staging = staging_dir(&config.output);
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+
+    match create_mirror_staged(&config, db, &staging).await {
+        Ok(manifest) => {
+            if let Err(e) = publish_staging(&staging, &config.output) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+            Ok(manifest)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            Err(e)
+        }
+    }
+}
+
+/// Build a mirror into `staging`; publish it only after this succeeds.
+async fn create_mirror_staged(
+    config: &MirrorConfig,
+    db: &Database,
+    output: &Path,
+) -> Result<MirrorManifest> {
     let mut manifest = MirrorManifest::new();
     manifest.platforms = config.platforms.clone();
 
-    // Serialize concurrent creations that target the same directory. Without
-    // this, two `mirror create` (or create + update) runs write the same
-    // manifest/index/bottles and the last writer wins with a mixture of both.
-    let _creation_lock = stout_state::StateLock::acquire_async(&config.output).await?;
-
-    create_mirror_dirs(&config.output)?;
+    create_mirror_dirs(output)?;
 
     // Per-file fsync inside the loops below dominates wall time on a large
     // mirror. Metadata is written without syncing and each touched directory
@@ -109,12 +140,12 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
 
     // Build a filtered index containing only the requested packages.
     if !packages.is_empty() {
-        let index_path = build_filtered_formula_index(&config.output, db, &packages)?;
+        let index_path = build_filtered_formula_index(output, db, &packages)?;
         manifest.add_checksum("formulas/index.db.zst", &fsutil::sha256_file(&index_path)?);
     }
 
     if !config.casks.is_empty() {
-        let index_path = build_filtered_cask_index(&config.output, db, &config.casks)?;
+        let index_path = build_filtered_cask_index(output, db, &config.casks)?;
         manifest.add_checksum("casks/index.db.zst", &fsutil::sha256_file(&index_path)?);
     }
 
@@ -151,7 +182,7 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
         if let Some(hash) = &unhashed {
             manifest.add_checksum(&json_path, hash);
         }
-        let json_dest = fsutil::safe_join(&config.output, &json_path)?;
+        let json_dest = fsutil::safe_join(output, &json_path)?;
         fsutil::write_atomic_deferred(&json_dest, &json.compressed)?;
         if let Some(parent) = json_dest.parent() {
             deferred_dirs.insert(parent.to_path_buf());
@@ -178,7 +209,7 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
                     package, formula_info.version, platform
                 );
                 let bottle_path = format!("formulas/bottles/{}", filename);
-                let bottle_dest = fsutil::safe_join(&config.output, &bottle_path)?;
+                let bottle_dest = fsutil::safe_join(output, &bottle_path)?;
                 if let Some(parent) = bottle_dest.parent() {
                     deferred_dirs.insert(parent.to_path_buf());
                 }
@@ -218,17 +249,17 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
         if let Some(hash) = &unhashed {
             manifest.add_checksum(&json_path, hash);
         }
-        let json_dest = fsutil::safe_join(&config.output, &json_path)?;
+        let json_dest = fsutil::safe_join(output, &json_path)?;
         fsutil::write_atomic_deferred(&json_dest, &json.compressed)?;
         if let Some(parent) = json_dest.parent() {
             deferred_dirs.insert(parent.to_path_buf());
         }
 
         let cask: Cask = serde_json::from_slice(&json.decompressed)?;
-        let artifact = download_cask_artifact(&source.client, &config.output, &cask).await?;
+        let artifact = download_cask_artifact(&source.client, output, &cask).await?;
         if let Some(a) = &artifact {
             manifest.total_size += a.size;
-            deferred_dirs.insert(config.output.join("casks/artifacts"));
+            deferred_dirs.insert(output.join("casks/artifacts"));
         }
 
         manifest.add_cask(
@@ -242,7 +273,7 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
     }
 
     // Save manifest atomically
-    let manifest_path = config.output.join("manifest.json");
+    let manifest_path = output.join("manifest.json");
     manifest.save(&manifest_path)?;
 
     // One directory fsync per touched directory instead of one per file.
@@ -258,6 +289,94 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
     );
 
     Ok(manifest)
+}
+
+/// Sibling directory used to build a mirror before publishing it.
+///
+/// Kept next to the final output so publishing can use same-filesystem
+/// renames.
+fn staging_dir(output: &Path) -> PathBuf {
+    let parent = output.parent().filter(|p| !p.as_os_str().is_empty());
+    let name = output
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("mirror");
+    let staging_name = format!(".{name}.stout-staging-{}", std::process::id());
+    match parent {
+        Some(parent) => parent.join(staging_name),
+        None => PathBuf::from(staging_name),
+    }
+}
+
+/// Move a completed staging directory into the live output, publishing
+/// `manifest.json` last as the commit point.
+fn publish_staging(staging: &Path, output: &Path) -> Result<()> {
+    let mut manifest_file = None;
+    publish_dir(staging, staging, output, &mut manifest_file)?;
+
+    let manifest_file = manifest_file.ok_or_else(|| {
+        Error::Manifest(format!(
+            "staged mirror at {} is missing manifest.json",
+            staging.display()
+        ))
+    })?;
+
+    let dest = output.join("manifest.json");
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    replace_file(&manifest_file, &dest)?;
+
+    let _ = std::fs::remove_dir_all(staging);
+    Ok(())
+}
+
+/// Recursively move regular files from `dir` into `output`, holding back the
+/// top-level `manifest.json`.
+fn publish_dir(
+    root: &Path,
+    dir: &Path,
+    output: &Path,
+    manifest: &mut Option<PathBuf>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| Error::Manifest("staged path escaped staging root".to_string()))?;
+
+        if rel == Path::new("manifest.json") {
+            *manifest = Some(path);
+            continue;
+        }
+
+        if entry.file_type()?.is_dir() {
+            publish_dir(root, &path, output, manifest)?;
+        } else {
+            let dest = output.join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            replace_file(&path, &dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Rename `src` over `dest`, falling back to an atomic copy when rename cannot
+/// replace an existing destination.
+fn replace_file(src: &Path, dest: &Path) -> Result<()> {
+    match std::fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let bytes = std::fs::read(src)?;
+            fsutil::write_atomic(dest, &bytes)?;
+            std::fs::remove_file(src)?;
+            Ok(())
+        }
+    }
 }
 
 /// Create the mirror directory structure
