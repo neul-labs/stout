@@ -9,14 +9,17 @@ stout is structured as a Rust workspace with multiple crates, each handling a sp
 ```
 stout/
 ├── src/                    # Main CLI binary
-├── crates/
-│   ├── stout-index/       # SQLite index management
-│   ├── stout-resolve/     # Dependency resolution
-│   ├── stout-fetch/       # Download management
-│   ├── stout-install/     # Package installation
-│   └── stout-state/       # Local state management
-└── scripts/
-    └── sync.py            # Index sync script
+└── crates/
+    ├── stout-index/       # SQLite index management
+    ├── stout-resolve/     # Dependency resolution
+    ├── stout-fetch/       # Download management
+    ├── stout-install/     # Package installation
+    ├── stout-state/       # Local state management
+    ├── stout-cask/        # macOS/Linux application (cask) installs
+    ├── stout-bundle/      # Brewfile parsing and snapshots
+    ├── stout-audit/       # Vulnerability database and matching
+    ├── stout-mirror/      # Offline mirror creation (optional HTTP server)
+    └── stout-util/        # Shared hashing/platform/HTTP helpers
 ```
 
 ## System Architecture
@@ -170,7 +173,9 @@ CREATE TABLE bottles (
 
 **Key Components**:
 - `Config`: User configuration (config.toml)
-- `InstalledPackages`: Tracks installed packages (installed.toml)
+- `InstalledPackages`: Tracks installed packages; the Cellar is the source of
+  truth, with `installed.toml` acting as a cache and an overlay for fields
+  receipts cannot express (pinned, HEAD SHA, bottle hash)
 - `Paths`: Standard directory locations
 
 **Files**:
@@ -180,7 +185,7 @@ CREATE TABLE bottles (
 ├── index.db            # Formula index (SQLite)
 ├── manifest.json       # Index metadata
 ├── state/
-│   └── installed.toml  # Installed packages tracking
+│   └── installed.toml  # Cache/overlay; reconciled from Cellar receipts
 └── cache/
     ├── formulas/       # Cached formula JSON
     └── downloads/      # Cached bottles

@@ -4,7 +4,6 @@ use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use reqwest::Client;
-use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 #[derive(ClapArgs)]
@@ -301,6 +300,7 @@ fn extract_version_from_url(url: &str) -> Option<String> {
 }
 
 async fn calculate_sha256(url: &str) -> Result<String> {
+    stout_util::install_crypto_provider();
     let client = Client::builder().user_agent("stout/0.1.0").build()?;
 
     let response = client
@@ -314,12 +314,7 @@ async fn calculate_sha256(url: &str) -> Result<String> {
     }
 
     let bytes = response.bytes().await?;
-
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let hash = hex::encode(hasher.finalize());
-
-    Ok(hash)
+    Ok(stout_util::sha256_bytes(&bytes))
 }
 
 /// Reject names that would escape `--output` or produce an invalid filename.

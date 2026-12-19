@@ -100,7 +100,7 @@ nix-env -iA nixpkgs.stout
 
 Requirements:
 
-- Rust 1.75 or later
+- Rust 1.88 or later
 - Git
 
 ```bash

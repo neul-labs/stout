@@ -1,0 +1,22 @@
+//! Small shared helpers used across the stout crates.
+
+mod hash;
+mod http;
+mod platform;
+
+pub use hash::{json_hash_matches, sha256_bytes, sha256_file};
+pub use http::{read_all_capped, read_capped, Error, MAX_DOWNLOAD_SIZE};
+pub use platform::{detect_platform, macos_codename_for_major};
+
+/// Install the process-wide rustls crypto provider exactly once.
+///
+/// reqwest is built with `rustls-no-provider` so the binary does not pull in
+/// aws-lc-rs (which needs a C toolchain/CMake). Call this before creating a
+/// reqwest client; it is idempotent.
+pub fn install_crypto_provider() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}

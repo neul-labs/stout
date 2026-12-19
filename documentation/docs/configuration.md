@@ -66,10 +66,6 @@ max_signature_age = 604800
 # Custom trusted public keys (in addition to built-in)
 # trusted_keys = ["base64-encoded-public-key"]
 
-[analytics]
-# Enable anonymous usage analytics
-enabled = false
-
 [output]
 # Enable colored output
 color = true
@@ -302,9 +298,6 @@ max_size = "5GB"
 color = false
 progress = false
 verbosity = "quiet"
-
-[analytics]
-enabled = false
 
 [index]
 auto_update = false

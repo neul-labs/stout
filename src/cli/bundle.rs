@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use stout_bundle::{BrewEntry, Brewfile, CaskEntry, TapEntry};
 use stout_cask::{install_cask, CaskInstallOptions, InstalledCasks};
 use stout_index::{Database, IndexSync};
-use stout_state::{Config, InstalledPackages, Paths, Tap, TapManager};
+use stout_state::{InstalledPackages, Paths, Tap, TapManager};
+use super::CliContext;
 
 /// The built-in default tap is always present in [`TapManager`]; exclude it
 /// from dumps so generated Brewfiles only contain user-added taps.
@@ -206,10 +207,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
         brewfile.casks.len()
     );
 
-    let paths = Paths::default();
-    paths.ensure_dirs()?;
-
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load_for_write()?;
 
     // Open database
     let db = Database::open(paths.index_db())

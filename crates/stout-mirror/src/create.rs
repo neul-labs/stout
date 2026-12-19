@@ -475,7 +475,7 @@ async fn download_to(client: &reqwest::Client, url: &str, dest: &Path) -> Result
 }
 
 /// Maximum size of a single file downloaded while building a mirror (2 GiB).
-const MAX_DOWNLOAD_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_DOWNLOAD_SIZE: u64 = stout_util::MAX_DOWNLOAD_SIZE;
 
 /// Reject a download larger than [`MAX_DOWNLOAD_SIZE`].
 fn check_download_size(len: u64) -> Result<()> {
@@ -503,12 +503,12 @@ struct ZstdJson {
 
 /// Verify a JSON document against the source index's `json_hash`.
 ///
-/// The hash covers the compressed `.json.zst` bytes (see `docs/SPEC.md`), not
+/// The hash covers the compressed `.json.zst` bytes (see `documentation/docs/spec.md`), not
 /// the decompressed JSON.
 fn verify_json_hash(name: &str, compressed: &[u8], expected: Option<&str>) -> Result<()> {
     if let Some(expected) = expected {
-        let actual = fsutil::sha256_bytes(compressed);
-        if !actual.eq_ignore_ascii_case(expected) {
+        if !stout_util::json_hash_matches(compressed, expected) {
+            let actual = stout_util::sha256_bytes(compressed);
             return Err(Error::ChecksumMismatch(
                 name.to_string(),
                 expected.to_string(),
@@ -532,6 +532,7 @@ impl SourceIndex {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| stout_index::DEFAULT_INDEX_URL.to_string());
 
+        stout_util::install_crypto_provider();
         let client = reqwest::Client::builder()
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(30))
@@ -654,53 +655,7 @@ impl SourceIndex {
 
 /// Detect the current platform
 pub fn detect_platform() -> String {
-    let arch = if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x86_64"
-    };
-
-    #[cfg(target_os = "macos")]
-    {
-        let codename = detect_macos_codename().unwrap_or(DEFAULT_MACOS_CODENAME);
-        format!("{}_{}", arch, codename)
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        format!("{}_linux", arch)
-    }
-}
-
-/// Fallback codename for an undetectable macOS version (newest known release).
-#[cfg(target_os = "macos")]
-const DEFAULT_MACOS_CODENAME: &str = "tahoe";
-
-/// Map a macOS major version to its Homebrew bottle codename.
-#[cfg(target_os = "macos")]
-fn macos_codename_for_major(major: u32) -> Option<&'static str> {
-    Some(match major {
-        27 => "golden_gate",
-        26 => "tahoe",
-        15 => "sequoia",
-        14 => "sonoma",
-        13 => "ventura",
-        12 => "monterey",
-        11 => "big_sur",
-        _ => return None,
-    })
-}
-
-/// Detect the macOS version codename from `sw_vers`.
-#[cfg(target_os = "macos")]
-fn detect_macos_codename() -> Option<&'static str> {
-    let output = std::process::Command::new("sw_vers")
-        .arg("-productVersion")
-        .output()
-        .ok()?;
-    let version = String::from_utf8_lossy(&output.stdout);
-    let major: u32 = version.trim().split('.').next()?.parse().ok()?;
-    macos_codename_for_major(major)
+    stout_util::detect_platform()
 }
 
 #[cfg(test)]
@@ -759,11 +714,11 @@ mod tests {
     fn json_hash_covers_compressed_bytes() {
         let raw = br#"{"name":"jq"}"#;
         let compressed = zstd::encode_all(raw.as_slice(), 19).unwrap();
-        let expected = fsutil::sha256_bytes(&compressed);
+        let expected = stout_util::sha256_bytes(&compressed);
 
         verify_json_hash("jq", &compressed, Some(&expected)).unwrap();
 
-        let decompressed_hash = fsutil::sha256_bytes(raw);
+        let decompressed_hash = stout_util::sha256_bytes(raw);
         assert!(matches!(
             verify_json_hash("jq", &compressed, Some(&decompressed_hash)),
             Err(Error::ChecksumMismatch(_, _, _))

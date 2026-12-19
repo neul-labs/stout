@@ -10,6 +10,7 @@ keywords = ["offline-mirror", "air-gapped", "package-mirror", "http-server", "en
 categories = ["network-programming", "development-tools"]
 
 [dependencies]
+stout-util.workspace = true
 stout-index.workspace = true
 stout-resolve.workspace = true
 stout-state.workspace = true
@@ -29,6 +30,10 @@ tar.workspace = true
 humansize.workspace = true
 tempfile.workspace = true
 
-# HTTP server for mirror serve
-axum = "0.8"
-tower-http = { version = "0.7", features = ["fs", "compression-gzip"] }
+# HTTP server for `mirror serve` (optional; enable with the `serve` feature)
+axum = { version = "0.8", optional = true }
+tower-http = { version = "0.7", optional = true, features = ["fs", "compression-gzip"] }
+
+[features]
+default = []
+serve = ["dep:axum", "dep:tower-http"]

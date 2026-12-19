@@ -105,17 +105,126 @@ impl<'de> Deserialize<'de> for InstalledPackages {
 }
 
 impl InstalledPackages {
-    /// Load installed packages from file
+    /// Load installed packages from file and reconcile with the Cellar.
+    ///
+    /// The Cellar is the source of truth: kegs present on disk are added or
+    /// updated from their `INSTALL_RECEIPT.json`, and state entries whose keg
+    /// has disappeared are dropped. `installed.toml` is retained only as a
+    /// cache and as the overlay for fields receipts cannot express (pinned
+    /// status, HEAD SHA, bottle hash).
+    ///
+    /// Reconciliation is skipped when the Cellar directory does not exist, so
+    /// tests and fresh prefixes keep the previous behaviour.
     pub fn load(paths: &Paths) -> Result<Self> {
         let file_path = paths.installed_file();
 
-        if file_path.exists() {
+        let mut packages = if file_path.exists() {
             let contents = std::fs::read_to_string(&file_path)?;
-            let packages: InstalledPackages = toml::from_str(&contents)?;
-            Ok(packages)
+            toml::from_str::<InstalledPackages>(&contents)?
         } else {
-            Ok(Self::default())
+            Self::default()
+        };
+
+        packages.reconcile_with_cellar(paths);
+        Ok(packages)
+    }
+
+    /// Merge the on-disk Cellar into this in-memory state.
+    fn reconcile_with_cellar(&mut self, paths: &Paths) {
+        if !paths.cellar.is_dir() {
+            return;
         }
+
+        let cellar = match crate::cellar::scan_cellar(&paths.cellar) {
+            Ok(packages) => packages,
+            Err(err) => {
+                tracing::debug!("skipping Cellar reconciliation: {}", err);
+                return;
+            }
+        };
+
+        let mut seen = std::collections::HashSet::new();
+        for pkg in cellar {
+            seen.insert(pkg.name.clone());
+            let existing = self.packages.get(&pkg.name).cloned();
+            let (version, revision) = crate::version::split_version_revision(&pkg.version);
+
+            let (installed_at, requested, dependencies, installed_by) = match pkg.receipt {
+                Some(receipt) => (
+                    receipt
+                        .install_time
+                        .map(crate::cellar::timestamp_to_iso)
+                        .or_else(|| existing.as_ref().map(|p| p.installed_at.clone()))
+                        .unwrap_or_else(crate::time::now_rfc3339),
+                    receipt.installed_on_request,
+                    if receipt.runtime_dependencies.is_empty() {
+                        existing
+                            .as_ref()
+                            .map(|p| p.dependencies.clone())
+                            .unwrap_or_default()
+                    } else {
+                        receipt
+                            .runtime_dependencies
+                            .into_iter()
+                            .map(|dep| dep.full_name)
+                            .collect()
+                    },
+                    existing
+                        .as_ref()
+                        .map(|p| p.installed_by.clone())
+                        .unwrap_or_else(|| "brew".to_string()),
+                ),
+                None => (
+                    existing
+                        .as_ref()
+                        .map(|p| p.installed_at.clone())
+                        .unwrap_or_else(crate::time::now_rfc3339),
+                    existing.as_ref().map(|p| p.requested).unwrap_or(true),
+                    existing
+                        .as_ref()
+                        .map(|p| p.dependencies.clone())
+                        .unwrap_or_default(),
+                    existing
+                        .as_ref()
+                        .map(|p| p.installed_by.clone())
+                        .unwrap_or_else(|| "brew".to_string()),
+                ),
+            };
+
+            // Preserve overlay fields that receipts do not record.
+            let pinned = existing.as_ref().map(|p| p.pinned).unwrap_or(false);
+            let head_sha = existing.as_ref().and_then(|p| p.head_sha.clone());
+            let is_head = existing.as_ref().map(|p| p.is_head).unwrap_or(false);
+            let bottle_sha256 = existing.as_ref().and_then(|p| p.bottle_sha256.clone());
+
+            // HEAD kegs are named `HEAD-<sha>` (or a plain version); keep the
+            // recorded HEAD version rather than splitting it as a release.
+            let (version, revision) = if is_head && existing.is_some() {
+                let existing = existing.as_ref().expect("checked is_some");
+                (existing.version.clone(), existing.revision)
+            } else {
+                (version, revision)
+            };
+
+            self.packages.insert(
+                pkg.name,
+                InstalledPackage {
+                    version,
+                    revision,
+                    installed_at,
+                    installed_by,
+                    requested,
+                    pinned,
+                    dependencies,
+                    head_sha,
+                    is_head,
+                    bottle_sha256,
+                },
+            );
+        }
+
+        // Drop entries whose keg is gone.
+        self.packages.retain(|name, _| seen.contains(name));
     }
 
     /// Save installed packages to file.

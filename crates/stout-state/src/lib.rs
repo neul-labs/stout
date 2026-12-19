@@ -21,6 +21,7 @@
 //!   sortable RFC 3339 UTC timestamp (use these instead of hand-rolled epoch
 //!   arithmetic).
 
+pub mod cellar;
 mod config;
 mod error;
 mod history;
@@ -36,6 +37,10 @@ mod version;
 #[cfg(test)]
 mod tests;
 
+pub use cellar::{
+    count_cellar_packages, parse_brew_receipt, scan_cellar, scan_cellar_package, timestamp_to_iso,
+    BrewReceipt, BrewRuntimeDep, CellarPackage,
+};
 pub use config::{Config, SyncConfig};
 pub use error::{Error, Result};
 pub use history::{HistoryAction, HistoryEntry, PackageHistory};

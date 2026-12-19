@@ -5,11 +5,11 @@ use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use flate2::read::GzDecoder;
 use humansize::{format_size, BINARY};
-use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use stout_install::create_bottle;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::InstalledPackages;
 use tar::Archive;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -75,7 +75,7 @@ async fn run_create(
     force: bool,
     _all_versions: bool,
 ) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     let installed = InstalledPackages::load(&paths)?;
 
     // Check if package is installed
@@ -195,10 +195,7 @@ async fn run_verify(bottle: PathBuf) -> Result<()> {
     );
 
     // Calculate SHA256
-    let file_bytes = std::fs::read(&bottle)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&file_bytes);
-    let hash = hex::encode(hasher.finalize());
+    let hash = stout_util::sha256_file(&bottle)?;
 
     println!("  SHA256: {}", hash);
 

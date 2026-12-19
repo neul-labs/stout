@@ -12,6 +12,7 @@ use stout_install::cellar::scan_cellar_package;
 use stout_state::{version_string, InstalledPackages, Paths};
 
 use crate::cli::util::format_bytes;
+use super::CliContext;
 
 /// Default cleanup age in days (same as Homebrew's HOMEBREW_CLEANUP_MAX_AGE_DAYS)
 const DEFAULT_CLEANUP_DAYS: u64 = 120;
@@ -40,7 +41,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     let installed = InstalledPackages::load(&paths)?;
     let mut total_freed: u64 = 0;
     let mut items_removed: usize = 0;
@@ -63,13 +64,15 @@ pub async fn run(args: Args) -> Result<()> {
         if max_age_days == 0 || args.scrub {
             // Remove all downloads (--prune=0 or --scrub), including those for
             // installed packages: both flags mean "wipe the cache".
-            let freed = clean_all_downloads(&paths, args.dry_run)?;
+            let downloads_dir = paths.stout_dir.join("downloads");
+            let freed = clean_files(&downloads_dir, None, args.dry_run, true)?;
             total_freed += freed.0;
             items_removed += freed.1;
         } else {
             // Remove old downloads based on age
             if args.dry_run {
-                let (size, count) = preview_old_downloads(&paths, max_age_secs)?;
+                let downloads_dir = paths.stout_dir.join("downloads");
+                let (size, count) = clean_files(&downloads_dir, Some(max_age_secs), true, true)?;
                 total_freed += size;
                 items_removed += count;
             } else {
@@ -91,15 +94,15 @@ pub async fn run(args: Args) -> Result<()> {
         let cask_cache_dir = paths.stout_dir.join("cache").join("casks");
 
         if max_age_days == 0 || args.scrub {
-            let freed = clean_all_cask_artifacts(&cask_cache_dir, args.dry_run)?;
+            let freed = clean_files(&cask_cache_dir, None, args.dry_run, true)?;
             total_freed += freed.0;
             items_removed += freed.1;
         } else if args.dry_run {
-            let (size, count) = preview_old_cask_artifacts(&cask_cache_dir, max_age_secs)?;
+            let (size, count) = clean_files(&cask_cache_dir, Some(max_age_secs), true, true)?;
             total_freed += size;
             items_removed += count;
         } else {
-            let freed = clean_old_cask_artifacts(&cask_cache_dir, max_age_secs)?;
+            let freed = clean_files(&cask_cache_dir, Some(max_age_secs), false, false)?.0;
             if freed > 0 {
                 println!(
                     "  {} Removed stale cask artifacts: {}",
@@ -148,192 +151,75 @@ pub async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-/// Clean all downloaded bottles, including those for installed packages.
-fn clean_all_downloads(paths: &Paths, dry_run: bool) -> Result<(u64, usize)> {
-    let downloads_dir = paths.stout_dir.join("downloads");
-    if !downloads_dir.exists() {
+/// Remove files in a cache directory, optionally limited to entries older than
+/// `max_age_secs`. Returns the total size and number of files selected.
+///
+/// `dry_run` reports what would be removed; `announce` prints per-file lines
+/// (disabled when the caller already prints a summary).
+fn clean_files(
+    dir: &Path,
+    max_age_secs: Option<u64>,
+    dry_run: bool,
+    announce: bool,
+) -> Result<(u64, usize)> {
+    if !dir.exists() {
         return Ok((0, 0));
     }
 
+    let now = std::time::SystemTime::now();
     let mut total_size = 0u64;
     let mut count = 0usize;
 
-    for entry in std::fs::read_dir(&downloads_dir)? {
+    for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_type()?.is_file() {
-            let filename = entry.file_name().to_string_lossy().to_string();
-            let size = entry.metadata()?.len();
-            total_size += size;
-            count += 1;
+        let metadata = entry.metadata()?;
+        if !metadata.is_file() {
+            continue;
+        }
 
-            if dry_run {
-                println!(
+        let age = metadata.modified().ok().and_then(|m| now.duration_since(m).ok());
+        if let Some(max_age) = max_age_secs {
+            let Some(age) = age else { continue };
+            if age.as_secs() <= max_age {
+                continue;
+            }
+        }
+
+        let filename = entry.file_name().to_string_lossy().to_string();
+        let size = metadata.len();
+        total_size += size;
+        count += 1;
+
+        if announce {
+            match age {
+                Some(age) if max_age_secs.is_some() => println!(
+                    "  {} {} ({}, {} days old)",
+                    style("Would remove:").yellow(),
+                    filename,
+                    format_bytes(size),
+                    age.as_secs() / 86400
+                ),
+                _ if dry_run => println!(
                     "  {} {} ({})",
                     style("Would remove:").yellow(),
                     filename,
                     format_bytes(size)
-                );
-            } else {
-                std::fs::remove_file(entry.path())?;
-                println!(
+                ),
+                _ => println!(
                     "  {} Removed {} ({})",
                     style("✓").green(),
                     filename,
                     format_bytes(size)
-                );
+                ),
             }
         }
-    }
 
-    Ok((total_size, count))
-}
-
-/// Preview what old downloads would be removed
-fn preview_old_downloads(paths: &Paths, max_age_secs: u64) -> Result<(u64, usize)> {
-    let downloads_dir = paths.stout_dir.join("downloads");
-    if !downloads_dir.exists() {
-        return Ok((0, 0));
-    }
-
-    let now = std::time::SystemTime::now();
-    let mut total_size = 0u64;
-    let mut count = 0usize;
-
-    for entry in std::fs::read_dir(&downloads_dir)? {
-        let entry = entry?;
-        let metadata = entry.metadata()?;
-
-        if metadata.is_file() {
-            if let Ok(modified) = metadata.modified() {
-                if let Ok(age) = now.duration_since(modified) {
-                    if age.as_secs() > max_age_secs {
-                        let size = metadata.len();
-                        total_size += size;
-                        count += 1;
-                        println!(
-                            "  {} {} ({}, {} days old)",
-                            style("Would remove:").yellow(),
-                            entry.file_name().to_string_lossy(),
-                            format_bytes(size),
-                            age.as_secs() / 86400
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    Ok((total_size, count))
-}
-
-/// Clean all cask artifact downloads, including those for installed casks.
-fn clean_all_cask_artifacts(cache_dir: &Path, dry_run: bool) -> Result<(u64, usize)> {
-    if !cache_dir.exists() {
-        return Ok((0, 0));
-    }
-
-    let mut total_size = 0u64;
-    let mut count = 0usize;
-
-    for entry in std::fs::read_dir(cache_dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-
-        let filename = entry.file_name().to_string_lossy().to_string();
-        let size = entry.metadata()?.len();
-        total_size += size;
-        count += 1;
-
-        if dry_run {
-            println!(
-                "  {} {} ({})",
-                style("Would remove:").yellow(),
-                filename,
-                format_bytes(size)
-            );
-        } else {
+        if !dry_run {
             std::fs::remove_file(entry.path())?;
-            println!(
-                "  {} Removed {} ({})",
-                style("✓").green(),
-                filename,
-                format_bytes(size)
-            );
         }
     }
 
     Ok((total_size, count))
-}
-
-/// Preview what old cask artifacts would be removed
-fn preview_old_cask_artifacts(cache_dir: &Path, max_age_secs: u64) -> Result<(u64, usize)> {
-    if !cache_dir.exists() {
-        return Ok((0, 0));
-    }
-
-    let now = std::time::SystemTime::now();
-    let mut total_size = 0u64;
-    let mut count = 0usize;
-
-    for entry in std::fs::read_dir(cache_dir)? {
-        let entry = entry?;
-        let metadata = entry.metadata()?;
-
-        if !metadata.is_file() {
-            continue;
-        }
-
-        if let Ok(modified) = metadata.modified() {
-            if let Ok(age) = now.duration_since(modified) {
-                if age.as_secs() > max_age_secs {
-                    let size = metadata.len();
-                    total_size += size;
-                    count += 1;
-                    println!(
-                        "  {} {} ({}, {} days old)",
-                        style("Would remove:").yellow(),
-                        entry.file_name().to_string_lossy(),
-                        format_bytes(size),
-                        age.as_secs() / 86400
-                    );
-                }
-            }
-        }
-    }
-
-    Ok((total_size, count))
-}
-
-/// Remove old cask artifacts based on age
-fn clean_old_cask_artifacts(cache_dir: &Path, max_age_secs: u64) -> Result<u64> {
-    if !cache_dir.exists() {
-        return Ok(0);
-    }
-
-    let now = std::time::SystemTime::now();
-    let mut freed = 0u64;
-
-    for entry in std::fs::read_dir(cache_dir)? {
-        let entry = entry?;
-        let metadata = entry.metadata()?;
-
-        if !metadata.is_file() {
-            continue;
-        }
-
-        if let Ok(modified) = metadata.modified() {
-            if let Ok(age) = now.duration_since(modified) {
-                if age.as_secs() > max_age_secs {
-                    freed += metadata.len();
-                    std::fs::remove_file(entry.path())?;
-                }
-            }
-        }
-    }
-
-    Ok(freed)
 }
 
 /// Clean formula/cask JSON cache
@@ -762,7 +648,7 @@ mod tests {
         installed.add("foo", "1.0", 0, true);
         installed.save(paths).unwrap();
 
-        let (freed, count) = clean_all_downloads(paths, false).unwrap();
+        let (freed, count) = clean_files(&downloads, None, false, false).unwrap();
 
         assert_eq!(count, 1);
         assert_eq!(freed, 6);
@@ -785,7 +671,7 @@ mod tests {
         )
         .unwrap();
 
-        let (freed, count) = clean_all_cask_artifacts(&cache_dir, false).unwrap();
+        let (freed, count) = clean_files(&cache_dir, None, false, false).unwrap();
 
         assert_eq!(count, 1);
         assert_eq!(freed, 3);

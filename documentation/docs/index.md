@@ -165,6 +165,6 @@ stout/
 ```
 
 The hand-written design documents in the root `docs/` directory remain the
-source of truth for the [technical specification](https://github.com/neul-labs/stout/blob/main/docs/SPEC.md),
-[architecture](https://github.com/neul-labs/stout/blob/main/docs/ARCHITECTURE.md),
-and [roadmap](https://github.com/neul-labs/stout/blob/main/docs/ROADMAP.md).
+source of truth for the [technical specification](spec.md),
+[architecture](architecture.md),
+and [roadmap](https://github.com/neul-labs/stout/issues).

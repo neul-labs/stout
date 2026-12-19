@@ -10,6 +10,7 @@ mod create;
 mod error;
 mod fsutil;
 mod manifest;
+#[cfg(feature = "serve")]
 mod serve;
 mod verify;
 
@@ -17,4 +18,5 @@ pub use client::{MirrorClient, MirrorClientConfig};
 pub use create::{create_mirror, detect_platform, MirrorConfig};
 pub use error::{Error, Result};
 pub use manifest::{BottleInfo, MirrorManifest, PackageInfo};
+#[cfg(feature = "serve")]
 pub use serve::{serve_mirror, ServeConfig};

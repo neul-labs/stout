@@ -18,7 +18,8 @@ To build a .deb package locally:
 cargo install cargo-deb
 
 # Build the release binary with man pages
-STOUT_GEN_MAN=1 cargo build --release
+cargo build --release
+./target/release/stout man --out man
 
 # Generate shell completions
 mkdir -p target/completions

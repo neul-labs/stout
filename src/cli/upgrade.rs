@@ -12,12 +12,13 @@ use stout_fetch::{BottleSpec, DownloadCache, DownloadClient, ProgressReporter};
 use stout_index::{Database, Formula, IndexSync};
 use stout_install::{
     extract_bottle, link_package, relocate_bottle, remove_package, scan_cellar_package,
-    unlink_package, write_receipt, InstallReceipt, RuntimeDependency,
+    unlink_package,
 };
-use stout_state::{split_version_revision, version_string, Config, InstalledPackages, Paths};
+use stout_state::{split_version_revision, version_string, InstalledPackages};
 use tracing::{debug, warn};
 
 use crate::cli::util::get_remote_head_sha;
+use super::CliContext;
 
 // 5-minute timeout per cask install (covers large app bundles like Handbrake/Raycast)
 const CASK_INSTALL_TIMEOUT_SECS: u64 = 300;
@@ -53,10 +54,7 @@ struct UpgradeCandidate {
 
 pub async fn run(args: Args) -> Result<()> {
     let start = Instant::now();
-    let paths = Paths::default();
-    paths.ensure_dirs()?;
-
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load_for_write()?;
 
     // Sync state with Cellar/Caskroom before upgrading
     // This removes orphaned entries that would otherwise accumulate.
@@ -514,15 +512,14 @@ pub async fn run(args: Args) -> Result<()> {
                             // Accept the fresh formula — proceed below
                             // (version may have changed, use fresh effective version)
                             let fresh_version = version_string(&fresh.version, fresh.revision);
-                            match fresh.bottle_for_platform(&platform) {
-                                Some(bottle) => {
-                                    bottle_specs.push(BottleSpec {
-                                        name: candidate.name.clone(),
-                                        version: fresh_version.clone(),
-                                        platform: platform.clone(),
-                                        url: bottle.url.clone(),
-                                        sha256: bottle.sha256.clone(),
-                                    });
+                            match super::pipeline::bottle_spec(
+                                &fresh,
+                                &candidate.name,
+                                &fresh_version,
+                                &platform,
+                            ) {
+                                Some(spec) => {
+                                    bottle_specs.push(spec);
                                     let mut updated = candidate;
                                     updated.new_version = fresh_version;
                                     formulas_to_upgrade.push((updated, fresh));
@@ -549,15 +546,14 @@ pub async fn run(args: Args) -> Result<()> {
                     }
                 }
 
-                match formula.bottle_for_platform(&platform) {
-                    Some(bottle) => {
-                        bottle_specs.push(BottleSpec {
-                            name: candidate.name.clone(),
-                            version: candidate.new_version.clone(),
-                            platform: platform.clone(),
-                            url: bottle.url.clone(),
-                            sha256: bottle.sha256.clone(),
-                        });
+                match super::pipeline::bottle_spec(
+                    &formula,
+                    &candidate.name,
+                    &candidate.new_version,
+                    &platform,
+                ) {
+                    Some(spec) => {
+                        bottle_specs.push(spec);
                         formulas_to_upgrade.push((candidate, formula));
                     }
                     None => {
@@ -723,27 +719,14 @@ pub async fn run(args: Args) -> Result<()> {
             }
 
             // Write receipt
-            let runtime_deps: Vec<RuntimeDependency> = formula
-                .runtime_deps()
-                .iter()
-                .filter_map(|dep| {
-                    db.get_formula(dep)
-                        .ok()
-                        .flatten()
-                        .map(|info| RuntimeDependency {
-                            full_name: dep.clone(),
-                            version: info.version,
-                            revision: Some(info.revision),
-                        })
-                })
-                .collect();
-
-            let receipt = InstallReceipt::new_bottle(
-                &formula.tap,
+            let runtime_deps = super::pipeline::runtime_dependencies(&db, formula);
+            if let Err(e) = super::pipeline::write_install_receipt(
+                &install_path,
+                formula,
                 candidate.explicitly_requested,
+                false,
                 runtime_deps,
-            );
-            if let Err(e) = write_receipt(&install_path, &receipt) {
+            ) {
                 warn!("Failed to write receipt for {}: {}", candidate.name, e);
             }
 

@@ -4,7 +4,6 @@
 //! generation and mirror consumption agree on what constitutes a safe path.
 
 use crate::error::{Error, Result};
-use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 
 /// Reject a relative path that could escape its root.
@@ -104,26 +103,7 @@ pub fn write_zstd_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Streams the file through a fixed-size buffer so multi-gigabyte bottles never
 /// have to be resident in memory.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    use std::io::Read;
-
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
-/// Calculate the SHA256 hash of a byte slice.
-pub fn sha256_bytes(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
+    stout_util::sha256_file(path).map_err(Error::from)
 }
 
 #[cfg(test)]

@@ -290,7 +290,6 @@ stout implements 35+ commands with full Homebrew CLI compatibility:
 | `stout create <url>` | `brew create` | Create formula from URL |
 | `stout create --cask <url>` | `brew create --cask` | Create cask from URL |
 | `stout test <pkg>` | `brew test` | Test installed packages |
-| `stout analytics on\|off\|status` | `brew analytics` | Manage opt-in analytics |
 
 ### Multi-prefix Support
 
@@ -413,7 +412,7 @@ stout/
 │   ├── aur/               # Arch Linux PKGBUILD
 │   └── nix/               # Nix flake
 ├── completions/           # Shell completions
-└── docs/                  # Documentation
+└── documentation/         # Documentation (mkdocs)
 ```
 
 ## Security
@@ -436,7 +435,7 @@ stout audit
 stout audit --update
 ```
 
-See [Security Model](docs/SECURITY.md) for full details.
+See [Security Model](documentation/docs/security.md) for full details.
 
 ## Enterprise Features
 
@@ -462,19 +461,19 @@ stout lock generate
 stout lock install
 ```
 
-See [Enterprise Guide](docs/ENTERPRISE.md) for deployment options.
+See [Enterprise Guide](documentation/docs/enterprise.md) for deployment options.
 
 ## Documentation
 
-- [Installation Guide](docs/INSTALL.md)
-- [Usage Guide](docs/USAGE.md)
-- [Security Model](docs/SECURITY.md)
-- [Enterprise Guide](docs/ENTERPRISE.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Technical Specification](docs/SPEC.md)
-- [Contributing](docs/CONTRIBUTING.md)
-- [Packaging Guide](docs/PACKAGING.md)
-- [Roadmap](docs/ROADMAP.md)
+- [Installation Guide](documentation/docs/getting-started.md)
+- [Usage Guide](documentation/docs/commands.md)
+- [Security Model](documentation/docs/security.md)
+- [Enterprise Guide](documentation/docs/enterprise.md)
+- [Architecture](documentation/docs/architecture.md)
+- [Technical Specification](documentation/docs/spec.md)
+- [Contributing](CONTRIBUTING.md)
+- [Packaging](packaging/)
+- [Roadmap](https://github.com/neul-labs/stout/issues)
 
 ## Development
 

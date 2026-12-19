@@ -945,25 +945,6 @@ Runs the test block defined in the formula.
 
 ---
 
-### analytics
-
-Manage usage analytics.
-
-```bash
-stout analytics <command>
-```
-
-**Subcommands:**
-
-| Command | Description |
-|---------|-------------|
-| `status` | Show analytics status |
-| `on` | Enable analytics |
-| `off` | Disable analytics |
-| `what` | Show what data is collected |
-
----
-
 ## Global Options
 
 These options work with most commands:
@@ -997,7 +978,7 @@ Every subcommand documented above corresponds to a module under
 | `audit` | `src/cli/audit.rs` (delegates to `stout-audit` crate) |
 | `mirror` | `src/cli/mirror.rs` (delegates to `stout-mirror` crate) |
 | `prefix` | `src/cli/prefix.rs` |
-| `bottle`, `create`, `test`, `analytics` | `src/cli/{bottle,create,test,analytics}.rs` |
+| `bottle`, `create`, `test` | `src/cli/{bottle,create,test}.rs` |
 | `sync`, `import`, `first_run` | `src/cli/{sync,import,first_run}.rs` |
 
 ---
@@ -1031,10 +1012,12 @@ The binary ships its own help text. For scripted documentation or man pages:
 stout install --help
 stout doctor --help
 
-# Generate man pages (requires release build; uses clap_mangen)
+# Generate shell completions
 stout completions bash > completions.bash
+
+# Generate roff man pages (stout.1 plus one page per subcommand)
+stout man --out man
 ```
 
-The build script (`build.rs`) emits shell completions and man pages into the
-target directory during a release build, so the published tarballs already
-contain them under `completions/` and `share/man/`.
+Man pages are rendered from the live CLI definition, so they can never drift
+from the actual flags.

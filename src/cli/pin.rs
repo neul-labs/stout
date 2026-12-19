@@ -3,7 +3,8 @@
 use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::InstalledPackages;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -14,7 +15,7 @@ pub struct Args {
 pub async fn run(args: Args) -> Result<()> {
     if args.formulas.is_empty() {
         // List pinned packages
-        let paths = Paths::default();
+        let CliContext { paths, .. } = CliContext::load()?;
         let installed = InstalledPackages::load(&paths)?;
 
         let pinned: Vec<_> = installed.pinned().collect();
@@ -35,7 +36,7 @@ pub async fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     let mut installed = InstalledPackages::load(&paths)?;
 
     let mut pinned_count = 0;

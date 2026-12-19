@@ -6,7 +6,8 @@ use console::style;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use stout_index::{Database, DependencyType};
-use stout_state::{Config, InstalledPackages, Paths};
+use stout_state::InstalledPackages;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -32,8 +33,7 @@ pub struct WhyJson {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
-    let _config = Config::load(&paths)?;
+    let CliContext { paths, .. } = CliContext::load()?;
 
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;

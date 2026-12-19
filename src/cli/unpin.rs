@@ -3,7 +3,8 @@
 use anyhow::{bail, Result};
 use clap::Args as ClapArgs;
 use console::style;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::InstalledPackages;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -16,7 +17,7 @@ pub async fn run(args: Args) -> Result<()> {
         bail!("No formulas specified. Use 'stout pin' to see pinned packages.");
     }
 
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     let mut installed = InstalledPackages::load(&paths)?;
 
     let mut unpinned_count = 0;

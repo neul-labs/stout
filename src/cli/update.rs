@@ -5,7 +5,7 @@ use clap::Args as ClapArgs;
 use console::style;
 use indicatif::{ProgressBar, ProgressStyle};
 use stout_index::{Database, IndexSync};
-use stout_state::{Config, Paths};
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -19,10 +19,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
-    paths.ensure_dirs()?;
-
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load_for_write()?;
 
     // Signature verification may only be skipped through an explicit,
     // deliberately awkward escape hatch: the operator must both pass

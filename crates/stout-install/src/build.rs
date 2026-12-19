@@ -146,6 +146,7 @@ impl SourceBuilder {
 
         info!("Downloading source from {}", self.config.source_url);
 
+        stout_util::install_crypto_provider();
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(30))
             .timeout(std::time::Duration::from_secs(600))

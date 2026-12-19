@@ -10,6 +10,7 @@ keywords = ["security", "vulnerability", "cve", "audit", "package-security"]
 categories = ["development-tools", "cryptography"]
 
 [dependencies]
+stout-util.workspace = true
 stout-index.workspace = true
 stout-state.workspace = true
 rusqlite.workspace = true

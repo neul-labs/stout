@@ -6,7 +6,8 @@ use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_index::{Database, DependencyType, Dependent};
-use stout_state::{InstalledPackages, Paths};
+use stout_state::InstalledPackages;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -49,7 +50,7 @@ fn build_dep_types(args: &Args) -> Vec<DependencyType> {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
 
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;

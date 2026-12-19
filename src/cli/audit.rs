@@ -4,7 +4,8 @@ use anyhow::{bail, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_audit::{AuditReport, Severity, VulnDatabase, VulnDatabaseConfig};
-use stout_state::{InstalledPackages, Paths};
+use stout_state::InstalledPackages;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -81,7 +82,7 @@ impl std::str::FromStr for SeverityArg {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
 
     // Load installed packages
     let installed = InstalledPackages::load(&paths)?;

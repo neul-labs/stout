@@ -10,6 +10,7 @@ use stout_index::Database;
 use stout_install::cellar::scan_cellar;
 use stout_install::{relocate_bottle, scan_unrelocated_files};
 use stout_state::{Config, InstalledPackages, Paths};
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -233,7 +234,7 @@ fn invoking_user_ids() -> Option<(u32, u32)> {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
 
     println!("\n{}", style("stout doctor").cyan().bold());
     println!("{}\n", style("Checking system health...").dim());

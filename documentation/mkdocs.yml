@@ -61,6 +61,8 @@ nav:
       - Configuration: configuration.md
       - Casks (Applications): casks.md
   - Advanced:
+      - Architecture: architecture.md
+      - Technical Specification: spec.md
       - Security: security.md
       - Enterprise: enterprise.md
       - Offline & Mirroring: mirroring.md

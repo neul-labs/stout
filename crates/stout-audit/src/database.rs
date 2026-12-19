@@ -40,9 +40,7 @@ fn decode_zstd_capped(path: &Path) -> Result<Vec<u8>> {
 /// Compute the hex-encoded SHA-256 of a byte slice.
 #[cfg(test)]
 fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
+    stout_util::sha256_bytes(data)
 }
 
 /// Reject data that is not a SQLite database, so we fail with a clear error
@@ -210,6 +208,7 @@ impl VulnDatabase {
         // Download the compressed database, streaming to a temporary file in the
         // cache directory while hashing it. This avoids buffering the whole
         // (potentially multi-GiB) artifact in memory.
+        stout_util::install_crypto_provider();
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(120))

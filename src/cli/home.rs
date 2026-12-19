@@ -4,9 +4,10 @@ use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use stout_index::{Database, IndexSync};
-use stout_state::{Config, Paths};
+
 #[cfg(target_os = "linux")]
 use tracing::warn;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -15,8 +16,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
-    let config = Config::load(&paths)?;
+    let CliContext { paths, config } = CliContext::load()?;
 
     // If no formula specified, open stout/homebrew homepage
     let url = if let Some(ref name) = args.formula {

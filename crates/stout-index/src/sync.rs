@@ -8,7 +8,6 @@ use crate::schema::meta_keys;
 use crate::signature::{SignatureVerifier, SignedManifest};
 use crate::DEFAULT_INDEX_URL;
 use reqwest::Client;
-use sha2::{Digest, Sha256};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 // Used by the signature tests below (via `use super::*`).
@@ -80,24 +79,8 @@ fn manifest_is_newer_than(manifest: &Manifest, db: &Database) -> Result<bool> {
 
 /// Stream a response body into memory, aborting as soon as `max` bytes have
 /// been exceeded rather than buffering the whole body first.
-pub(crate) async fn read_capped(mut response: reqwest::Response, max: u64) -> Result<Vec<u8>> {
-    if let Some(len) = response.content_length() {
-        if len > max {
-            return Err(Error::InvalidIndex(format!(
-                "index response of {len} bytes exceeds the {max}-byte limit"
-            )));
-        }
-    }
-    let mut out = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if out.len() as u64 + chunk.len() as u64 > max {
-            return Err(Error::InvalidIndex(format!(
-                "index response exceeds the {max}-byte limit"
-            )));
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
+pub(crate) async fn read_capped(response: reqwest::Response, max: u64) -> Result<Vec<u8>> {
+    stout_util::read_capped(response, max).await.map_err(map_util_error)
 }
 
 /// Read a reader fully into memory, failing if it produces more than `max`
@@ -107,25 +90,26 @@ pub(crate) async fn read_capped(mut response: reqwest::Response, max: u64) -> Re
 /// one byte past the limit so an oversized payload is detected and rejected
 /// instead of being truncated and installed over the live index.
 fn read_all_capped<R: Read>(reader: R, max: u64) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    reader.take(max + 1).read_to_end(&mut out)?;
-    if out.len() as u64 > max {
-        return Err(Error::InvalidIndex(format!(
-            "decompressed index exceeds the {max}-byte limit"
-        )));
+    stout_util::read_all_capped(reader, max).map_err(map_util_error)
+}
+
+fn map_util_error(error: stout_util::Error) -> Error {
+    match error {
+        stout_util::Error::TooLarge { .. } => Error::InvalidIndex(error.to_string()),
+        stout_util::Error::Http(inner) => Error::Http(inner),
+        stout_util::Error::Io(inner) => Error::Io(inner),
     }
-    Ok(out)
 }
 
 /// Verify a formula/cask JSON document against the signed index's `json_hash`.
 ///
 /// `json_hash` covers the compressed `.json.zst` bytes as written by the index
-/// builder (see `docs/SPEC.md`), so the digest must be computed before
+/// builder (see `documentation/docs/spec.md`), so the digest must be computed before
 /// decompression.
 fn verify_json_hash(label: &str, compressed: &[u8], expected_hash: Option<&str>) -> Result<()> {
     if let Some(expected) = expected_hash {
-        let actual = hex::encode(Sha256::digest(compressed));
-        if !actual.eq_ignore_ascii_case(expected) {
+        if !stout_util::json_hash_matches(compressed, expected) {
+            let actual = stout_util::sha256_bytes(compressed);
             return Err(Error::ChecksumMismatch(format!(
                 "{label}: expected {expected}, got {actual}"
             )));
@@ -152,9 +136,7 @@ fn write_cache_entry(cache_path: &Path, contents: &str, expected_hash: Option<&s
     }
     std::fs::write(cache_path, contents)?;
 
-    let mut hasher = Sha256::new();
-    hasher.update(contents.as_bytes());
-    let file_hash = hex::encode(hasher.finalize());
+    let file_hash = stout_util::sha256_bytes(contents.as_bytes());
     let sidecar = format!("{}\n{}\n", file_hash, expected_hash.unwrap_or(""));
     std::fs::write(cache_hash_path(cache_path), sidecar)?;
     Ok(())
@@ -194,12 +176,9 @@ fn cache_entry_valid(cache_path: &Path, expected_hash: Option<&str>) -> bool {
         return false;
     }
 
-    let Ok(bytes) = std::fs::read(cache_path) else {
-        return false;
-    };
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    hex::encode(hasher.finalize()) == file_hash
+    stout_util::sha256_file(cache_path)
+        .map(|hash| hash == file_hash)
+        .unwrap_or(false)
 }
 
 /// Validate a package name for safe use in file paths
@@ -392,7 +371,7 @@ impl Default for SecurityPolicy {
     fn default() -> Self {
         // Strict by default in release builds; permissive in debug builds to
         // keep local development/testing against unsigned mirrors working.
-        // This matches docs/SECURITY.md.
+        // This matches documentation/docs/security.md.
         let strict = !cfg!(debug_assertions);
         Self {
             require_signature: strict,
@@ -451,6 +430,7 @@ impl IndexSync {
         // Security: Validate URL
         Self::validate_base_url(base_url, &security_policy)?;
 
+        stout_util::install_crypto_provider();
         let client = Client::builder()
             .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
             // Enforce TLS 1.2+ (reqwest default, but explicit for security)
@@ -647,15 +627,11 @@ impl IndexSync {
         let compressed = read_capped(response, MAX_COMPRESSED_INDEX_SIZE).await?;
 
         // Verify checksum
-        let mut hasher = Sha256::new();
-        hasher.update(&compressed);
-        let hash = hex::encode(hasher.finalize());
-
         let expected_hash = manifest
             .formula_sha256()
             .ok_or_else(|| Error::InvalidIndex("No formula index hash in manifest".to_string()))?;
 
-        if hash != expected_hash {
+        if !stout_util::json_hash_matches(&compressed, expected_hash) {
             return Err(Error::ChecksumMismatch("formulas.db.zst".to_string()));
         }
 
@@ -720,11 +696,7 @@ impl IndexSync {
         let compressed = read_capped(response, MAX_COMPRESSED_INDEX_SIZE).await?;
 
         // Verify checksum
-        let mut hasher = Sha256::new();
-        hasher.update(&compressed);
-        let hash = hex::encode(hasher.finalize());
-
-        if hash != cask_entry.db_sha256 {
+        if !stout_util::json_hash_matches(&compressed, &cask_entry.db_sha256) {
             return Err(Error::ChecksumMismatch("casks.db.zst".to_string()));
         }
 
@@ -1416,14 +1388,14 @@ mod tests {
     fn json_hash_covers_compressed_bytes() {
         let raw = br#"{"name":"jq"}"#;
         let compressed = zstd::encode_all(raw.as_slice(), 19).unwrap();
-        let expected = hex::encode(Sha256::digest(&compressed));
+        let expected = stout_util::sha256_bytes(&compressed);
 
         verify_json_hash("formula 'jq' JSON", &compressed, Some(&expected)).unwrap();
 
         // Hashing the decompressed document must not be accepted; this is the
         // regression that made every formula fetch fail against the published
         // index.
-        let decompressed_hash = hex::encode(Sha256::digest(raw));
+        let decompressed_hash = stout_util::sha256_bytes(raw);
         assert!(matches!(
             verify_json_hash("formula 'jq' JSON", &compressed, Some(&decompressed_hash)),
             Err(Error::ChecksumMismatch(_))

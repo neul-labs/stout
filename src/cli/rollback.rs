@@ -4,7 +4,8 @@ use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 
-use stout_state::{Config, InstalledPackages, PackageHistory, Paths};
+use stout_state::{InstalledPackages, PackageHistory};
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -21,8 +22,7 @@ pub struct Args {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
-    let _config = Config::load(&paths)?;
+    let CliContext { paths, .. } = CliContext::load()?;
     let installed = InstalledPackages::load(&paths)?;
     let history = PackageHistory::load(&paths)?;
 

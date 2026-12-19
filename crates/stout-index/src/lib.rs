@@ -6,11 +6,9 @@
 //! - Formula and cask search and lookup
 //! - On-demand formula/cask JSON fetching
 //! - Ed25519 signature verification
-//! - Delta sync scaffolding (delta *application* is not implemented yet)
 
 mod cask;
 mod db;
-mod delta;
 mod error;
 mod formula;
 mod query;
@@ -25,7 +23,6 @@ mod tests;
 
 pub use cask::{Cask, CaskInfo};
 pub use db::Database;
-pub use delta::{DeltaManifest, DeltaSync, SyncMetadata, SyncStats, UpdateStatus};
 pub use error::{Error, Result};
 pub use formula::{Bottle, Dependency, DependencyType, Dependent, Formula, FormulaInfo};
 pub use query::Query;

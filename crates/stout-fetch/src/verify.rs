@@ -1,27 +1,12 @@
 //! Checksum verification
 
 use crate::error::{Error, Result};
-use sha2::{Digest, Sha256};
-use std::io::Read;
 use std::path::Path;
 
 /// Verify a file's SHA256 checksum
 pub fn verify_sha256(path: impl AsRef<Path>, expected: &str) -> Result<()> {
     let path = path.as_ref();
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 8192];
-
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-    }
-
-    let actual = hex::encode(hasher.finalize());
-
+    let actual = stout_util::sha256_file(path)?;
     if actual != expected {
         return Err(Error::ChecksumMismatch {
             path: path.display().to_string(),
@@ -29,16 +14,13 @@ pub fn verify_sha256(path: impl AsRef<Path>, expected: &str) -> Result<()> {
             actual,
         });
     }
-
     Ok(())
 }
 
 /// Calculate SHA256 of bytes
 #[allow(dead_code)] // used by tests and external callers
 pub fn sha256_bytes(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
+    stout_util::sha256_bytes(data)
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ use stout_install::{remove_package, scan_cellar, scan_cellar_package, unlink_pac
 use stout_state::{InstalledPackages, Paths};
 
 use super::services;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -128,7 +129,7 @@ pub async fn run(args: Args) -> Result<()> {
         bail!("No packages specified");
     }
 
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     let mut installed = InstalledPackages::load(&paths)?;
     let cask_state_path = paths.stout_dir.join("casks.json");
     let db = Database::open(paths.index_db()).ok();

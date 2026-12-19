@@ -6,9 +6,10 @@ use console::style;
 use std::cmp::Ordering;
 use stout_audit::compare_versions;
 use stout_index::{Database, IndexSync};
-use stout_state::{version_string, Config, InstalledPackages, Paths};
+use stout_state::{version_string, InstalledPackages};
 
 use crate::cli::util::get_remote_head_sha;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -66,9 +67,8 @@ struct HeadUpdate {
 }
 
 pub async fn run(args: Args) -> Result<()> {
-    let paths = Paths::default();
+    let CliContext { paths, config } = CliContext::load()?;
     let installed = InstalledPackages::load(&paths)?;
-    let config = Config::load(&paths)?;
 
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;

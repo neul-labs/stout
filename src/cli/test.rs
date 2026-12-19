@@ -8,7 +8,8 @@ use clap::Args as ClapArgs;
 use console::style;
 use std::process::Command;
 use std::time::Instant;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::InstalledPackages;
+use super::CliContext;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -27,7 +28,7 @@ pub struct Args {
 pub async fn run(args: Args) -> Result<()> {
     let start = Instant::now();
 
-    let paths = Paths::default();
+    let CliContext { paths, .. } = CliContext::load()?;
     let installed = InstalledPackages::load(&paths)?;
 
     // Get list of packages to test

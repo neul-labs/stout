@@ -1,0 +1,159 @@
+//! Shared install/build steps used by `install`, `upgrade`, and `reinstall`.
+
+use anyhow::{bail, Context, Result};
+use std::path::Path;
+use stout_fetch::BottleSpec;
+use stout_index::{Database, Formula};
+use stout_install::{
+    write_receipt, BuildResult, BuildConfig, HeadBuildConfig, HeadBuildResult, HeadBuilder,
+    InstallReceipt, RuntimeDependency, SourceBuilder,
+};
+use stout_state::Paths;
+
+/// Compiler/job settings for source and HEAD builds.
+#[derive(Default, Clone)]
+pub struct BuildOptions {
+    pub jobs: Option<usize>,
+    pub cc: Option<String>,
+    pub cxx: Option<String>,
+}
+
+/// Resolve a formula's runtime dependencies against the index.
+///
+/// Dependencies missing from the index are skipped, matching the previous
+/// per-command behaviour.
+pub fn runtime_dependencies(db: &Database, formula: &Formula) -> Vec<RuntimeDependency> {
+    formula
+        .runtime_deps()
+        .iter()
+        .filter_map(|dep| {
+            db.get_formula(dep)
+                .ok()
+                .flatten()
+                .map(|info| RuntimeDependency {
+                    full_name: dep.clone(),
+                    version: info.version,
+                    revision: Some(info.revision),
+                })
+        })
+        .collect()
+}
+
+/// Build a [`BottleSpec`] for `platform`, if the formula has a bottle for it.
+pub fn bottle_spec(
+    formula: &Formula,
+    name: &str,
+    version: &str,
+    platform: &str,
+) -> Option<BottleSpec> {
+    formula
+        .bottle_for_platform(platform)
+        .map(|bottle| BottleSpec {
+            name: name.to_string(),
+            version: version.to_string(),
+            platform: platform.to_string(),
+            url: bottle.url.clone(),
+            sha256: bottle.sha256.clone(),
+        })
+}
+
+/// Write the Homebrew-compatible receipt for an installed keg.
+pub fn write_install_receipt(
+    install_path: &Path,
+    formula: &Formula,
+    on_request: bool,
+    from_source: bool,
+    runtime_deps: Vec<RuntimeDependency>,
+) -> Result<()> {
+    let receipt = if from_source {
+        InstallReceipt::new_source(&formula.tap, on_request, runtime_deps)
+    } else {
+        InstallReceipt::new_bottle(&formula.tap, on_request, runtime_deps)
+    };
+    write_receipt(install_path, &receipt).map_err(Into::into)
+}
+
+/// Build a formula from its stable source URL.
+pub async fn build_from_source(
+    name: &str,
+    formula: &Formula,
+    version: &str,
+    revision: u32,
+    paths: &Paths,
+    options: &BuildOptions,
+) -> Result<BuildResult> {
+    let source = formula
+        .urls
+        .stable
+        .as_ref()
+        .with_context(|| format!("No source URL available for {}", name))?;
+
+    if !stout_install::is_safe_component(name) {
+        bail!("Refusing to build package with unsafe name '{}'", name);
+    }
+
+    let config = BuildConfig {
+        source_url: source.url.clone(),
+        sha256: source.sha256.clone().unwrap_or_default(),
+        name: name.to_string(),
+        version: version.to_string(),
+        revision,
+        prefix: paths.prefix.clone(),
+        cellar: paths.cellar.clone(),
+        build_deps: formula.build_deps().to_vec(),
+        tool_deps: formula.tool_deps(),
+        jobs: options.jobs,
+        cc: options.cc.clone(),
+        cxx: options.cxx.clone(),
+    };
+
+    let work_dir = paths.stout_dir.join("build").join(name);
+    let builder = SourceBuilder::new(config, &work_dir);
+    let result = builder
+        .build()
+        .await
+        .with_context(|| format!("Failed to build {} from source", name))?;
+    let _ = std::fs::remove_dir_all(&work_dir);
+    Ok(result)
+}
+
+/// Build a formula from its HEAD URL.
+pub async fn build_from_head(
+    name: &str,
+    formula: &Formula,
+    paths: &Paths,
+    options: &BuildOptions,
+) -> Result<HeadBuildResult> {
+    let head = formula
+        .urls
+        .head
+        .as_ref()
+        .with_context(|| format!("No HEAD URL available for {}", name))?;
+
+    if !stout_install::is_safe_component(name) {
+        bail!("Refusing to build package with unsafe name '{}'", name);
+    }
+
+    let config = HeadBuildConfig {
+        git_url: head.url.clone(),
+        branch: head.branch.clone().unwrap_or_else(|| "master".to_string()),
+        name: name.to_string(),
+        prefix: paths.prefix.clone(),
+        cellar: paths.cellar.clone(),
+        jobs: options.jobs,
+        cc: options.cc.clone(),
+        cxx: options.cxx.clone(),
+        build_deps: formula.build_deps().to_vec(),
+        tool_deps: formula.tool_deps(),
+    };
+
+    let work_dir = paths.stout_dir.join("build").join(name);
+    let builder = HeadBuilder::new(config, &work_dir);
+    let result = builder
+        .build()
+        .await
+        .with_context(|| format!("Failed to build {} from HEAD", name))?;
+    let _ = std::fs::remove_dir_all(&work_dir);
+    Ok(result)
+}
+

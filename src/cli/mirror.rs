@@ -4,20 +4,16 @@ use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use humansize::{format_size, BINARY};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use stout_index::Database;
-use stout_mirror::{
-    create_mirror, detect_platform, serve_mirror, MirrorConfig, MirrorManifest, ServeConfig,
-};
+use stout_mirror::{create_mirror, detect_platform, MirrorConfig, MirrorManifest};
+#[cfg(feature = "serve")]
+use stout_mirror::{serve_mirror, ServeConfig};
 use stout_state::Paths;
 
 /// Verify SHA256 checksum of a file
 fn verify_file_checksum(path: &Path, expected: &str) -> Result<()> {
-    let data = std::fs::read(path)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&data);
-    let actual = hex::encode(hasher.finalize());
+    let actual = stout_util::sha256_file(path)?;
 
     if actual == expected {
         Ok(())
@@ -338,16 +334,23 @@ async fn run_serve(path: PathBuf, port: u16, bind: String, log_access: bool) -> 
         path.display()
     );
 
-    let config = ServeConfig {
-        mirror_path: path,
-        port,
-        bind,
-        log_access,
-    };
+    #[cfg(feature = "serve")]
+    {
+        let config = ServeConfig {
+            mirror_path: path,
+            port,
+            bind,
+            log_access,
+        };
+        serve_mirror(config).await?;
+        Ok(())
+    }
 
-    serve_mirror(config).await?;
-
-    Ok(())
+    #[cfg(not(feature = "serve"))]
+    {
+        let _ = (path, port, bind, log_access);
+        bail!("this stout build was compiled without the `serve` feature")
+    }
 }
 
 async fn run_info(path: PathBuf, json: bool) -> Result<()> {
