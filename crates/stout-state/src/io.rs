@@ -1,10 +1,22 @@
 //! Atomic file writes and advisory state locks.
 //!
 //! All state files managed by stout (`installed.toml`, `history.json`,
-//! `config.toml`, `taps.toml`, `stout.lock`, cask state, ...) must be written
+//! `config.toml`, `taps.toml`, `stout.lock`, cask state, ...) are written
 //! through [`write_atomic`] so that a crash or a concurrent run can never leave
-//! a half-written file behind. Read-modify-write sequences that target the same
-//! state file should additionally be serialised with a [`StateLock`].
+//! a half-written file behind, and the write itself is serialised with a
+//! [`StateLock`].
+//!
+//! A bare `save` only serialises the *write*: a caller that does
+//! `load(); mutate; save();` can still lose a concurrent update, because the
+//! other process may write between its own load and save. State types in this
+//! crate therefore expose an `update` primitive (built on [`with_state_lock`])
+//! that holds the lock across the whole load -> mutate -> save sequence. Use it
+//! for every mutation; reach for `load_locked`/`save_locked` only when the
+//! mutating logic cannot be expressed as a closure.
+//!
+//! Never nest two locks: commands that must update several state files do so
+//! one file at a time, in sequence, rather than holding one lock while taking
+//! another.
 
 use crate::error::{Error, Result};
 use std::fs::OpenOptions;
@@ -75,6 +87,26 @@ fn sync_dir(dir: &Path) {
     if let Ok(file) = std::fs::File::open(dir) {
         let _ = file.sync_all();
     }
+}
+
+/// Run `f` while holding the exclusive state lock for `target`.
+///
+/// This is the shared building block behind the `update` primitives on the
+/// state types ([`InstalledPackages::update`](crate::InstalledPackages::update)
+/// and friends). The lock is acquired once, handed to `f` — which is expected
+/// to do the load, the mutation and a *lock-free* save — and released when `f`
+/// returns, so the whole read-modify-write cycle is serialised.
+///
+/// `f` must not call a locking `save` for the same file: doing so would
+/// double-lock the file from the same process and time out with
+/// [`Error::LockBusy`]. Different state files may be locked in sequence, but
+/// never nested (see the module docs).
+pub fn with_state_lock<T, F>(target: impl AsRef<Path>, f: F) -> Result<T>
+where
+    F: FnOnce(&StateLock) -> Result<T>,
+{
+    let lock = StateLock::acquire(target)?;
+    f(&lock)
 }
 
 /// An advisory, exclusive lock guarding a single state file.

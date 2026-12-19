@@ -259,33 +259,30 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
     if !taps_to_add.is_empty() {
         println!("\n{}...", style("Adding taps").cyan());
 
-        let mut tap_manager = TapManager::load(&paths)?;
-        let mut added = 0usize;
+        // Apply all missing taps in one locked read-modify-write: the tap list
+        // is small, so nothing slow happens while the state lock is held and a
+        // concurrent `stout tap add` is preserved.
+        TapManager::update(&paths, |tap_manager| {
+            for tap in &taps_to_add {
+                println!("  {} {}...", style("Adding").cyan(), tap.name);
 
-        for tap in &taps_to_add {
-            println!("  {} {}...", style("Adding").cyan(), tap.name);
+                if tap_manager.contains(&tap.name) {
+                    println!("    {} already added", style("•").dim());
+                    continue;
+                }
 
-            if tap_manager.contains(&tap.name) {
-                println!("    {} already added", style("•").dim());
-                continue;
+                let url = tap
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| default_tap_url(&tap.name));
+
+                tap_manager.add(Tap {
+                    name: tap.name.clone(),
+                    url,
+                    pinned: false,
+                });
             }
-
-            let url = tap
-                .url
-                .clone()
-                .unwrap_or_else(|| default_tap_url(&tap.name));
-
-            tap_manager.add(Tap {
-                name: tap.name.clone(),
-                url,
-                pinned: false,
-            });
-            added += 1;
-        }
-
-        if added > 0 {
-            tap_manager.save(&paths)?;
-        }
+        })?;
     }
 
     // Install formulas through the real install path so artifacts are
@@ -586,11 +583,31 @@ async fn run_cleanup(brewfile_path: &Path, args: CleanupArgs, trust: bool) -> Re
         return Ok(());
     }
 
-    println!("\n{}", style("Cleanup would remove these packages.").dim());
-    println!(
-        "{}",
-        style("Run 'stout uninstall <package>' to remove them.").dim()
-    );
+    // Actually remove the extras. `--force` is forwarded to uninstall, where
+    // it permits removing a package that other installed packages depend on.
+    if !extra_formulas.is_empty() {
+        crate::cli::uninstall::run(crate::cli::uninstall::Args {
+            formulas: extra_formulas,
+            force: args.force,
+            dry_run: false,
+            cask: false,
+            formula: true,
+            zap: false,
+        })
+        .await?;
+    }
+
+    if !extra_casks.is_empty() {
+        crate::cli::uninstall::run(crate::cli::uninstall::Args {
+            formulas: extra_casks,
+            force: args.force,
+            dry_run: false,
+            cask: true,
+            formula: false,
+            zap: false,
+        })
+        .await?;
+    }
 
     Ok(())
 }

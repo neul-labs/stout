@@ -139,14 +139,15 @@ impl InstalledCasks {
     /// Save installed casks to the cache and write provenance into the
     /// Caskroom so the state can always be rebuilt from disk.
     ///
-    /// Writers are serialised with a [`stout_state::StateLock`] and both files
-    /// are replaced atomically, so concurrent `stout` processes cannot
-    /// interleave writes or observe partial data.
+    /// The write is serialised with a [`stout_state::StateLock`] and both files
+    /// are replaced atomically. The lock only covers the write: callers that
+    /// need an atomic read-modify-write must use [`InstalledCasks::update`]
+    /// (or `load_locked`/`save_locked`) instead, because `load` + `save` can
+    /// still lose a concurrent update.
     pub fn save(&self, paths: &Paths) -> Result<()> {
         let file_path = Self::state_file(paths);
-        let _lock = stout_state::StateLock::acquire(&file_path)
-            .map_err(|e| Error::State(format!("Failed to lock casks file: {}", e)))?;
-        self.save_unlocked(paths)
+        let guard = lock(&file_path)?;
+        self.save_locked(paths, &guard)
     }
 
     /// Write without acquiring the lock (the caller must hold it).
@@ -170,20 +171,58 @@ impl InstalledCasks {
         Ok(())
     }
 
+    /// Load the cask state (including the Caskroom reconciliation `load`
+    /// performs) while holding the state lock, returning the guard alongside
+    /// the data.
+    ///
+    /// Keep the returned [`StateLock`](stout_state::StateLock) alive for the
+    /// whole read-modify-write and finish with [`save_locked`](Self::save_locked).
+    pub fn load_locked(paths: &Paths) -> Result<(stout_state::StateLock, Self)> {
+        let file_path = Self::state_file(paths);
+        let guard = lock(&file_path)?;
+        let state = Self::load(paths)?;
+        Ok((guard, state))
+    }
+
+    /// Persist the cask state without re-acquiring the lock.
+    ///
+    /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
+    /// for the same paths.
+    pub fn save_locked(&self, paths: &Paths, _lock: &stout_state::StateLock) -> Result<()> {
+        self.save_unlocked(paths)
+    }
+
     /// Atomically load, mutate and save the cask state while holding the state
     /// lock for the whole read-modify-write cycle.
+    ///
+    /// The state file is `stout_dir/casks.json`; the lock is taken on that path
+    /// and the Cellar/Caskroom reconciliation performed by [`load`](Self::load)
+    /// happens inside the critical section, so the mutation is applied to the
+    /// up-to-date state.
     pub fn update<F>(paths: &Paths, f: F) -> Result<Self>
     where
         F: FnOnce(&mut Self),
     {
+        Self::update_with(paths, |state| {
+            f(state);
+            Ok(())
+        })
+        .map(|(state, ())| state)
+    }
+
+    /// Fallible variant of [`update`](Self::update): the closure may fail (and
+    /// return a value), in which case nothing is written and the error is
+    /// propagated.
+    pub fn update_with<F, T>(paths: &Paths, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
         let file_path = Self::state_file(paths);
-        let lock = stout_state::StateLock::acquire(&file_path)
-            .map_err(|e| Error::State(format!("Failed to lock casks file: {}", e)))?;
+        let guard = lock(&file_path)?;
         let mut state = Self::load(paths)?;
-        f(&mut state);
-        state.save_unlocked(paths)?;
-        drop(lock);
-        Ok(state)
+        let out = f(&mut state)?;
+        state.save_locked(paths, &guard)?;
+        Ok((state, out))
     }
 
     /// Add an installed cask
@@ -241,6 +280,13 @@ mod tests {
         let now = now_timestamp();
         assert!(stout_state::timestamp::is_iso8601_utc(&now), "{now}");
     }
+}
+
+/// Acquire the state lock for a cask state file, mapping the error into this
+/// crate's error type.
+fn lock(path: &Path) -> Result<stout_state::StateLock> {
+    stout_state::StateLock::acquire(path)
+        .map_err(|e| Error::State(format!("Failed to lock casks file: {}", e)))
 }
 
 #[cfg(test)]
@@ -360,6 +406,52 @@ mod tests {
             cask.artifacts.is_empty(),
             "artifacts from 1.0 must not be attributed to 2.0"
         );
+    }
+
+    /// `update_with` holds the casks lock across the reconciled load and the
+    /// write, persists the mutation and returns the closure's value.
+    #[test]
+    fn update_with_holds_lock_and_persists_reconciled_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+
+        std::fs::create_dir_all(caskroom::caskroom_path(&paths.prefix).join("firefox/120.0"))
+            .unwrap();
+
+        let (state, tokens) = InstalledCasks::update_with(&paths, |state| {
+            // The lock is held for the whole read-modify-write: a second handle
+            // cannot be acquired while the closure runs.
+            let second = stout_state::StateLock::acquire_timeout(
+                paths.stout_dir.join("casks.json"),
+                std::time::Duration::from_millis(50),
+            );
+            assert!(
+                second.is_err(),
+                "cask update must hold the lock across the read-modify-write"
+            );
+
+            state.add("alfred", installed("5.0", "/Applications/Alfred.app"));
+            Ok(state.count())
+        })
+        .unwrap();
+
+        // The Caskroom entry seen by `load` is kept alongside the new cask.
+        assert_eq!(
+            tokens,
+            2,
+            "reconciled state counted: {:?}",
+            state.tokens().collect::<Vec<_>>()
+        );
+        let reloaded = InstalledCasks::load(&paths).unwrap();
+        assert!(reloaded.is_installed("alfred"));
+        assert!(reloaded.is_installed("firefox"));
+
+        // Lock released afterwards.
+        let reacquired = stout_state::StateLock::acquire_timeout(
+            paths.stout_dir.join("casks.json"),
+            std::time::Duration::from_millis(100),
+        );
+        assert!(reacquired.is_ok());
     }
 
     #[test]

@@ -239,15 +239,67 @@ impl Config {
         }
     }
 
-    /// Save config to file
+    /// Save config to file.
+    ///
+    /// Acquires the state lock for the duration of the write only. Use
+    /// [`Config::update`] for an atomic read-modify-write.
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        let config_path = paths.config_file();
+        crate::io::with_state_lock(paths.config_file(), |lock| self.save_locked(paths, lock))
+    }
 
-        // Serialise concurrent writers against this file.
-        let _lock = crate::io::StateLock::acquire(&config_path)?;
-
+    /// Write the config without acquiring the lock (the caller must hold it).
+    fn save_unlocked(&self, paths: &Paths) -> Result<()> {
         let contents = toml::to_string_pretty(self)?;
-        crate::io::write_atomic(&config_path, contents)?;
-        Ok(())
+        crate::io::write_atomic(paths.config_file(), contents)
+    }
+
+    /// Load the config while holding the state lock, returning the guard
+    /// alongside the loaded data.
+    ///
+    /// Keep the returned [`StateLock`](crate::io::StateLock) alive for the whole
+    /// read-modify-write and finish with [`save_locked`](Self::save_locked).
+    pub fn load_locked(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
+        let lock = crate::io::StateLock::acquire(paths.config_file())?;
+        let state = Self::load(paths)?;
+        Ok((lock, state))
+    }
+
+    /// Persist the config without re-acquiring the lock.
+    ///
+    /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
+    /// for the same paths.
+    pub fn save_locked(&self, paths: &Paths, _lock: &crate::io::StateLock) -> Result<()> {
+        self.save_unlocked(paths)
+    }
+
+    /// Atomically load, mutate and save the config while holding the state lock
+    /// for the entire sequence.
+    ///
+    /// A missing config file loads as [`Config::default()`], so this also
+    /// creates the file.
+    pub fn update<F>(paths: &Paths, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::update_with(paths, |state| {
+            f(state);
+            Ok(())
+        })
+        .map(|(state, ())| state)
+    }
+
+    /// Fallible variant of [`update`](Self::update): the closure may fail (and
+    /// return a value), in which case nothing is written and the error is
+    /// propagated.
+    pub fn update_with<F, T>(paths: &Paths, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        crate::io::with_state_lock(paths.config_file(), |lock| {
+            let mut state = Self::load(paths)?;
+            let out = f(&mut state)?;
+            state.save_locked(paths, lock)?;
+            Ok((state, out))
+        })
     }
 }

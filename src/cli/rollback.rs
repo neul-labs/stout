@@ -95,30 +95,31 @@ pub async fn run(args: Args) -> Result<()> {
         // Switch symlinks to the target version (shared with `switch`)
         super::switch::switch_version(&args.formula, &target_version, &paths)?;
 
-        // Update installed state
-        let mut installed = InstalledPackages::load(&paths)?;
-        let pkg = installed.get(&args.formula).with_context(|| {
-            format!(
-                "package '{}' is installed but not found in state",
-                args.formula
-            )
-        })?;
-        let requested = pkg.requested;
-        let deps = pkg.dependencies.clone();
+        // Update installed state. Re-read under the state lock so a concurrent
+        // install/uninstall is preserved.
         let (target_bare, target_rev) = stout_state::split_version_revision(&target_version);
-        installed.add_with_deps(&args.formula, &target_bare, target_rev, requested, deps);
-        installed.save(&paths)?;
+        InstalledPackages::update_with(&paths, |state| {
+            let pkg = state.get(&args.formula).ok_or_else(|| {
+                stout_state::Error::State(format!(
+                    "package '{}' is installed but not found in state",
+                    args.formula
+                ))
+            })?;
+            let (requested, deps) = (pkg.requested, pkg.dependencies.clone());
+            state.add_with_deps(&args.formula, &target_bare, target_rev, requested, deps);
+            Ok(())
+        })?;
 
         // Record history
-        let mut history = PackageHistory::load(&paths)?;
-        history.record_downgrade(
-            &args.formula,
-            &target_bare,
-            target_rev,
-            &current_bare,
-            current_revision,
-        );
-        history.save(&paths)?;
+        PackageHistory::update(&paths, |history| {
+            history.record_downgrade(
+                &args.formula,
+                &target_bare,
+                target_rev,
+                &current_bare,
+                current_revision,
+            );
+        })?;
 
         crate::output::say(format!(
             "{} Rolled back {} to {}",

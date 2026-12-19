@@ -7,8 +7,8 @@ use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use stout_state::InstalledPackages;
 
 #[derive(ClapArgs)]
@@ -196,52 +196,63 @@ pub async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-fn test_binary(path: &std::path::Path, verbose: bool) -> Result<(), String> {
+/// Maximum time a single smoke-test invocation may run before it is killed.
+///
+/// Some binaries wait for input or launch a long-running process; without a
+/// bound `stout test` could hang indefinitely.
+const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Run `binary <arg>` with stdin closed and a hard timeout.
+///
+/// Returns the exit status, or an error string on spawn failure/timeout.
+fn run_with_timeout(path: &std::path::Path, arg: &str) -> Result<std::process::ExitStatus, String> {
+    let mut child = Command::new(path)
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to execute: {e}"))?;
+
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(e) => return Err(format!("failed to wait for process: {e}")),
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("timed out after {}s", TEST_TIMEOUT.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn test_binary(path: &std::path::Path, _verbose: bool) -> Result<(), String> {
     // Check if the binary exists
     if !path.exists() {
         return Err("binary not found".to_string());
     }
 
-    // Try --version first
-    let version_result = Command::new(path).arg("--version").output();
-
-    if let Ok(output) = version_result {
-        if output.status.success() {
-            if verbose {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                if !stdout.is_empty() {
-                    // Just show first line
-                    if let Some(_line) = stdout.lines().next() {
-                        return Ok(());
-                    }
-                }
-            }
-            return Ok(());
-        }
+    // Try --version first. Only a successful exit counts: a non-zero status
+    // means the binary rejected the flag (or crashed), not that it works.
+    let version = run_with_timeout(path, "--version")?;
+    if version.success() {
+        return Ok(());
     }
 
-    // Try --help as fallback
-    let help_result = Command::new(path).arg("--help").output();
-
-    if let Ok(output) = help_result {
-        if output.status.success()
-            || output.status.code() == Some(0)
-            || output.status.code() == Some(1)
-        {
-            // Some programs exit with 1 for --help
-            return Ok(());
-        }
+    // Try --help as a fallback. Some programs exit with 1 for --help.
+    let help = run_with_timeout(path, "--help")?;
+    if help.success() || help.code() == Some(1) {
+        return Ok(());
     }
 
-    // Try just running it with no args (for simple utilities)
-    let bare_result = Command::new(path).output();
-
-    if let Ok(output) = bare_result {
-        // Consider it success if it runs without crashing
-        if output.status.success() || output.status.code().is_some() {
-            return Ok(());
-        }
-    }
-
-    Err("failed to execute".to_string())
+    Err(format!(
+        "--version and --help both failed (exit {})",
+        help.code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string())
+    ))
 }

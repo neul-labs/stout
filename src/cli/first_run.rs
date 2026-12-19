@@ -89,8 +89,11 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
     let input = input.trim().to_lowercase();
 
     if input == "n" || input == "no" {
-        // Create empty state file so prompt doesn't repeat
-        installed.save(paths)?;
+        // Create the state file so the prompt doesn't repeat. Go through the
+        // locked update rather than writing the snapshot back: `installed` was
+        // loaded before the prompt, and a concurrent run may have recorded
+        // packages in the meantime.
+        *installed = InstalledPackages::update(paths, |_state| {})?;
         println!("{}", style("Skipped import.").dim());
         return Ok(false);
     }
@@ -98,34 +101,39 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
     // Run import
     println!("\n{}...", style("Importing from Homebrew").cyan());
 
-    // Import only untracked packages
+    // Import only untracked packages. Relocation is filesystem-bound and runs
+    // outside the state lock; the state itself is then written in one locked
+    // read-modify-write so nothing recorded concurrently is lost.
     for pkg in &untracked_cellar {
-        import_cellar_package(installed, pkg);
         // Relocate Homebrew placeholders (@@HOMEBREW_PREFIX@@, etc.)
         let _ = relocate_bottle(&pkg.path, &paths.prefix);
     }
     if !untracked_cellar.is_empty() {
-        installed.save(paths)?;
+        *installed = InstalledPackages::update(paths, |state| {
+            for pkg in &untracked_cellar {
+                import_cellar_package(state, pkg);
+            }
+        })?;
     }
 
     // Import untracked casks
     if !untracked_casks.is_empty() {
-        let mut cask_state = InstalledCasks::load(paths)?;
-        for cask in &untracked_casks {
-            let timestamp = now_rfc3339();
-            let imported_cask = stout_cask::InstalledCask {
-                version: cask
-                    .version
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_string()),
-                installed_at: timestamp,
-                artifact_path: std::path::PathBuf::from(""),
-                auto_updates: false,
-                artifacts: Vec::new(),
-            };
-            cask_state.add(&cask.token, imported_cask);
-        }
-        cask_state.save(paths)?;
+        InstalledCasks::update(paths, |cask_state| {
+            for cask in &untracked_casks {
+                let timestamp = now_rfc3339();
+                let imported_cask = stout_cask::InstalledCask {
+                    version: cask
+                        .version
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    installed_at: timestamp,
+                    artifact_path: std::path::PathBuf::from(""),
+                    auto_updates: false,
+                    artifacts: Vec::new(),
+                };
+                cask_state.add(&cask.token, imported_cask);
+            }
+        })?;
     }
 
     println!(

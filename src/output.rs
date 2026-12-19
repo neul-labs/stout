@@ -83,6 +83,43 @@ pub fn truncate_chars(s: &str, n: usize) -> String {
     out
 }
 
+/// Print a normal line, suppressed by `--quiet`.
+///
+/// Use this instead of `println!` for human-facing output in commands. Data
+/// output such as `--json` must keep using `println!` so `--quiet` does not
+/// break scripts.
+#[macro_export]
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        if !$crate::output::is_quiet() {
+            println!($($arg)*);
+        }
+    }};
+}
+
+/// Print without a trailing newline, suppressed by `--quiet`.
+#[macro_export]
+macro_rules! outprint {
+    ($($arg:tt)*) => {{
+        if !$crate::output::is_quiet() {
+            print!($($arg)*);
+        }
+    }};
+}
+
+/// Print a warning/progress line to stderr, suppressed by `--quiet`.
+///
+/// Final fatal errors are printed by `main`, so suppressing intermediate
+/// diagnostics under `--quiet` is safe.
+#[macro_export]
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        if !$crate::output::is_quiet() {
+            eprintln!($($arg)*);
+        }
+    }};
+}
+
 /// Check if stdin is a TTY (interactive terminal).
 pub fn is_interactive() -> bool {
     use std::io::IsTerminal;

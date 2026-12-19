@@ -259,6 +259,17 @@ fn extract_dependencies(content: &str) -> Dependencies {
             continue;
         }
 
+        // Keyed forms such as `depends_on xcode: "15.0"`,
+        // `depends_on macos: ">= :sonoma"`, and `depends_on arch: :x86_64`
+        // are platform constraints, not formula dependencies. Their first
+        // token ends with a colon; a quoted formula name never does.
+        let rest = trimmed["depends_on".len()..].trim_start();
+        if let Some(first) = rest.split_whitespace().next() {
+            if first.ends_with(':') && !first.starts_with('"') {
+                continue;
+            }
+        }
+
         // Extract the dependency name
         let name = match extract_dep_name(trimmed) {
             Some(n) => n,
@@ -842,6 +853,29 @@ end
             formula.urls.stable.as_ref().map(|u| u.url.as_str()),
             Some("https://github.com/matt-riley/newbrew/archive/refs/tags/v1.0.0.tar.gz")
         );
+        assert_eq!(formula.dependencies.runtime, vec!["openssl@3"]);
+        assert_eq!(formula.dependencies.build, vec!["cmake"]);
+    }
+
+    #[test]
+    fn test_depends_on_platform_keys_are_not_dependencies() {
+        let content = r#"
+class Foo < Formula
+  desc "foo"
+  homepage "https://example.com"
+  url "https://example.com/foo-1.2.3.tar.gz"
+  sha256 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  version "1.2.3"
+  depends_on "openssl@3"
+  depends_on "cmake" => :build
+  depends_on xcode: "15.0"
+  depends_on macos: ">= :sonoma"
+  depends_on arch: :x86_64
+  depends_on maximum_macos: :ventura
+  depends_on linux: :x86_64
+end
+"#;
+        let formula = parse_ruby_formula(content, "user/tap", "foo").unwrap();
         assert_eq!(formula.dependencies.runtime, vec!["openssl@3"]);
         assert_eq!(formula.dependencies.build, vec!["cmake"]);
     }

@@ -97,7 +97,7 @@ pub struct Args {
     #[arg(long, conflicts_with = "cask")]
     pub formula: bool,
 
-    /// Skip checksum verification for casks
+    /// Skip checksum verification for casks and bottles (unsafe)
     #[arg(long)]
     pub no_verify: bool,
 
@@ -133,7 +133,7 @@ pub async fn run(args: Args) -> Result<()> {
         .context("Failed to open index. Run 'stout update' first.")?;
 
     if !db.is_initialized()? {
-        eprintln!(
+        crate::errln!(
             "{} Index not initialized. Run 'stout update' first.",
             style("error:").red().bold()
         );
@@ -153,15 +153,15 @@ pub async fn run(args: Args) -> Result<()> {
                 casks.push(name.clone());
             } else if db.get_cask(name)?.is_none() {
                 let suggestions = db.find_similar_casks(name, 3)?;
-                eprintln!(
+                crate::errln!(
                     "\n{} cask '{}' not found",
                     style("error:").red().bold(),
                     name
                 );
                 if !suggestions.is_empty() {
-                    eprintln!("\n{}:", style("Did you mean?").yellow());
+                    crate::errln!("\n{}:", style("Did you mean?").yellow());
                     for s in suggestions {
-                        eprintln!("  {} {}", style("•").dim(), s);
+                        crate::errln!("  {} {}", style("•").dim(), s);
                     }
                 }
                 return Err(anyhow::Error::new(stout_cask::Error::CaskNotFound(
@@ -179,15 +179,15 @@ pub async fn run(args: Args) -> Result<()> {
                 formulas.push(name.clone());
             } else if db.get_formula(name)?.is_none() {
                 let suggestions = db.find_similar(name, 3)?;
-                eprintln!(
+                crate::errln!(
                     "\n{} formula '{}' not found",
                     style("error:").red().bold(),
                     name
                 );
                 if !suggestions.is_empty() {
-                    eprintln!("\n{}:", style("Did you mean?").yellow());
+                    crate::errln!("\n{}:", style("Did you mean?").yellow());
                     for s in suggestions {
-                        eprintln!("  {} {}", style("•").dim(), s);
+                        crate::errln!("  {} {}", style("•").dim(), s);
                     }
                 }
                 return Err(anyhow::Error::new(stout_index::Error::FormulaNotFound(
@@ -210,21 +210,21 @@ pub async fn run(args: Args) -> Result<()> {
                 match (is_formula, is_cask) {
                     (true, true) => {
                         // Name conflict - ask user
-                        eprintln!(
+                        crate::errln!(
                             "\n{} '{}' exists as both a formula and a cask.",
                             style("!").yellow(),
                             name
                         );
-                        eprintln!(
+                        crate::errln!(
                             "  {} Use '--cask' to install the cask, or specify explicitly:",
                             style("Tip:").dim()
                         );
-                        eprintln!(
+                        crate::errln!(
                             "    {} stout install {}       # formula (default)",
                             style("$").dim(),
                             name
                         );
-                        eprintln!(
+                        crate::errln!(
                             "    {} stout install --cask {} # cask",
                             style("$").dim(),
                             name
@@ -259,7 +259,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     let elapsed = start.elapsed();
     if total > 0 {
-        println!(
+        crate::outln!(
             "\n{} {} {} in {:.1}s",
             style("Installed").green().bold(),
             total,
@@ -404,7 +404,7 @@ async fn install_tap_formulas(
 
     let platform = super::detect_platform();
 
-    println!(
+    crate::outln!(
         "\n{} {} tap {}...",
         style("Installing").cyan(),
         formulas.len(),
@@ -417,13 +417,13 @@ async fn install_tap_formulas(
 
     if args.dry_run {
         for name in formulas {
-            println!("  {} {} [dry-run]", style("✓").green(), name);
+            crate::outln!("  {} {} [dry-run]", style("✓").green(), name);
         }
         return Ok(0);
     }
 
     for name in formulas {
-        println!("  {} {}", style("Installing").yellow(), name);
+        crate::outln!("  {} {}", style("Installing").yellow(), name);
 
         let formula = sync
             .fetch_formula(name)
@@ -518,18 +518,21 @@ async fn install_tap_formulas(
                     Vec::new(),
                 )?;
 
-                installed.add_with_deps(
-                    formula_name,
-                    &formula.version,
-                    formula.revision,
-                    true,
-                    formula.runtime_deps().to_vec(),
-                );
                 // Persist per formula so a later failure cannot leave earlier
-                // tap installs in the Cellar but untracked.
-                installed.save(paths)?;
+                // tap installs in the Cellar but untracked. The short locked
+                // update re-reads the file, so entries recorded by a concurrent
+                // run survive; the caller's snapshot is refreshed from it.
+                *installed = InstalledPackages::update(paths, |state| {
+                    state.add_with_deps(
+                        formula_name,
+                        &formula.version,
+                        formula.revision,
+                        true,
+                        formula.runtime_deps().to_vec(),
+                    );
+                })?;
 
-                println!("  {} {}", style("✓").green(), name,);
+                crate::outln!("  {} {}", style("✓").green(), name,);
 
                 // Cleanup extract directory
                 let _ = std::fs::remove_dir_all(&extract_dir);
@@ -544,7 +547,6 @@ async fn install_tap_formulas(
         }
     }
 
-    installed.save(paths)?;
     Ok(formulas.len())
 }
 
@@ -564,6 +566,9 @@ fn register_cellar_installs(
         return Ok(registered);
     }
 
+    // Decide what to register from the snapshot first; the Cellar scans and
+    // output happen outside the state lock.
+    let mut to_register: Vec<(String, String, u32, bool)> = Vec::new();
     for step in plan.new_packages() {
         let Some(cellar_pkg) = scan_cellar_package(&paths.cellar, &step.name)? else {
             continue;
@@ -574,39 +579,54 @@ fn register_cellar_installs(
             continue;
         }
 
-        // Already in Cellar at target version - register without downloading.
-        // Preserve existing installed_by if already tracked (stout didn't do the install).
-        if let Some(existing) = installed.get(&step.name) {
-            let existing = existing.clone();
-            installed.add_imported(
-                &step.name,
-                &step.version,
-                step.revision,
-                !step.is_dependency,
-                &existing.installed_by,
-                &existing.installed_at,
-                existing.dependencies.clone(),
-            );
-        } else {
-            // Not tracked yet - mark as "brew" since stout didn't install it.
-            installed.add_imported(
-                &step.name,
-                &step.version,
-                step.revision,
-                !step.is_dependency,
-                "brew",
-                &stout_install::cellar::timestamp_to_iso(0),
-                Vec::new(),
-            );
-        }
+        to_register.push((
+            step.name.clone(),
+            step.version.clone(),
+            step.revision,
+            !step.is_dependency,
+        ));
         registered.insert(step.name.clone());
-        println!(
+        crate::outln!(
             "  {} {} {} {}",
             style("✓").green(),
             step.name,
             step.version,
             style("(already installed, registered in stout)").dim()
         );
+    }
+
+    if !to_register.is_empty() {
+        // One locked read-modify-write for the whole batch. Existing
+        // `installed_by` is preserved because stout did not perform the install.
+        *installed = InstalledPackages::update(paths, |state| {
+            for (name, version, revision, requested) in &to_register {
+                match state.get(name) {
+                    Some(existing) => {
+                        let existing = existing.clone();
+                        state.add_imported(
+                            name,
+                            version,
+                            *revision,
+                            *requested,
+                            &existing.installed_by,
+                            &existing.installed_at,
+                            existing.dependencies.clone(),
+                        );
+                    }
+                    // Not tracked yet - mark as "brew" since stout didn't
+                    // install it.
+                    None => state.add_imported(
+                        name,
+                        version,
+                        *revision,
+                        *requested,
+                        "brew",
+                        &stout_install::cellar::timestamp_to_iso(0),
+                        Vec::new(),
+                    ),
+                }
+            }
+        })?;
     }
 
     Ok(registered)
@@ -702,7 +722,7 @@ async fn install_formulas(
                         }
                     }
                     Err(_) => {
-                        eprintln!(
+                        crate::errln!(
                             "\n{} formula '{}' not found in index or any configured tap",
                             style("error:").red().bold(),
                             formula_name
@@ -732,7 +752,7 @@ async fn install_formulas(
     }
 
     // Build dependency graph
-    println!("\n{}...", style("Resolving dependencies").cyan());
+    crate::outln!("\n{}...", style("Resolving dependencies").cyan());
 
     let graph = if args.ignore_dependencies {
         // Only the explicitly requested formulas: never traverse dependencies.
@@ -837,7 +857,7 @@ async fn install_formulas(
             });
         }
         installed.remove(name);
-        println!(
+        crate::outln!(
             "  {} {} {}",
             style("→").yellow(),
             name,
@@ -848,7 +868,7 @@ async fn install_formulas(
     // Show plan
     for step in plan.new_packages() {
         if step.is_dependency {
-            println!(
+            crate::outln!(
                 "  {} {} {} {}",
                 style("+").green(),
                 step.name,
@@ -856,7 +876,7 @@ async fn install_formulas(
                 style("(dependency)").dim()
             );
         } else {
-            println!(
+            crate::outln!(
                 "  {} {} {}",
                 style("✓").green(),
                 step.name,
@@ -867,7 +887,7 @@ async fn install_formulas(
 
     if !plan.already_installed.is_empty() {
         for name in &plan.already_installed {
-            println!(
+            crate::outln!(
                 "  {} {} {}",
                 style("•").dim(),
                 name,
@@ -881,8 +901,19 @@ async fn install_formulas(
     }
 
     if args.dry_run {
-        println!("\n{}", style("Dry run - no changes made.").yellow());
+        crate::outln!("\n{}", style("Dry run - no changes made.").yellow());
         return Ok(installed_count);
+    }
+
+    // Drop the stale entries recorded above from the state file in one locked
+    // update (they are re-added as they are reinstalled). Kept out of the dry
+    // run path, which must not touch state.
+    if !stale_packages.is_empty() {
+        installed = InstalledPackages::update(paths, |state| {
+            for name in &stale_packages {
+                state.remove(name);
+            }
+        })?;
     }
 
     // Targeted Cellar pre-check: detect packages already in Cellar at target version
@@ -892,7 +923,7 @@ async fn install_formulas(
     let platform = super::detect_platform();
 
     // Fetch full formula data and categorize by installation method
-    println!("\n{}...", style("Fetching formula data").cyan());
+    crate::outln!("\n{}...", style("Fetching formula data").cyan());
     let sync = super::index_sync(config, paths)?;
 
     let mut bottle_installs: Vec<(InstallStep, Formula)> = Vec::new();
@@ -922,7 +953,7 @@ async fn install_formulas(
                 != version_string(&step.version, step.revision)
         {
             // Auto-update the index and retry
-            println!(
+            crate::outln!(
                 "\n{} Version mismatch for {} (index: {}, formula: {}). Updating index...",
                 style("!").yellow(),
                 step.name,
@@ -963,7 +994,7 @@ async fn install_formulas(
                 );
             }
 
-            println!(
+            crate::outln!(
                 "  {} Index updated. Continuing with {} {}",
                 style("✓").green(),
                 step.name,
@@ -1053,14 +1084,15 @@ async fn install_formulas(
     // Download bottles in parallel
     let mut bottle_paths = Vec::new();
     if !bottle_specs.is_empty() {
-        println!(
+        crate::outln!(
             "\n{} {} packages...",
             style("Downloading").cyan(),
             bottle_specs.len()
         );
 
         let cache = DownloadCache::new(&paths.stout_dir);
-        let client = DownloadClient::new(cache, config.install.parallel_downloads as usize)?;
+        let client = DownloadClient::new(cache, config.install.parallel_downloads as usize)?
+            .allow_unverified(args.no_verify);
         let progress = Arc::new(ProgressReporter::new());
 
         bottle_paths = client
@@ -1071,7 +1103,7 @@ async fn install_formulas(
 
     // Install bottles (in parallel)
     if !bottle_installs.is_empty() {
-        println!(
+        crate::outln!(
             "\n{} (parallel)...",
             style("Extracting and linking bottles").cyan()
         );
@@ -1103,20 +1135,29 @@ async fn install_formulas(
                 runtime_deps,
             )?;
 
-            installed.add_with_deps(
-                &step.name,
-                &step.version,
-                formula.revision,
-                !step.is_dependency,
-                formula.runtime_deps().to_vec(),
-            );
-            if let Some(bottle) = formula.bottle_for_platform(&platform) {
-                if let Some(pkg) = installed.packages.get_mut(&step.name) {
-                    pkg.bottle_sha256 = Some(bottle.sha256.clone());
+            // Persist after each package (under the state lock) so an error on
+            // a later package cannot discard the state of bottles already
+            // installed, and so a concurrent run's entries are preserved. The
+            // extraction/linking above happened outside the lock.
+            let bottle_sha256 = formula
+                .bottle_for_platform(&platform)
+                .map(|bottle| bottle.sha256.clone());
+            InstalledPackages::update(paths, |state| {
+                state.add_with_deps(
+                    &step.name,
+                    &step.version,
+                    formula.revision,
+                    !step.is_dependency,
+                    formula.runtime_deps().to_vec(),
+                );
+                if let Some(sha) = bottle_sha256 {
+                    if let Some(pkg) = state.packages.get_mut(&step.name) {
+                        pkg.bottle_sha256 = Some(sha);
+                    }
                 }
-            }
+            })?;
             if result.overwritten_files.is_empty() {
-                println!(
+                crate::outln!(
                     "  {} {} {} ({} files linked)",
                     style("✓").green(),
                     step.name,
@@ -1124,7 +1165,7 @@ async fn install_formulas(
                     result.linked_files.len()
                 );
             } else {
-                println!(
+                crate::outln!(
                     "  {} {} {} ({} files linked, {} overwritten)",
                     style("✓").green(),
                     step.name,
@@ -1133,9 +1174,6 @@ async fn install_formulas(
                     result.overwritten_files.len()
                 );
             }
-            // Persist after each package so an error on a later package cannot
-            // discard the state of bottles already installed.
-            installed.save(paths)?;
         }
     }
 
@@ -1147,10 +1185,10 @@ async fn install_formulas(
 
     // Build from source
     if !source_installs.is_empty() {
-        println!("\n{}...", style("Building from source").cyan());
+        crate::outln!("\n{}...", style("Building from source").cyan());
 
         for (step, formula) in &source_installs {
-            println!(
+            crate::outln!(
                 "  {} {} {} (from source)",
                 style("Building").yellow(),
                 step.name,
@@ -1179,27 +1217,28 @@ async fn install_formulas(
                 runtime_deps,
             )?;
 
-            installed.add_with_deps(
-                &step.name,
-                &step.version,
-                formula.revision,
-                !step.is_dependency,
-                formula.runtime_deps().to_vec(),
-            );
-
-            println!("  {} {} {}", style("✓").green(), step.name, step.version);
-            // Persist after each package so an error on a later package cannot
-            // discard the state of source builds already installed.
-            installed.save(paths)?;
+            crate::outln!("  {} {} {}", style("✓").green(), step.name, step.version);
+            // Persist after each package under the state lock so an error on a
+            // later package cannot discard the state of source builds already
+            // installed.
+            InstalledPackages::update(paths, |state| {
+                state.add_with_deps(
+                    &step.name,
+                    &step.version,
+                    formula.revision,
+                    !step.is_dependency,
+                    formula.runtime_deps().to_vec(),
+                );
+            })?;
         }
     }
 
     // Build from HEAD
     if !head_installs.is_empty() {
-        println!("\n{}...", style("Building from HEAD").cyan());
+        crate::outln!("\n{}...", style("Building from HEAD").cyan());
 
         for (step, formula) in &head_installs {
-            println!("  {} {} (from HEAD)", style("Building").yellow(), step.name);
+            crate::outln!("  {} {} (from HEAD)", style("Building").yellow(), step.name);
 
             let result =
                 super::pipeline::build_from_head(&step.name, formula, paths, &build_options)
@@ -1217,28 +1256,26 @@ async fn install_formulas(
                 runtime_deps,
             )?;
 
-            installed.add_head(
-                &step.name,
-                &result.short_sha,
-                &result.commit_sha,
-                !step.is_dependency,
-                formula.runtime_deps().to_vec(),
-            );
-
-            println!(
+            crate::outln!(
                 "  {} {} {}",
                 style("✓").green(),
                 step.name,
                 result.short_sha
             );
-            // Persist after each package so an error on a later package cannot
-            // discard the state of HEAD builds already installed.
-            installed.save(paths)?;
+            // Persist after each package under the state lock so an error on a
+            // later package cannot discard the state of HEAD builds already
+            // installed.
+            InstalledPackages::update(paths, |state| {
+                state.add_head(
+                    &step.name,
+                    &result.short_sha,
+                    &result.commit_sha,
+                    !step.is_dependency,
+                    formula.runtime_deps().to_vec(),
+                );
+            })?;
         }
     }
-
-    // Save state
-    installed.save(paths)?;
 
     // Cleanup downloaded bottles unless --keep-bottles is specified
     if !args.keep_bottles && !bottle_paths.is_empty() {
@@ -1252,7 +1289,7 @@ async fn install_formulas(
             }
         }
         if cleaned > 0 {
-            println!(
+            crate::outln!(
                 "  {} Cleaned up {} of downloaded bottles",
                 style("✓").dim(),
                 format_bytes(cleaned)
@@ -1270,19 +1307,19 @@ async fn install_formulas(
             .unwrap_or(false);
 
         if !patchelf_available && !bottle_installs.is_empty() {
-            println!();
-            println!(
+            crate::outln!();
+            crate::outln!(
                 "  {} {}",
                 style("⚠").yellow().bold(),
                 style("patchelf not found - binaries may not run correctly")
                     .yellow()
                     .bold()
             );
-            println!(
+            crate::outln!(
                 "    {}",
                 style("Install patchelf to fix ELF binaries: sudo apt install patchelf").dim()
             );
-            println!(
+            crate::outln!(
                 "    {}",
                 style("Then reinstall packages: stout reinstall <package>").dim()
             );
@@ -1300,7 +1337,7 @@ async fn install_casks(
     config: &Config,
     paths: &Paths,
 ) -> Result<usize> {
-    println!(
+    crate::outln!(
         "\n{} {} {}...",
         style("Installing").cyan(),
         casks.len(),
@@ -1319,7 +1356,7 @@ async fn install_casks(
         for dl in downloads {
             match dl.error {
                 Some(e) => {
-                    println!(
+                    crate::outln!(
                         "  {} {} - {}",
                         style("✗").red(),
                         style(&dl.token).yellow(),
@@ -1331,7 +1368,7 @@ async fn install_casks(
                     }
                 }
                 None => {
-                    println!("  {} {} [dry-run]", style("✓").green(), dl.token);
+                    crate::outln!("  {} {} [dry-run]", style("✓").green(), dl.token);
                 }
             }
         }
@@ -1361,7 +1398,7 @@ async fn install_casks(
         } = dl;
 
         if let Some(e) = error {
-            println!(
+            crate::outln!(
                 "  {} {} - {}",
                 style("✗").red(),
                 style(&token).yellow(),
@@ -1376,7 +1413,7 @@ async fn install_casks(
             None => continue,
         };
 
-        println!(
+        crate::outln!(
             "  {} {} {}",
             style("→").cyan(),
             style(&token).yellow(),
@@ -1395,7 +1432,7 @@ async fn install_casks(
 
         match install_one_cask(&cask, paths, &install_options).await {
             CaskInstallOutcome::TimedOut => {
-                println!(
+                crate::outln!(
                     "  {} {} - {}",
                     style("✗").red(),
                     style(&token).yellow(),
@@ -1412,10 +1449,10 @@ async fn install_casks(
             }
             CaskInstallOutcome::Installed(_install_path) => {
                 installed_count += 1;
-                println!("  {} {}", style("✓").green(), token);
+                crate::outln!("  {} {}", style("✓").green(), token);
             }
             CaskInstallOutcome::Failed(e) => {
-                println!(
+                crate::outln!(
                     "  {} {} - {}",
                     style("✗").red(),
                     style(&token).yellow(),

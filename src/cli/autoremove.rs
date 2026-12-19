@@ -20,7 +20,7 @@ pub struct Args {
 
 pub async fn run(args: Args) -> Result<()> {
     let CliContext { paths, .. } = CliContext::load()?;
-    let mut installed = InstalledPackages::load(&paths)?;
+    let installed = InstalledPackages::load(&paths)?;
 
     crate::output::say(format!(
         "\n{}...",
@@ -113,6 +113,9 @@ pub async fn run(args: Args) -> Result<()> {
     // Remove orphaned packages
     let mut removed_count = 0;
     let mut failures = 0usize;
+    // Names actually removed, applied to the state file in one locked update
+    // once all the (slow) filesystem work is done.
+    let mut removed: Vec<String> = Vec::new();
     for name in &orphans {
         let pkg = installed
             .get(name)
@@ -149,15 +152,21 @@ pub async fn run(args: Args) -> Result<()> {
             }
         }
 
-        // Remove from installed state
-        installed.remove(name);
+        // Remove from installed state (applied under the state lock below).
+        removed.push(name.clone());
         removed_count += 1;
 
         crate::output::say(format!("  {} Removed {}", style("✓").green(), name));
     }
 
-    // Save updated state
-    installed.save(&paths)?;
+    // Apply the removals to the state file atomically. The `installed`
+    // snapshot above is only used to decide what to remove; re-loading under
+    // the lock keeps concurrent updates made while we were deleting kegs.
+    InstalledPackages::update(&paths, |state| {
+        for name in &removed {
+            state.remove(name);
+        }
+    })?;
 
     crate::output::say(format!(
         "\n{} Removed {} unused dependency{}",

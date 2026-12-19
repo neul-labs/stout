@@ -56,6 +56,10 @@ pub struct DownloadClient {
     semaphore: Arc<Semaphore>,
     /// Cache for OAuth tokens (scope -> (token, expiry))
     token_cache: TokenCache,
+    /// Accept downloads whose metadata has no checksum. Off by default: an
+    /// unverified artifact is a security hole, so callers must opt in (for
+    /// example via `--no-verify`).
+    allow_unverified: bool,
 }
 
 impl DownloadClient {
@@ -76,7 +80,17 @@ impl DownloadClient {
             cache: Arc::new(cache),
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             token_cache: Arc::new(RwLock::new(HashMap::new())),
+            allow_unverified: false,
         })
+    }
+
+    /// Opt in to accepting bottles that have no expected checksum.
+    ///
+    /// Only for explicit user overrides such as `--no-verify`; the default is
+    /// to reject them, since an unverified bottle cannot be trusted.
+    pub fn allow_unverified(mut self, allow: bool) -> Self {
+        self.allow_unverified = allow;
+        self
     }
 
     /// Create with default concurrency (4 concurrent downloads)
@@ -181,6 +195,15 @@ impl DownloadClient {
         // Revision is not part of the current public API; default to 0. A stale
         // same-version bottle is still caught by checksum verification below.
         let revision = 0u32;
+
+        // Fail closed when the metadata carries no checksum. A bottle without
+        // one cannot be authenticated, and silently accepting it would defeat
+        // the rest of the verification chain.
+        if expected_sha256.is_empty() && !self.allow_unverified {
+            return Err(Error::MissingChecksum {
+                path: format!("{name}-{version} ({platform})"),
+            });
+        }
 
         // Check cache first
         if let Some(path) = self.cache.get_bottle(name, version, platform, revision)? {

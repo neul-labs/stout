@@ -89,7 +89,7 @@ pub async fn run(args: Args) -> Result<()> {
 }
 
 async fn run_create(path: PathBuf, force: bool) -> Result<()> {
-    println!(
+    crate::outln!(
         "\n{} prefix at {}...\n",
         style("Creating").cyan().bold(),
         path.display()
@@ -144,21 +144,21 @@ async fn run_create(path: PathBuf, force: bool) -> Result<()> {
     // Register prefix
     register_prefix(&path)?;
 
-    println!("{}", style("Prefix created successfully!").green().bold());
-    println!();
-    println!("{}:", style("Structure").bold());
-    println!("  Cellar:  {}", cellar.display());
-    println!("  bin:     {}", bin.display());
-    println!("  lib:     {}", lib.display());
-    println!("  include: {}", include.display());
-    println!("  share:   {}", share.display());
-    println!();
-    println!("{}:", style("Usage").bold());
-    println!("  stout --prefix={} install <package>", path.display());
-    println!("  stout --prefix={} list", path.display());
-    println!();
-    println!("{}:", style("Add to PATH").bold());
-    println!("  export PATH=\"{}:$PATH\"", bin.display());
+    crate::outln!("{}", style("Prefix created successfully!").green().bold());
+    crate::outln!();
+    crate::outln!("{}:", style("Structure").bold());
+    crate::outln!("  Cellar:  {}", cellar.display());
+    crate::outln!("  bin:     {}", bin.display());
+    crate::outln!("  lib:     {}", lib.display());
+    crate::outln!("  include: {}", include.display());
+    crate::outln!("  share:   {}", share.display());
+    crate::outln!();
+    crate::outln!("{}:", style("Usage").bold());
+    crate::outln!("  stout --prefix={} install <package>", path.display());
+    crate::outln!("  stout --prefix={} list", path.display());
+    crate::outln!();
+    crate::outln!("{}:", style("Add to PATH").bold());
+    crate::outln!("  export PATH=\"{}:$PATH\"", bin.display());
 
     Ok(())
 }
@@ -167,32 +167,32 @@ async fn run_list() -> Result<()> {
     let prefixes = list_prefixes()?;
     let default_prefix = default_prefix()?;
 
-    println!("\n{}\n", style("Known Prefixes").cyan().bold());
+    crate::outln!("\n{}\n", style("Known Prefixes").cyan().bold());
 
     if prefixes.is_empty() {
-        println!("  {}", style("No custom prefixes registered.").dim());
+        crate::outln!("  {}", style("No custom prefixes registered.").dim());
     } else {
         for prefix in &prefixes {
             let is_default = prefix == &default_prefix;
             let exists = prefix.exists();
 
             if is_default {
-                print!("  {} ", style("*").green().bold());
+                crate::outprint!("  {} ", style("*").green().bold());
             } else {
-                print!("    ");
+                crate::outprint!("    ");
             }
 
             if exists {
-                println!("{}", prefix.display());
+                crate::outln!("{}", prefix.display());
             } else {
-                println!("{} {}", prefix.display(), style("(not found)").red());
+                crate::outln!("{} {}", prefix.display(), style("(not found)").red());
             }
         }
     }
 
-    println!();
-    println!("Default prefix: {}", default_prefix.display());
-    println!();
+    crate::outln!();
+    crate::outln!("Default prefix: {}", default_prefix.display());
+    crate::outln!();
 
     Ok(())
 }
@@ -203,7 +203,7 @@ async fn run_remove(path: PathBuf, remove_packages: bool, force: bool) -> Result
     if !path.exists() {
         // Just unregister
         unregister_prefix(&path)?;
-        println!("Prefix unregistered: {}", path.display());
+        crate::outln!("Prefix unregistered: {}", path.display());
         return Ok(());
     }
 
@@ -236,18 +236,18 @@ async fn run_remove(path: PathBuf, remove_packages: bool, force: bool) -> Result
                 bail!("Refusing to delete {}", path.display());
             }
         }
-        println!(
+        crate::outln!(
             "\n{} prefix and packages at {}...\n",
             style("Removing").red().bold(),
             path.display()
         );
         std::fs::remove_dir_all(&path)?;
         unregister_prefix(&path)?;
-        println!("{}", style("Prefix removed.").green());
+        crate::outln!("{}", style("Prefix removed.").green());
     } else {
         // Only the registration was removed; the directory is left intact.
         unregister_prefix(&path)?;
-        println!(
+        crate::outln!(
             "{}",
             style("Prefix unregistered (directory left in place; pass --packages to delete it).")
                 .yellow()
@@ -263,10 +263,10 @@ async fn run_info(path: Option<PathBuf>) -> Result<()> {
         None => default_prefix()?,
     };
 
-    println!("\n{} {}\n", style("Prefix:").cyan().bold(), path.display());
+    crate::outln!("\n{} {}\n", style("Prefix:").cyan().bold(), path.display());
 
     if !path.exists() {
-        println!("  Status: {}", style("Not found").red());
+        crate::outln!("  Status: {}", style("Not found").red());
         return Ok(());
     }
 
@@ -277,8 +277,8 @@ async fn run_info(path: Option<PathBuf>) -> Result<()> {
         0
     };
 
-    println!("  Status: {}", style("Active").green());
-    println!("  Installed packages: {}", pkg_count);
+    crate::outln!("  Status: {}", style("Active").green());
+    crate::outln!("  Installed packages: {}", pkg_count);
 
     // Calculate disk usage
     let mut total_size: u64 = 0;
@@ -296,17 +296,17 @@ async fn run_info(path: Option<PathBuf>) -> Result<()> {
     }
 
     if total_size > 0 {
-        println!(
+        crate::outln!(
             "  Disk usage: {}",
             humansize::format_size(total_size, humansize::BINARY)
         );
     }
 
-    println!();
-    println!("{}:", style("Directories").bold());
-    println!("  Cellar:  {}", cellar.display());
-    println!("  bin:     {}", path.join("bin").display());
-    println!("  lib:     {}", path.join("lib").display());
+    crate::outln!();
+    crate::outln!("{}:", style("Directories").bold());
+    crate::outln!("  Cellar:  {}", cellar.display());
+    crate::outln!("  bin:     {}", path.join("bin").display());
+    crate::outln!("  lib:     {}", path.join("lib").display());
 
     Ok(())
 }
@@ -320,7 +320,7 @@ async fn run_default(path: PathBuf) -> Result<()> {
 
     set_default_prefix(&path)?;
 
-    println!(
+    crate::outln!(
         "{} Default prefix set to: {}",
         style("✓").green().bold(),
         path.display()

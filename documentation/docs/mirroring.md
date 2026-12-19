@@ -119,28 +119,41 @@ server {
 
 ## Using a Mirror
 
+`--mirror` (or `STOUT_MIRROR`) overrides the index base URL. The target must
+serve the **index layout** — `manifest.json`, `formulas/index.db.zst`, and
+`casks/index.db.zst` — for example a signed copy of the
+`neul-labs/stout-index` repository on an internal server.
+
+!!! note "Mirror bundles are not index mirrors"
+    `stout mirror create` produces an offline package bundle with its own
+    manifest. The CLI does not yet install directly from that bundle; point
+    `--mirror` at an index-layout mirror instead.
+
 ### Command Line
 
 ```bash
-stout --mirror=http://localhost:9000 install jq
+# Serve or sync an index-layout mirror at this URL
+stout --mirror=https://packages.internal.example.com/stout-index update
+
+stout --mirror=https://packages.internal.example.com/stout-index install jq
 ```
 
 ### Configuration
 
 ```toml
 [index]
-base_url = "http://localhost:9000/index"
-
-[mirror]
-url = "http://localhost:9000"
+base_url = "https://packages.internal.example.com/stout-index"
+auto_update = false
 ```
 
-### File-based Mirror
+`--mirror` and `STOUT_MIRROR` take precedence over `[index] base_url`.
 
-For truly offline environments:
+### File-based Index Mirror
+
+For truly offline environments, point at a local copy of the index layout:
 
 ```bash
-stout --mirror=file:///mnt/usb/stout-mirror install jq
+stout --mirror=file:///mnt/usb/stout-index install jq
 ```
 
 ---
@@ -215,14 +228,11 @@ tar -xzf stout-mirror.tar.gz
 # Serve locally
 stout mirror serve ./transfer-mirror --port 9000 &
 
-# Configure stout
+# Configure stout for an index-layout mirror
 cat > ~/.stout/config.toml << EOF
 [index]
-base_url = "http://localhost:9000/index"
+base_url = "file:///path/to/stout-index-copy"
 auto_update = false
-
-[mirror]
-url = "http://localhost:9000"
 EOF
 ```
 
@@ -250,10 +260,8 @@ stout install python@3.11 node@20
 
    ```toml
    [index]
-   base_url = "http://build-mirror.internal:9000/index"
-
-   [mirror]
-   url = "http://build-mirror.internal:9000"
+   base_url = "https://build-mirror.internal/stout-index"
+   auto_update = false
    ```
 
 3. **Faster, reproducible builds:**
@@ -400,12 +408,10 @@ Then point clients at the CDN edge:
 
 ```toml
 [index]
-base_url = "https://stout-mirror.cdn.example.com/index"
-
-[mirror]
-url = "https://stout-mirror.cdn.example.com"
+base_url = "https://stout-mirror.cdn.example.com/stout-index"
+auto_update = false
 ```
 
-Because every file in the mirror is signed or checksummed, hosting it on
+Because every file in an index mirror is signed or checksummed, hosting it on
 untrusted infrastructure is safe — tampering will surface as a verification
 failure on the client.

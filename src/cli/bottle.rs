@@ -90,13 +90,14 @@ async fn run_create(
         pkg_info.version
     );
 
+    // The keg directory (and therefore the bottle archive base and filename)
+    // must carry the revision suffix; `pkg_info.version` is the bare version.
+    let version = stout_state::version_string(&pkg_info.version, pkg_info.revision);
+
     // Determine output path
     let output_dir = output.unwrap_or_else(|| PathBuf::from("."));
     let platform = detect_platform();
-    let bottle_name = format!(
-        "{}-{}.{}.bottle.tar.gz",
-        package, pkg_info.version, platform
-    );
+    let bottle_name = format!("{}-{}.{}.bottle.tar.gz", package, version, platform);
     let bottle_path = output_dir.join(&bottle_name);
 
     if bottle_path.exists() && !force {
@@ -107,19 +108,13 @@ async fn run_create(
     }
 
     // Get the installed package path
-    let pkg_path = paths
-        .cellar
-        .join(&package)
-        .join(stout_state::version_string(
-            &pkg_info.version,
-            pkg_info.revision,
-        ));
+    let pkg_path = paths.cellar.join(&package).join(&version);
     if !pkg_path.exists() {
         bail!("Package installation not found at {}", pkg_path.display());
     }
 
     // Create the bottle
-    let result = create_bottle(&pkg_path, &bottle_path, &package, &pkg_info.version)
+    let result = create_bottle(&pkg_path, &bottle_path, &package, &version)
         .context("Failed to create bottle")?;
 
     println!("{}", style("Bottle created successfully!").green().bold());

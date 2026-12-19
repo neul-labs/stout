@@ -39,7 +39,8 @@ async fn main() {
 /// generic failure (1).
 fn fetch_exit_code(e: &stout_fetch::Error) -> i32 {
     match e {
-        stout_fetch::Error::ChecksumMismatch { .. } => 5,
+        stout_fetch::Error::ChecksumMismatch { .. }
+        | stout_fetch::Error::MissingChecksum { .. } => 5,
         _ => 1,
     }
 }
@@ -106,17 +107,27 @@ fn exit_code(err: &anyhow::Error) -> i32 {
 }
 
 async fn run() -> Result<()> {
-    // Initialize logging
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("stout=info".parse().unwrap()))
-        .without_time()
-        .init();
-
     let cli = Cli::parse();
 
     // Wire the global --quiet/--verbose flags into the shared output layer so
     // every command honours them (`stout --quiet install ...`).
     output::init(cli.quiet, cli.verbose);
+
+    // Verbosity also controls tracing: `--verbose` shows debug-level detail
+    // and `--quiet` hides informational logs. `RUST_LOG` still overrides.
+    let default_level = if cli.verbose {
+        "stout=debug"
+    } else if cli.quiet {
+        "stout=warn"
+    } else {
+        "stout=info"
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::from_default_env().add_directive(default_level.parse().unwrap()),
+        )
+        .without_time()
+        .init();
 
     // Refuse to run state-mutating commands as root (as Homebrew does), since
     // they create root-owned files in ~/.stout/, the Cellar, and /Applications.
@@ -149,6 +160,12 @@ async fn run() -> Result<()> {
     // Set STOUT_PREFIX environment variable if custom prefix is specified
     if let Some(ref prefix) = cli.prefix {
         std::env::set_var("STOUT_PREFIX", prefix);
+    }
+
+    // Same for the alternative index base URL, so `CliContext` and
+    // `index_sync` pick it up without threading a flag through every command.
+    if let Some(ref mirror) = cli.mirror {
+        std::env::set_var("STOUT_MIRROR", mirror);
     }
 
     cli.command.run().await

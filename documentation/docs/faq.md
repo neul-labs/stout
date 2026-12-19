@@ -264,15 +264,18 @@ parallel_downloads = 8
 
 ### How do I use a mirror?
 
+Point stout at an index-layout mirror (one that serves `manifest.json`,
+`formulas/index.db.zst`, and `casks/index.db.zst`):
+
 ```bash
-stout --mirror=http://mirror.example.com install jq
+stout --mirror=https://mirror.example.com/stout-index install jq
 ```
 
 Or in config:
 
 ```toml
-[mirror]
-url = "http://mirror.example.com"
+[index]
+base_url = "https://mirror.example.com/stout-index"
 ```
 
 ---

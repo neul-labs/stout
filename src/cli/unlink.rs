@@ -32,7 +32,7 @@ pub async fn run(args: Args) -> Result<()> {
         bail!("Cellar path does not exist: {}", install_path.display());
     }
 
-    println!(
+    crate::outln!(
         "{} Unlinking {} {}",
         style("==>").blue().bold(),
         style(&args.formula).cyan(),
@@ -40,16 +40,16 @@ pub async fn run(args: Args) -> Result<()> {
     );
 
     if args.dry_run {
-        println!("{}", style("Dry run - no changes made").yellow());
+        crate::outln!("{}", style("Dry run - no changes made").yellow());
         return Ok(());
     }
 
     let unlinked = unlink_package(&install_path, &paths.prefix)?;
 
     if unlinked.is_empty() {
-        println!("{}", style("No files were unlinked.").dim());
+        crate::outln!("{}", style("No files were unlinked.").dim());
     } else {
-        println!("{} Unlinked {} files", style("✓").green(), unlinked.len());
+        crate::outln!("{} Unlinked {} files", style("✓").green(), unlinked.len());
     }
 
     Ok(())

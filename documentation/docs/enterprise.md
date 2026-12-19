@@ -161,10 +161,10 @@ base_url = "http://localhost:9000"
 auto_update = false
 ```
 
-Or use file:// URLs:
+Or use file:// URLs pointing at an index-layout copy:
 
 ```bash
-stout --mirror=file:///mnt/usb/stout-mirror install jq
+stout --mirror=file:///mnt/usb/stout-index install jq
 ```
 
 ### Verify Mirror Integrity

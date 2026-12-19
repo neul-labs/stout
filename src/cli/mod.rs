@@ -63,7 +63,16 @@ impl CliContext {
     /// Load paths and config without creating directories.
     pub fn load() -> anyhow::Result<Self> {
         let paths = Paths::default();
-        let config = Config::load(&paths)?;
+        let mut config = Config::load(&paths)?;
+
+        // `--mirror` / `STOUT_MIRROR` overrides the index base URL. The flag is
+        // exported into the environment in `main`, so both spellings land here
+        // and every command that already uses `CliContext` or `index_sync`
+        // honours the override.
+        if let Some(url) = std::env::var_os("STOUT_MIRROR") {
+            config.index.base_url = url.to_string_lossy().into_owned();
+        }
+
         Ok(Self { paths, config })
     }
 
@@ -107,6 +116,13 @@ pub struct Cli {
     /// Suppress output
     #[arg(short, long, global = true)]
     pub quiet: bool,
+
+    /// Use an alternative index base URL (a mirror)
+    ///
+    /// The URL must serve the same layout as the upstream index
+    /// (`manifest.json`, `formulas/index.db.zst`, `casks/index.db.zst`).
+    #[arg(long, global = true, env = "STOUT_MIRROR")]
+    pub mirror: Option<String>,
 
     /// Use a custom installation prefix
     #[arg(long, global = true, env = "STOUT_PREFIX")]
@@ -181,9 +197,9 @@ define_commands! {
     /// Switch between installed versions of a package
     Switch(switch) => "switch", true,
     /// Pin packages to prevent upgrades
-    Pin(pin) => "pin", false,
+    Pin(pin) => "pin", true,
     /// Unpin packages to allow upgrades
-    Unpin(unpin) => "unpin", false,
+    Unpin(unpin) => "unpin", true,
     /// Link a package (create symlinks)
     Link(link) => "link", true,
     /// Unlink a package (remove symlinks)
@@ -197,7 +213,7 @@ define_commands! {
     /// Manage lockfiles for reproducible environments
     Lock(lock) => "lock", true,
     /// Manage background services
-    Services(services) => "services", false,
+    Services(services) => "services", true,
     /// Check system health
     Doctor(doctor) => "doctor", true,
     /// Show stout configuration
@@ -213,7 +229,7 @@ define_commands! {
     /// Audit packages for known vulnerabilities
     Audit(audit) => "audit", false,
     /// Manage offline mirrors
-    Mirror(mirror) => "mirror", false,
+    Mirror(mirror) => "mirror", true,
     /// Create and manage bottles (binary packages)
     Bottle(bottle) => "bottle", true,
     /// Create a new formula or cask from a URL
@@ -245,5 +261,47 @@ mod tests {
         assert!(!list.command.mutates_state());
         let search = Cli::try_parse_from(["stout", "search", "jq"]).unwrap();
         assert!(!search.command.mutates_state());
+    }
+
+    #[test]
+    fn commands_that_write_state_are_flagged() {
+        use clap::Parser;
+
+        // Each of these writes installed.toml, persistent launchd state, or
+        // mirror contents, so the root guard must treat them as mutating.
+        for args in [
+            vec!["stout", "pin", "jq"],
+            vec!["stout", "unpin", "jq"],
+            vec!["stout", "services", "start", "jq"],
+            vec!["stout", "mirror", "info", "/tmp/m"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(cli.command.mutates_state(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn global_mirror_flag_is_accepted_before_and_after_the_subcommand() {
+        use clap::Parser;
+
+        let before = Cli::try_parse_from([
+            "stout",
+            "--mirror",
+            "https://mirror.example.com",
+            "install",
+            "jq",
+        ])
+        .unwrap();
+        assert_eq!(before.mirror.as_deref(), Some("https://mirror.example.com"));
+
+        let after = Cli::try_parse_from([
+            "stout",
+            "install",
+            "jq",
+            "--mirror",
+            "file:///srv/stout-index",
+        ])
+        .unwrap();
+        assert_eq!(after.mirror.as_deref(), Some("file:///srv/stout-index"));
     }
 }

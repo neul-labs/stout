@@ -63,14 +63,22 @@ pub async fn download_cask_artifact(
     // truncation detection, atomic publish, and retry/backoff on transient
     // failures (the cask path previously had none of the retry behaviour).
     // An empty hash is malformed metadata, not "no checksum": refuse it
-    // rather than silently downloading an unverified artifact.
+    // rather than silently downloading an unverified artifact. `Some("no_check")`
+    // (from `--no-verify`) is the only explicit opt-out; metadata without a
+    // checksum is a hard error.
     let expected_sha256 = match expected_sha256 {
         Some("") => {
             return Err(Error::InstallFailed(format!(
                 "cask '{token}' has an empty sha256; refusing unverified download"
             )))
         }
-        other => other.filter(|s| *s != "no_check"),
+        None => {
+            return Err(Error::InstallFailed(format!(
+                "cask '{token}' has no sha256; refusing unverified download \
+                 (pass --no-verify to override)"
+            )))
+        }
+        other => other,
     };
 
     let downloader = stout_fetch::FileDownloader::new()?;
@@ -278,6 +286,31 @@ mod tests {
         assert_eq!(
             detect_artifact_type_from_magic(write_temp(&data, "dmg").path()),
             Some(ArtifactType::Dmg)
+        );
+    }
+}
+
+#[cfg(test)]
+mod fail_closed_tests {
+    use super::*;
+
+    /// Cask metadata without a checksum must be refused before downloading.
+    #[tokio::test]
+    async fn missing_checksum_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = download_cask_artifact(
+            "http://127.0.0.1:9/nope",
+            tmp.path(),
+            "some-cask",
+            None,
+            ArtifactType::Zip,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            err.to_string().contains("no sha256"),
+            "unexpected error: {err}"
         );
     }
 }

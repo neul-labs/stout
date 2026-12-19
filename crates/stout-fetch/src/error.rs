@@ -17,6 +17,12 @@ pub enum Error {
         actual: String,
     },
 
+    #[error(
+        "No checksum available for {path}: refusing to accept an unverified download \
+         (pass --no-verify to override)"
+    )]
+    MissingChecksum { path: String },
+
     #[error("Download failed: {0}")]
     DownloadFailed(String),
 
