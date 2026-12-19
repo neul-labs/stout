@@ -24,14 +24,28 @@ pub async fn run(args: Args) -> Result<()> {
 
     let config = Config::load(&paths)?;
 
-    // Use permissive security if --insecure flag is set (hidden, for dev only)
-    let sync = if args.insecure {
+    // Signature verification may only be skipped through an explicit,
+    // deliberately awkward escape hatch: the operator must both pass
+    // `--insecure` *and* set STOUT_ALLOW_INSECURE_INDEX, and it is always
+    // called out loudly.
+    if args.insecure {
+        if std::env::var_os("STOUT_ALLOW_INSECURE_INDEX").is_none() {
+            anyhow::bail!(
+                "--insecure disables signature verification. Set \
+                 STOUT_ALLOW_INSECURE_INDEX=1 to confirm you understand the risk \
+                 (intended for local testing only)."
+            );
+        }
         eprintln!(
             "{}",
-            style("WARNING: Running without signature verification")
-                .yellow()
+            style("WARNING: Running without signature verification (STOUT_ALLOW_INSECURE_INDEX) — the index is UNTRUSTED")
+                .red()
                 .bold()
         );
+    }
+
+    // Use permissive security if --insecure was explicitly confirmed.
+    let sync = if args.insecure {
         IndexSync::permissive(Some(&config.index.base_url), &paths.stout_dir)?
     } else {
         IndexSync::with_security_policy(

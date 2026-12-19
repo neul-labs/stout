@@ -41,6 +41,11 @@ pub struct Args {
     /// Path to Brewfile (default: ./Brewfile)
     #[arg(long, short, global = true)]
     pub file: Option<PathBuf>,
+
+    /// Evaluate the Brewfile as Ruby (full DSL support). This executes the
+    /// file as code as your user — only use it for Brewfiles you trust.
+    #[arg(long, global = true)]
+    pub trust: bool,
 }
 
 #[derive(Subcommand)]
@@ -130,16 +135,17 @@ pub struct CleanupArgs {
 
 pub async fn run(args: Args) -> Result<()> {
     let brewfile_path = args.file.unwrap_or_else(|| PathBuf::from("Brewfile"));
+    let trust = args.trust;
 
     match args.command {
         Some(BundleCommand::Install(install_args)) => {
-            run_install(&brewfile_path, install_args).await
+            run_install(&brewfile_path, install_args, trust).await
         }
         Some(BundleCommand::Dump(dump_args)) => run_dump(&brewfile_path, dump_args).await,
-        Some(BundleCommand::Check(check_args)) => run_check(&brewfile_path, check_args).await,
-        Some(BundleCommand::List(list_args)) => run_list(&brewfile_path, list_args).await,
+        Some(BundleCommand::Check(check_args)) => run_check(&brewfile_path, check_args, trust).await,
+        Some(BundleCommand::List(list_args)) => run_list(&brewfile_path, list_args, trust).await,
         Some(BundleCommand::Cleanup(cleanup_args)) => {
-            run_cleanup(&brewfile_path, cleanup_args).await
+            run_cleanup(&brewfile_path, cleanup_args, trust).await
         }
         None => {
             // Default: install
@@ -152,9 +158,19 @@ pub async fn run(args: Args) -> Result<()> {
                     no_brew: false,
                     no_cask: false,
                 },
+                trust,
             )
             .await
         }
+    }
+}
+
+/// Parse a Brewfile, evaluating it as Ruby only when the user opted in.
+fn parse_brewfile(path: &Path, trust: bool) -> Result<Brewfile> {
+    if trust {
+        Brewfile::parse_trusted(path).map_err(Into::into)
+    } else {
+        Brewfile::parse(path).map_err(Into::into)
     }
 }
 
@@ -169,10 +185,10 @@ fn default_tap_url(name: &str) -> String {
     }
 }
 
-async fn run_install(brewfile_path: &Path, args: InstallArgs) -> Result<()> {
+async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Result<()> {
     println!("{} {}...", style("Parsing").cyan(), brewfile_path.display());
 
-    let brewfile = Brewfile::parse(brewfile_path)
+    let brewfile = parse_brewfile(brewfile_path, trust)
         .context(format!("Failed to parse {}", brewfile_path.display()))?;
 
     if brewfile.is_empty() {
@@ -423,8 +439,8 @@ async fn run_dump(brewfile_path: &Path, args: DumpArgs) -> Result<()> {
     Ok(())
 }
 
-async fn run_check(brewfile_path: &Path, args: CheckArgs) -> Result<()> {
-    let brewfile = Brewfile::parse(brewfile_path)?;
+async fn run_check(brewfile_path: &Path, args: CheckArgs, trust: bool) -> Result<()> {
+    let brewfile = parse_brewfile(brewfile_path, trust)?;
 
     let paths = Paths::default();
     let installed = InstalledPackages::load(&paths)?;
@@ -478,8 +494,8 @@ async fn run_check(brewfile_path: &Path, args: CheckArgs) -> Result<()> {
     std::process::exit(1);
 }
 
-async fn run_list(brewfile_path: &Path, args: ListArgs) -> Result<()> {
-    let brewfile = Brewfile::parse(brewfile_path)?;
+async fn run_list(brewfile_path: &Path, args: ListArgs, trust: bool) -> Result<()> {
+    let brewfile = parse_brewfile(brewfile_path, trust)?;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&brewfile)?);
@@ -524,8 +540,8 @@ async fn run_list(brewfile_path: &Path, args: ListArgs) -> Result<()> {
     Ok(())
 }
 
-async fn run_cleanup(brewfile_path: &Path, args: CleanupArgs) -> Result<()> {
-    let brewfile = Brewfile::parse(brewfile_path)?;
+async fn run_cleanup(brewfile_path: &Path, args: CleanupArgs, trust: bool) -> Result<()> {
+    let brewfile = parse_brewfile(brewfile_path, trust)?;
 
     let paths = Paths::default();
     let installed = InstalledPackages::load(&paths)?;

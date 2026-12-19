@@ -1,8 +1,10 @@
 //! Brewfile parser
 //!
-//! Parses Homebrew Brewfile format with two strategies:
-//! 1. Ruby parser (full compatibility) - shells out to Ruby
-//! 2. Rust parser (fallback) - handles common cases
+//! Parses the Homebrew Brewfile format with two strategies:
+//! 1. Static Rust parser (default) - handles common cases without executing
+//!    the file. `Brewfile::parse` always uses this.
+//! 2. Ruby parser (opt-in via `Brewfile::parse_trusted`) - full DSL
+//!    compatibility, but evaluates the Brewfile as Ruby code.
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -109,26 +111,48 @@ pub struct VscodeEntry {
 }
 
 impl Brewfile {
-    /// Parse a Brewfile from the given path
+    /// Parse a Brewfile from the given path using the safe, static parser.
+    ///
+    /// This never executes the Brewfile. Options that the static parser does
+    /// not understand are ignored (with a warning); if you need full Homebrew
+    /// DSL compatibility and trust the file's origin, use [`Self::parse_trusted`].
     pub fn parse(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Err(Error::BrewfileNotFound(path.display().to_string()));
         }
 
-        // Try Ruby parser first (full compatibility)
+        debug!("Parsing Brewfile with static parser (Ruby evaluation disabled)");
+        Self::parse_with_rust(path)
+    }
+
+    /// Parse a Brewfile by evaluating it as Ruby for full DSL compatibility.
+    ///
+    /// # Safety / trust
+    ///
+    /// A Brewfile can contain arbitrary Ruby, so this **executes untrusted
+    /// code** as the current user. Only call this for files whose origin you
+    /// trust, and gate it behind an explicit user opt-in. If Ruby is
+    /// unavailable or the file fails to evaluate, this falls back to the safe
+    /// static parser.
+    pub fn parse_trusted(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Err(Error::BrewfileNotFound(path.display().to_string()));
+        }
+
         match Self::parse_with_ruby(path) {
             Ok(bf) => {
                 debug!("Parsed Brewfile with Ruby parser");
-                return Ok(bf);
+                Ok(bf)
             }
             Err(e) => {
-                debug!("Ruby parser failed: {}, trying Rust parser", e);
+                debug!("Ruby parser failed: {}", e);
+                warn!(
+                    "Ruby parser unavailable or failed; using static parser \
+                     (some options may be ignored)"
+                );
+                Self::parse_with_rust(path)
             }
         }
-
-        // Fall back to Rust parser
-        warn!("Ruby not available, using basic Rust parser (some options may be ignored)");
-        Self::parse_with_rust(path)
     }
 
     /// Parse Brewfile using Ruby for full DSL compatibility
@@ -405,6 +429,29 @@ mod tests {
             parse_mas_entry("\"Xcode\", id: 497799835"),
             Some(("Xcode".to_string(), 497799835))
         );
+    }
+
+    #[test]
+    fn test_static_parse_does_not_execute_brewfile() {
+        let dir = std::env::temp_dir().join(format!("stout-bundle-rce-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("pwned");
+        let brewfile = dir.join("Brewfile");
+        std::fs::write(
+            &brewfile,
+            format!("brew \"jq\"\nFile.write({:?}, \"x\")\n", marker),
+        )
+        .unwrap();
+
+        let parsed = Brewfile::parse(&brewfile).unwrap();
+        assert!(parsed.brews.iter().any(|b| b.name == "jq"));
+        assert!(
+            !marker.exists(),
+            "the default parser must never execute the Brewfile"
+        );
+
+        let _ = std::fs::remove_file(&brewfile);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

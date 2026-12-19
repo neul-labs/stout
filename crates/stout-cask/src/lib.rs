@@ -26,6 +26,7 @@ pub use install::{
 };
 pub use state::{now_timestamp, InstalledCask, InstalledCasks};
 use stout_index::Cask;
+use std::path::PathBuf;
 
 /// Reject cask tokens that could escape a directory when used as a filename
 /// (e.g. a server-supplied token of `../../x` from an untrusted index).
@@ -34,6 +35,20 @@ pub(crate) fn is_safe_filename_component(token: &str) -> bool {
         return false;
     }
     !token.contains('/') && !token.contains('\\') && !token.contains('\0')
+}
+
+/// Home-directory locations where casks legitimately install artifacts.
+///
+/// Deliberately excludes the home directory itself (and therefore things like
+/// `~/.ssh`, `~/Documents`, or dotfiles), so a hostile cask cannot write to or
+/// delete them.
+#[cfg(target_os = "macos")]
+pub(crate) fn home_artifact_roots() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    const SUBDIRS: &[&str] = &["Library", "bin", ".local/bin", ".local/share"];
+    SUBDIRS.iter().map(|sub| home.join(sub)).collect()
 }
 
 /// Detect the artifact type from a URL or path.

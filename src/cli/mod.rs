@@ -300,6 +300,35 @@ impl Command {
             Command::Prefix(_) => "prefix",
         }
     }
+
+    /// Whether this command can modify on-disk state (Cellar, cask apps, state
+    /// files). Used to refuse running such commands as root, matching Homebrew.
+    pub fn mutates_state(&self) -> bool {
+        matches!(
+            self,
+            Command::Install(_)
+                | Command::Uninstall(_)
+                | Command::Reinstall(_)
+                | Command::Upgrade(_)
+                | Command::Update(_)
+                | Command::Autoremove(_)
+                | Command::Cleanup(_)
+                | Command::Rollback(_)
+                | Command::Switch(_)
+                | Command::Link(_)
+                | Command::Unlink(_)
+                | Command::Import(_)
+                | Command::Sync(_)
+                | Command::Doctor(_)
+                | Command::Cask(_)
+                | Command::Bundle(_)
+                | Command::Snapshot(_)
+                | Command::Tap(_)
+                | Command::Prefix(_)
+                | Command::Bottle(_)
+                | Command::Create(_)
+        )
+    }
 }
 
 #[cfg(test)]
@@ -321,5 +350,20 @@ mod tests {
     fn unknown_macos_majors_return_none() {
         assert_eq!(macos_codename_for_major(10), None);
         assert_eq!(macos_codename_for_major(999), None);
+    }
+
+    #[test]
+    fn mutating_commands_are_flagged() {
+        use clap::Parser;
+
+        let install = Cli::try_parse_from(["stout", "install", "jq"]).unwrap();
+        assert!(install.command.mutates_state());
+        let uninstall = Cli::try_parse_from(["stout", "uninstall", "jq"]).unwrap();
+        assert!(uninstall.command.mutates_state());
+
+        let list = Cli::try_parse_from(["stout", "list"]).unwrap();
+        assert!(!list.command.mutates_state());
+        let search = Cli::try_parse_from(["stout", "search", "jq"]).unwrap();
+        assert!(!search.command.mutates_state());
     }
 }

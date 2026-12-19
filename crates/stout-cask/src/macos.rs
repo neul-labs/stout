@@ -71,9 +71,7 @@ fn allowed_roots(appdir: &Path, prefix: &Path) -> Vec<PathBuf> {
         PathBuf::from("/usr/local"),
         PathBuf::from("/opt/homebrew"),
     ];
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home);
-    }
+    roots.extend(crate::home_artifact_roots());
     roots
 }
 
@@ -1467,6 +1465,26 @@ mod tests {
         assert!(safe_join(root, "a/../../etc").is_err());
         assert!(safe_join(root, "/etc/passwd").is_err());
         assert!(safe_join(root, "").is_err());
+    }
+
+    #[test]
+    fn allowed_roots_exclude_sensitive_home_paths() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let roots = allowed_roots(
+            &PathBuf::from("/Applications"),
+            &PathBuf::from("/opt/homebrew"),
+        );
+
+        // Sensitive home locations are no longer allowlisted.
+        assert!(confine_dest(&home.join(".ssh/authorized_keys"), &roots).is_err());
+        assert!(confine_dest(&home.join("Documents/notes.txt"), &roots).is_err());
+        assert!(confine_dest(&home.join(".zshrc"), &roots).is_err());
+
+        // Legitimate cask destinations remain allowed.
+        assert!(confine_dest(&home.join("Library/Fonts/Example.ttf"), &roots).is_ok());
+        assert!(confine_dest(&home.join(".local/bin/tool"), &roots).is_ok());
     }
 
     #[test]

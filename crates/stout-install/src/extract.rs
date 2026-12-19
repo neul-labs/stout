@@ -329,24 +329,80 @@ fn is_macho_binary(path: &Path) -> bool {
     }
     false
 }
+/// Resolve an external relocation tool to an absolute path.
+///
+/// Trusted system directories are searched first. `PATH` is only consulted as a
+/// fallback and entries that look like they belong to a stout prefix / Cellar
+/// are skipped, so an installed package cannot shadow a tool (for example by
+/// dropping a fake `patchelf` into `<prefix>/bin`, which is commonly on `PATH`).
+fn trusted_tool_path(name: &str) -> Option<PathBuf> {
+    const TRUSTED_DIRS: &[&str] = &[
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/home/linuxbrew/.linuxbrew/bin",
+    ];
+    for dir in TRUSTED_DIRS {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        if is_untrusted_prefix_dir(&dir) {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Whether a `PATH` directory looks like a stout prefix/Cellar location, where a
+/// malicious package could plant a tool shadowing a system binary.
+fn is_untrusted_prefix_dir(dir: &Path) -> bool {
+    if let Some(prefix) = std::env::var_os("STOUT_PREFIX") {
+        let prefix = Path::new(&prefix);
+        if !prefix.as_os_str().is_empty() && dir.starts_with(prefix) {
+            return true;
+        }
+    }
+    let s = dir.to_string_lossy();
+    s.contains("/Cellar/")
+        || s.ends_with("/Cellar")
+        || s.contains("/.stout/")
+        || s.contains("/stout/bin")
+}
+
+/// Build a `Command` for an external tool, preferring a trusted absolute path.
+fn tool_command(name: &str) -> std::process::Command {
+    match trusted_tool_path(name) {
+        Some(path) => std::process::Command::new(path),
+        None => std::process::Command::new(name),
+    }
+}
+
 /// Relocate ELF binary using patchelf
 fn relocate_elf_binary(path: &Path, prefix: &str) -> Result<bool> {
-    // Check if patchelf is available
-    let patchelf = std::process::Command::new("patchelf")
-        .arg("--version")
-        .output();
-
-    if patchelf.is_err() {
-        // patchelf not available, skip with warning
+    // Resolve patchelf from trusted locations only; refuse to fall back to a
+    // PATH-discovered binary inside a stout prefix.
+    let Some(patchelf) = trusted_tool_path("patchelf") else {
         warn!(
             "patchelf not found - ELF binaries may not work correctly. \
              Install patchelf for proper binary relocation."
         );
         return Ok(false);
-    }
+    };
 
     // Read current interpreter
-    let output = std::process::Command::new("patchelf")
+    let output = std::process::Command::new(&patchelf)
         .arg("--print-interpreter")
         .arg(path)
         .output();
@@ -386,7 +442,7 @@ fn relocate_elf_binary(path: &Path, prefix: &str) -> Result<bool> {
     };
 
     // Set the new interpreter
-    let result = std::process::Command::new("patchelf")
+    let result = std::process::Command::new(&patchelf)
         .arg("--set-interpreter")
         .arg(&final_interp)
         .arg(path)
@@ -689,7 +745,7 @@ fn should_skip_scan(path: &Path) -> bool {
 
 #[cfg(target_os = "macos")]
 fn parse_macho_load_commands(path: &Path) -> Result<Vec<MachLoadCommand>> {
-    let output = std::process::Command::new("otool")
+    let output = tool_command("otool")
         .arg("-l")
         .arg(path)
         .output()
@@ -870,24 +926,24 @@ fn relocate_macho_binary(path: &Path, prefix: &str, cellar: &str) -> Result<bool
                 let new_path = replace_homebrew_placeholders(old_path, prefix, cellar);
 
                 let result = match lc {
-                    MachLoadCommand::DylibId(_) => std::process::Command::new("install_name_tool")
+                    MachLoadCommand::DylibId(_) => tool_command("install_name_tool")
                         .args(["-id", &new_path])
                         .arg(path)
                         .output(),
                     MachLoadCommand::LoadDylib(_) => {
-                        std::process::Command::new("install_name_tool")
+                        tool_command("install_name_tool")
                             .args(["-change", old_path, &new_path])
                             .arg(path)
                             .output()
                     }
                     MachLoadCommand::Rpath(_) => {
                         // Rpath needs delete + add (no in-place replace)
-                        let del = std::process::Command::new("install_name_tool")
+                        let del = tool_command("install_name_tool")
                             .args(["-delete_rpath", old_path])
                             .arg(path)
                             .output();
                         if del.as_ref().is_ok_and(|o| o.status.success()) {
-                            std::process::Command::new("install_name_tool")
+                            tool_command("install_name_tool")
                                 .args(["-add_rpath", &new_path])
                                 .arg(path)
                                 .output()
@@ -987,7 +1043,7 @@ fn relocate_macho_binary(path: &Path, prefix: &str, cellar: &str) -> Result<bool
     // Step 4: Ad-hoc re-sign to fix invalidated code signature.
     // install_name_tool also invalidates signatures, so this covers both steps.
     if modified {
-        match std::process::Command::new("codesign")
+        match tool_command("codesign")
             .args(["--force", "--sign", "-"])
             .arg(path)
             .output()
@@ -1096,4 +1152,32 @@ pub(crate) fn create_dir_all_force(path: &Path) -> std::io::Result<()> {
 
     // Now create directories
     std::fs::create_dir_all(path)
+}
+
+#[cfg(test)]
+mod tool_resolution_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_path_entries_inside_a_stout_prefix() {
+        assert!(is_untrusted_prefix_dir(Path::new(
+            "/opt/homebrew/Cellar/jq/1.7/bin"
+        )));
+        assert!(is_untrusted_prefix_dir(Path::new(
+            "/home/u/.stout/prefix/bin"
+        )));
+        assert!(is_untrusted_prefix_dir(Path::new("/x/stout/bin")));
+        assert!(!is_untrusted_prefix_dir(Path::new("/usr/bin")));
+        assert!(!is_untrusted_prefix_dir(Path::new("/opt/homebrew/bin")));
+    }
+
+    #[test]
+    fn trusted_tool_returns_absolute_path_when_found() {
+        // System relocation tools live in /usr/bin on macOS; on other platforms
+        // they may be absent, in which case the resolver returns None.
+        if cfg!(target_os = "macos") {
+            let path = trusted_tool_path("otool").expect("otool should be found");
+            assert!(path.is_absolute());
+        }
+    }
 }
