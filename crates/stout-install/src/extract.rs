@@ -7,10 +7,134 @@ use rayon::prelude::*;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tar::{Archive, EntryType};
 use tracing::{debug, info, warn};
+
+/// Returns true if `s` is safe to use as a single path component beneath a
+/// trusted root: non-empty, not `.`/`..`, no path separators, no NUL.
+pub(crate) fn is_safe_component(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('\0')
+        && !Path::new(s).is_absolute()
+}
+
+/// Reject archive entry paths that are absolute or contain `..`/prefix
+/// components. Only normal components (plus `.`) are allowed.
+fn validate_relative_path(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(Error::InvalidBottle("empty path in bottle".to_string()));
+    }
+    for component in path.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => {
+                return Err(Error::InvalidBottle(format!(
+                    "unsafe path in bottle: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lexically normalize a path (resolve `.` and `..`) without touching the
+/// filesystem. Symlinks are *not* followed.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Ensure a symlink target does not escape `cellar`.
+///
+/// `dest` is the symlink's own path; relative targets are resolved against its
+/// parent directory exactly as the OS would at link-follow time.
+fn validate_symlink_target(cellar: &Path, dest: &Path, link_name: &Path) -> Result<()> {
+    if link_name.as_os_str().is_empty() {
+        return Err(Error::InvalidBottle("empty symlink target".to_string()));
+    }
+    let resolved = if link_name.is_absolute() {
+        normalize_lexical(link_name)
+    } else {
+        let parent = dest.parent().unwrap_or(cellar);
+        normalize_lexical(&parent.join(link_name))
+    };
+    let cellar_norm = normalize_lexical(cellar);
+    if !resolved.starts_with(&cellar_norm) {
+        return Err(Error::InvalidBottle(format!(
+            "symlink target '{}' escapes cellar (resolves to {})",
+            link_name.display(),
+            resolved.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Ensure a hardlink target (a path relative to the archive root, i.e. relative
+/// to `cellar`) stays within `cellar`.
+fn validate_hardlink_target(cellar: &Path, link_name: &Path) -> Result<()> {
+    validate_relative_path(link_name)?;
+    let cellar_norm = normalize_lexical(cellar);
+    let resolved = normalize_lexical(&cellar.join(link_name));
+    if !resolved.starts_with(&cellar_norm) {
+        return Err(Error::InvalidBottle(format!(
+            "hardlink target '{}' escapes cellar",
+            link_name.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse to operate if `base`/`component[0]`/.../`component[n]` traverses a
+/// symlink. This prevents pre-existing symlinks in the cellar from redirecting
+/// an operation outside the trusted tree.
+fn reject_symlinked_ancestor(base: &Path, components: &[&str]) -> Result<()> {
+    let mut current = base.to_path_buf();
+    for component in components {
+        current.push(component);
+        if current
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(Error::InvalidName(format!(
+                "refusing to operate through symlinked path: {}",
+                current.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Remove an existing file/directory/symlink at `dest` if present.
+///
+/// Uses `symlink_metadata` so that symlinks are removed as links rather than
+/// being followed (which could delete the link's target).
+fn remove_existing(dest: &Path) -> Result<()> {
+    if let Ok(meta) = dest.symlink_metadata() {
+        if meta.file_type().is_dir() {
+            std::fs::remove_dir_all(dest)?;
+        } else {
+            std::fs::remove_file(dest)?;
+        }
+    }
+    Ok(())
+}
 
 /// Extract a bottle tarball to the Cellar
 ///
@@ -40,28 +164,50 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
     // hardlinks are collected and resolved in a post-pass. This is required
     // because tar entries stream from a gzip decoder — storing entries for
     // a second pass would consume and invalidate their data.
+    //
+    // Security: every entry path is validated to stay within the cellar, and
+    // extraction goes through `Entry::unpack_in(cellar)` which refuses `..`,
+    // absolute paths, and symlinks that would escape the destination.
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.to_path_buf();
 
-        // Determine install path from the first entry
+        // Reject any path with `..`/root/prefix components up-front.
+        validate_relative_path(&path)?;
+
+        // Determine install path from the first entry that has both a package
+        // name and version component (e.g. `wget/1.24.5/...`).
         if install_path.is_none() {
-            if let Some(component) = path.components().next() {
-                let pkg_name = component.as_os_str().to_string_lossy();
-                // The path inside the tarball is like `wget/1.24.5/...`
-                // We want to extract to `<cellar>/wget/1.24.5/...`
-                if let Some(second) = path.components().nth(1) {
-                    let version = second.as_os_str().to_string_lossy();
-                    let dest_path = cellar.join(&*pkg_name).join(&*version);
+            let normals: Vec<&std::ffi::OsStr> = path
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
 
-                    // Remove existing directory (from previous failed/partial install)
-                    if dest_path.exists() {
-                        debug!("Removing existing directory: {}", dest_path.display());
-                        std::fs::remove_dir_all(&dest_path)?;
-                    }
-
-                    install_path = Some(dest_path);
+            if normals.len() >= 2 {
+                let pkg_name = normals[0].to_string_lossy();
+                let version = normals[1].to_string_lossy();
+                if !is_safe_component(&pkg_name) || !is_safe_component(&version) {
+                    return Err(Error::InvalidBottle(format!(
+                        "unsafe package name/version in bottle: {}/{}",
+                        pkg_name, version
+                    )));
                 }
+
+                // Never install through a symlinked `name`/`version` path.
+                reject_symlinked_ancestor(cellar, &[&pkg_name, &version])?;
+
+                let dest_path = cellar.join(&*pkg_name).join(&*version);
+
+                // Remove existing directory (from previous failed/partial install).
+                if dest_path.exists() {
+                    debug!("Removing existing directory: {}", dest_path.display());
+                    std::fs::remove_dir_all(&dest_path)?;
+                }
+
+                install_path = Some(dest_path);
             }
         }
 
@@ -70,10 +216,26 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
         match entry.header().entry_type() {
             EntryType::Link => {
                 let link_target = entry.link_name()?.unwrap_or_default().into_owned();
+                validate_hardlink_target(cellar, &link_target)?;
                 hardlinks.push((path, link_target));
             }
             EntryType::Directory => {
                 create_dir_all_force(&dest)?;
+            }
+            EntryType::Symlink => {
+                let link_target = entry.link_name()?.unwrap_or_default().into_owned();
+                validate_symlink_target(cellar, &dest, &link_target)?;
+                if let Some(parent) = dest.parent() {
+                    create_dir_all_force(parent)?;
+                }
+                remove_existing(&dest)?;
+                entry.set_unpack_xattrs(false);
+                if !entry.unpack_in(cellar)? {
+                    return Err(Error::InvalidBottle(format!(
+                        "refused to extract unsafe symlink entry: {}",
+                        path.display()
+                    )));
+                }
             }
             _ => {
                 // Create parent directories
@@ -81,17 +243,16 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
                     create_dir_all_force(parent)?;
                 }
 
-                // Remove existing file/symlink (entry.unpack fails on existing files)
-                if dest.exists() || dest.symlink_metadata().is_ok() {
-                    if dest.is_dir() {
-                        std::fs::remove_dir_all(&dest)?;
-                    } else {
-                        std::fs::remove_file(&dest)?;
-                    }
-                }
+                // Remove existing file/symlink/dir before unpacking.
+                remove_existing(&dest)?;
 
                 entry.set_unpack_xattrs(false);
-                entry.unpack(&dest)?;
+                if !entry.unpack_in(cellar)? {
+                    return Err(Error::InvalidBottle(format!(
+                        "refused to extract unsafe entry: {}",
+                        path.display()
+                    )));
+                }
             }
         }
     }
@@ -105,9 +266,7 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
             create_dir_all_force(parent)?;
         }
 
-        if link_dest.exists() || link_dest.symlink_metadata().is_ok() {
-            std::fs::remove_file(&link_dest)?;
-        }
+        remove_existing(&link_dest)?;
 
         debug!(
             "Creating hardlink: {} -> {}",
@@ -486,6 +645,12 @@ fn replace_bytes_padded(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> O
 }
 /// Remove an installed package from the Cellar
 pub fn remove_package(cellar: impl AsRef<Path>, name: &str, version: &str) -> Result<()> {
+    if !is_safe_component(name) || !is_safe_component(version) {
+        return Err(Error::InvalidName(format!("{}/{}", name, version)));
+    }
+
+    reject_symlinked_ancestor(cellar.as_ref(), &[name, version])?;
+
     let package_path = cellar.as_ref().join(name).join(version);
 
     if !package_path.exists() {
@@ -609,27 +774,24 @@ enum MachLoadCommand {
 /// Write data to a file atomically: write to a temp file, then rename.
 /// Preserves the original file's permissions.
 fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(".stout-reloc");
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
 
-    (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        Ok(())
-    })()
-    .map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        Error::Io(e)
-    })?;
+    // Unique temp file in the same directory avoids collisions between files
+    // that share a stem (e.g. foo.txt / foo.md) and between parallel workers.
+    let mut tmp = match parent {
+        Some(dir) => tempfile::NamedTempFile::new_in(dir),
+        None => tempfile::NamedTempFile::new(),
+    }
+    .map_err(Error::Io)?;
+
+    tmp.write_all(contents).map_err(Error::Io)?;
+    tmp.as_file().sync_all().map_err(Error::Io)?;
 
     if let Ok(meta) = fs::metadata(path) {
-        let _ = fs::set_permissions(&tmp, meta.permissions());
+        let _ = fs::set_permissions(tmp.path(), meta.permissions());
     }
 
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        Error::Io(e)
-    })?;
+    tmp.persist(path).map_err(|e| Error::Io(e.error))?;
 
     Ok(())
 }

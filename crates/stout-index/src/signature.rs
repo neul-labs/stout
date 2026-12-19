@@ -20,6 +20,28 @@ use tracing::{debug, info, warn};
 pub const DEFAULT_PUBLIC_KEY_HEX: &str =
     "e58d628836f72ecc7f6964ba2b70523d7c1c46512441ef8eccf2fa55ad0258f2";
 
+/// Build the canonical signed string for an index manifest.
+///
+/// This is the single source of truth for the signed payload and MUST match
+/// the server-side signing implementation (see `docs/SECURITY.md`):
+///
+/// ```text
+/// stout-index:v{version}:{index_sha256}:{signed_at}:{index_version}:{formula_count}:{cask_count}
+/// ```
+pub fn canonical_signed_string(
+    version: u32,
+    index_sha256: &str,
+    signed_at: u64,
+    index_version: &str,
+    formula_count: usize,
+    cask_count: usize,
+) -> String {
+    format!(
+        "stout-index:v{}:{}:{}:{}:{}:{}",
+        version, index_sha256, signed_at, index_version, formula_count, cask_count
+    )
+}
+
 /// Signed manifest containing index metadata and signature
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedManifest {
@@ -84,15 +106,15 @@ impl SignatureVerifier {
     ///
     /// Returns true if the manifest signature is valid for any of the trusted keys
     pub fn verify_manifest(&self, manifest: &SignedManifest) -> Result<bool> {
-        // Reconstruct the signed data (everything except the signature)
-        let signed_data = format!(
-            "stout-index:v{}:{}:{}:{}:{}:{}",
+        // Reconstruct the signed data (everything except the signature) using
+        // the shared canonical formatter.
+        let signed_data = canonical_signed_string(
             manifest.version,
-            manifest.index_sha256,
+            &manifest.index_sha256,
             manifest.signed_at,
-            manifest.index_version,
+            &manifest.index_version,
             manifest.formula_count,
-            manifest.cask_count.unwrap_or(0)
+            manifest.cask_count.unwrap_or(0),
         );
 
         debug!("Verifying signature for manifest");
@@ -230,6 +252,17 @@ pub struct TrustedKeys {
     pub max_age_seconds: Option<u64>,
 }
 
+impl TrustedKeys {
+    /// Build a [`SignatureVerifier`] that trusts every key in this set
+    /// (primary + additional rotation keys).
+    pub fn verifier(&self) -> Result<SignatureVerifier> {
+        let keys: Vec<&str> = std::iter::once(self.primary.as_str())
+            .chain(self.additional.iter().map(|k| k.as_str()))
+            .collect();
+        SignatureVerifier::with_public_keys(&keys)
+    }
+}
+
 impl Default for TrustedKeys {
     fn default() -> Self {
         Self {
@@ -243,6 +276,7 @@ impl Default for TrustedKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
 
     #[test]
     fn test_compute_sha256() {
@@ -272,5 +306,101 @@ mod tests {
             signed_at: 0,
         };
         assert!(!invalid.is_valid());
+    }
+
+    /// Build a signed manifest with a generated keypair.
+    fn sign_manifest(signing_key: &SigningKey, manifest: &mut SignedManifest) {
+        let data = canonical_signed_string(
+            manifest.version,
+            &manifest.index_sha256,
+            manifest.signed_at,
+            &manifest.index_version,
+            manifest.formula_count,
+            manifest.cask_count.unwrap_or(0),
+        );
+        use ed25519_dalek::Signer;
+        manifest.signature = hex::encode(signing_key.sign(data.as_bytes()).to_bytes());
+    }
+
+    fn sample_manifest() -> SignedManifest {
+        SignedManifest {
+            version: 1,
+            index_sha256: "ab".repeat(32),
+            signed_at: 1_700_000_000,
+            index_version: "2024.01.01".to_string(),
+            formula_count: 7500,
+            cask_count: Some(5000),
+            signature: String::new(),
+        }
+    }
+
+    #[test]
+    fn test_canonical_string_matches_documented_format() {
+        assert_eq!(
+            canonical_signed_string(1, "abc", 42, "v1", 7, 3),
+            "stout-index:v1:abc:42:v1:7:3"
+        );
+    }
+
+    #[test]
+    fn test_valid_signature_accepted() {
+        // Deterministic keypair from a fixed seed (no RNG dependency needed).
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let public_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let verifier = SignatureVerifier::with_public_key(&public_hex).unwrap();
+
+        let mut manifest = sample_manifest();
+        sign_manifest(&signing_key, &mut manifest);
+
+        assert!(verifier.verify_manifest(&manifest).unwrap());
+    }
+
+    #[test]
+    fn test_tampered_manifest_rejected() {
+        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+        let public_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let verifier = SignatureVerifier::with_public_key(&public_hex).unwrap();
+
+        let mut manifest = sample_manifest();
+        sign_manifest(&signing_key, &mut manifest);
+        assert!(verifier.verify_manifest(&manifest).unwrap());
+
+        // Change the signed payload without re-signing.
+        manifest.index_sha256 = "cd".repeat(32);
+        assert!(!verifier.verify_manifest(&manifest).unwrap());
+
+        // Changing the formula count must also invalidate the signature.
+        let mut manifest2 = sample_manifest();
+        sign_manifest(&signing_key, &mut manifest2);
+        manifest2.formula_count += 1;
+        assert!(!verifier.verify_manifest(&manifest2).unwrap());
+    }
+
+    #[test]
+    fn test_wrong_key_rejected() {
+        let signing_key = SigningKey::from_bytes(&[3u8; 32]);
+        let other_key = SigningKey::from_bytes(&[4u8; 32]);
+        let verifier =
+            SignatureVerifier::with_public_key(&hex::encode(other_key.verifying_key().to_bytes()))
+                .unwrap();
+
+        let mut manifest = sample_manifest();
+        sign_manifest(&signing_key, &mut manifest);
+        assert!(!verifier.verify_manifest(&manifest).unwrap());
+    }
+
+    #[test]
+    fn test_trusted_keys_verifier() {
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let keys = TrustedKeys {
+            primary: hex::encode(signing_key.verifying_key().to_bytes()),
+            additional: vec![],
+            max_age_seconds: Some(100),
+        };
+        let verifier = keys.verifier().unwrap();
+
+        let mut manifest = sample_manifest();
+        sign_manifest(&signing_key, &mut manifest);
+        assert!(verifier.verify_manifest(&manifest).unwrap());
     }
 }

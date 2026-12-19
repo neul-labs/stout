@@ -538,7 +538,9 @@ fn build_cargo(params: &BuildParams, source_dir: &Path, install_path: &Path) -> 
             let entry = entry?;
             let path = entry.path();
             if path.is_file() && is_executable(&path) {
-                let file_name = path.file_name().unwrap();
+                let Some(file_name) = path.file_name() else {
+                    continue;
+                };
                 let name = file_name.to_string_lossy();
                 if !name.contains('.') && !name.starts_with("lib") {
                     let dest = bin_dir.join(file_name);
@@ -660,7 +662,13 @@ impl HeadBuilder {
             args.extend_from_slice(&["--branch", &self.config.branch]);
         }
 
-        args.extend_from_slice(&[&self.config.git_url, repo_dir.to_str().unwrap()]);
+        let repo_dir_str = repo_dir.to_str().ok_or_else(|| {
+            Error::Build(BuildError::GitCloneFailed {
+                package: self.config.name.clone(),
+                reason: format!("repository path is not valid UTF-8: {}", repo_dir.display()),
+            })
+        })?;
+        args.extend_from_slice(&[&self.config.git_url, repo_dir_str]);
 
         let status = Command::new("git").args(&args).status().map_err(|e| {
             Error::Build(BuildError::GitCloneFailed {

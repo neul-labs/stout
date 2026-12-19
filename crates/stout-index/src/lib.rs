@@ -32,8 +32,8 @@ pub use query::Query;
 pub use ruby_cask::parse_ruby_cask;
 pub use ruby_formula::parse_ruby_formula;
 pub use signature::{
-    compute_file_sha256, compute_sha256, SignatureVerifier, SignedManifest, TrustedKeys,
-    VerificationResult, DEFAULT_PUBLIC_KEY_HEX,
+    canonical_signed_string, compute_file_sha256, compute_sha256, SignatureVerifier,
+    SignedManifest, TrustedKeys, VerificationResult, DEFAULT_PUBLIC_KEY_HEX,
 };
 pub use sync::{IndexSync, Manifest, SecurityPolicy};
 

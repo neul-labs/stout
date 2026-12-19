@@ -37,6 +37,9 @@ pub enum Error {
     #[error("Unsupported platform: {0}")]
     UnsupportedPlatform(String),
 
+    #[error("Unsupported archive format: {0}")]
+    UnsupportedArchive(String),
+
     #[error("Command failed: {cmd} - {message}")]
     CommandFailed { cmd: String, message: String },
 
