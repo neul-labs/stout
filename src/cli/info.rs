@@ -105,11 +105,9 @@ pub async fn run(args: Args) -> Result<()> {
     let formula_suggestions = db.find_similar(&args.name, 3)?;
     let cask_suggestions = db.find_similar_casks(&args.name, 3)?;
 
-    crate::errln!(
-        "\n{} '{}' not found",
-        style("error:").red().bold(),
-        args.name
-    );
+    // This is a fatal diagnostic, not progress: print it even under
+    // `--quiet` so a nonzero exit never happens silently.
+    crate::output::report_error(format!("'{}' not found", args.name));
 
     if !formula_suggestions.is_empty() {
         crate::errln!("\n{} (formulas):", style("Did you mean?").yellow());

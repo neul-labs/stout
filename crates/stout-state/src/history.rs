@@ -14,7 +14,15 @@ pub enum HistoryAction {
     Downgrade,
     Reinstall,
     Uninstall,
+    /// An action written by a newer stout. Preserved so one unknown entry does
+    /// not make the whole history file (and every later mutation) fail to parse.
+    #[serde(other)]
+    Unknown,
 }
+
+/// Maximum number of history entries retained per package. Unbounded growth
+/// made every mutating command reparse and rewrite an ever-larger file.
+const HISTORY_ENTRIES_PER_PACKAGE: usize = 100;
 
 impl HistoryAction {
     pub fn as_str(&self) -> &'static str {
@@ -24,6 +32,7 @@ impl HistoryAction {
             Self::Downgrade => "downgrade",
             Self::Reinstall => "reinstall",
             Self::Uninstall => "uninstall",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -256,6 +265,7 @@ impl PackageHistory {
             .entry(name.to_string())
             .or_default()
             .push(entry);
+        self.prune(HISTORY_ENTRIES_PER_PACKAGE);
     }
 
     /// Get history for a specific package
@@ -386,6 +396,33 @@ mod tests {
             versions,
             vec![("1.7".to_string(), 0), ("1.7.1".to_string(), 0)]
         );
+    }
+
+    #[test]
+    fn test_record_prunes_to_limit() {
+        let mut history = PackageHistory::default();
+
+        for i in 0..(HISTORY_ENTRIES_PER_PACKAGE + 5) {
+            history.record_install("jq", &format!("1.{i}"), 0);
+        }
+
+        let entries = history.get("jq").unwrap();
+        assert_eq!(entries.len(), HISTORY_ENTRIES_PER_PACKAGE);
+        assert_eq!(
+            entries.last().unwrap().version,
+            format!("1.{}", HISTORY_ENTRIES_PER_PACKAGE + 4)
+        );
+    }
+
+    #[test]
+    fn test_unknown_action_does_not_break_parsing() {
+        let json = r#"{"packages":{"jq":[{"version":"1.7","revision":0,"action":"future_action","timestamp":"2026-01-01T00:00:00Z"}]}}"#;
+        let history: PackageHistory = serde_json::from_str(json).unwrap();
+        let entry = &history.get("jq").unwrap()[0];
+        assert_eq!(entry.action, HistoryAction::Unknown);
+        // Unknown actions must round-trip through the file.
+        let rendered = serde_json::to_string(&history).unwrap();
+        assert!(rendered.contains("\"action\":\"unknown\""));
     }
 
     #[test]

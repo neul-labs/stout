@@ -24,9 +24,26 @@ impl std::fmt::Display for PolicyViolation {
 
 impl std::error::Error for PolicyViolation {}
 
-#[tokio::main]
-async fn main() {
-    if let Err(err) = run().await {
+fn main() {
+    let cli = Cli::parse();
+
+    // Apply the global prefix/mirror overrides before the Tokio runtime starts.
+    // `std::env::set_var` is unsound while another thread may be reading the
+    // environment, and deep helpers (`Paths`, tool lookup) read these variables
+    // at call time, so they cannot simply be threaded through.
+    if let Some(ref prefix) = cli.prefix {
+        std::env::set_var("STOUT_PREFIX", prefix);
+    }
+    if let Some(ref mirror) = cli.mirror {
+        std::env::set_var("STOUT_MIRROR", mirror);
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime");
+
+    if let Err(err) = runtime.block_on(run(cli)) {
         // Preserve anyhow's multi-line "Error: ... Caused by:" formatting.
         eprintln!("Error: {err:?}");
         std::process::exit(exit_code(&err));
@@ -106,9 +123,7 @@ fn exit_code(err: &anyhow::Error) -> i32 {
     1
 }
 
-async fn run() -> Result<()> {
-    let cli = Cli::parse();
-
+async fn run(cli: Cli) -> Result<()> {
     // Wire the global --quiet/--verbose flags into the shared output layer so
     // every command honours them (`stout --quiet install ...`).
     output::init(cli.quiet, cli.verbose);
@@ -158,17 +173,6 @@ async fn run() -> Result<()> {
                  Prefer running stout as your normal user to avoid permission errors."
             );
         }
-    }
-
-    // Set STOUT_PREFIX environment variable if custom prefix is specified
-    if let Some(ref prefix) = cli.prefix {
-        std::env::set_var("STOUT_PREFIX", prefix);
-    }
-
-    // Same for the alternative index base URL, so `CliContext` and
-    // `index_sync` pick it up without threading a flag through every command.
-    if let Some(ref mirror) = cli.mirror {
-        std::env::set_var("STOUT_MIRROR", mirror);
     }
 
     cli.command.run().await

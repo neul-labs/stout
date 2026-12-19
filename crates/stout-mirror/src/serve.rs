@@ -50,6 +50,30 @@ struct ServerState {
     manifest: MirrorManifest,
     /// Canonical mirror root, used to reject symlink escapes.
     root: PathBuf,
+    /// Log one line per request (opt-in via `--log-access`).
+    log_access: bool,
+}
+
+/// Log method, path, status and latency for every request when enabled.
+async fn log_access(
+    State(state): State<Arc<ServerState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let started = std::time::Instant::now();
+    let response = next.run(req).await;
+    if state.log_access {
+        info!(
+            "{} {} -> {} ({} ms)",
+            method,
+            path,
+            response.status().as_u16(),
+            started.elapsed().as_millis()
+        );
+    }
+    response
 }
 
 /// Serve a mirror via HTTP
@@ -75,7 +99,11 @@ pub async fn serve_mirror(config: ServeConfig) -> Result<()> {
         manifest.formulas.count, manifest.casks.count
     );
 
-    let state = Arc::new(ServerState { manifest, root });
+    let state = Arc::new(ServerState {
+        manifest,
+        root,
+        log_access: config.log_access,
+    });
 
     // Build router
     let app = Router::new()
@@ -91,6 +119,7 @@ pub async fn serve_mirror(config: ServeConfig) -> Result<()> {
             state.clone(),
             guard_static_files,
         ))
+        .layer(middleware::from_fn_with_state(state.clone(), log_access))
         .with_state(state);
 
     // Parse bind address

@@ -19,7 +19,8 @@ use tracing::debug;
 pub struct UninstallDirectives {
     /// Paths the cask declares it created.
     pub delete: Vec<PathBuf>,
-    /// Paths to move to the Trash (removed directly when that is impossible).
+    /// Paths to move to the Trash (reported as left in place when that is
+    /// impossible; never deleted permanently).
     pub trash: Vec<PathBuf>,
     /// Directories to remove when empty.
     pub rmdir: Vec<PathBuf>,
@@ -331,7 +332,9 @@ fn sudo_remove(path: &Path) -> std::result::Result<(), String> {
     }
 }
 
-/// Move `path` to the Trash, falling back to deleting it.
+/// Move `path` to the Trash. Never falls back to permanent deletion: when the
+/// Trash is unavailable the path is reported as left in place so the caller
+/// does not believe it was trashed.
 fn trash_path(path: &Path, prefix: &Path) -> Removal {
     if let Err(reason) = check_removable(path, prefix) {
         return Removal::Left(reason);
@@ -341,16 +344,32 @@ fn trash_path(path: &Path, prefix: &Path) -> Removal {
     }
 
     let Some(home) = dirs::home_dir() else {
-        return remove_path_safely(path, prefix);
+        return Removal::Left("cannot locate the home directory for the Trash".to_string());
     };
-    let trash = home.join(".Trash");
-    // `~/.Trash` is not in the managed roots; the original path already passed
-    // the check, so moving it there is safe.
-    if !trash.is_dir() || path.starts_with(&trash) {
-        return remove_path_safely(path, prefix);
+
+    // macOS uses `~/.Trash`; elsewhere follow the XDG spec and keep the
+    // `.trashinfo` metadata that file managers and `gio trash --list` read.
+    #[cfg(target_os = "macos")]
+    let (trash, write_info) = (home.join(".Trash"), false);
+    #[cfg(not(target_os = "macos"))]
+    let (trash, write_info) = {
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local").join("share"));
+        (data_home.join("Trash").join("files"), true)
+    };
+
+    // `path` already passed the containment check, so moving it into the
+    // unmanaged Trash directory is safe.
+    if path.starts_with(&trash) {
+        return Removal::Left("path is already in the Trash".to_string());
+    }
+    if let Err(e) = std::fs::create_dir_all(&trash) {
+        return Removal::Left(format!("cannot create the Trash directory: {}", e));
     }
     let Some(name) = path.file_name() else {
-        return remove_path_safely(path, prefix);
+        return Removal::Left("path has no file name".to_string());
     };
 
     let mut dest = trash.join(name);
@@ -362,13 +381,31 @@ fn trash_path(path: &Path, prefix: &Path) -> Removal {
         dest = trash.join(format!("{} {}.trashed", name.to_string_lossy(), stamp));
     }
 
-    match std::fs::rename(path, &dest) {
-        Ok(()) => {
-            debug!("Moved {} to {}", path.display(), dest.display());
-            Removal::Removed
-        }
-        Err(_) => remove_path_safely(path, prefix),
+    let original = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+
+    if let Err(e) = std::fs::rename(path, &dest) {
+        return Removal::Left(format!("cannot move to the Trash: {}", e));
     }
+    debug!("Moved {} to {}", path.display(), dest.display());
+
+    if write_info {
+        if let (Some(trash_root), Some(dest_name)) = (trash.parent(), dest.file_name()) {
+            let info_dir = trash_root.join("info");
+            let info_path = info_dir.join(format!("{}.trashinfo", dest_name.to_string_lossy()));
+            let contents = format!(
+                "[Trash Info]\nPath={}\nDeletionDate={}\n",
+                original.display(),
+                stout_state::now_rfc3339()
+            );
+            let written = std::fs::create_dir_all(&info_dir)
+                .and_then(|()| std::fs::write(&info_path, contents));
+            if let Err(e) = written {
+                debug!("could not write {}: {}", info_path.display(), e);
+            }
+        }
+    }
+
+    Removal::Removed
 }
 
 /// Remove `path` only when it is an empty directory.
