@@ -71,9 +71,14 @@ pub async fn run(args: Args) -> Result<()> {
             style(&old_pkg.version).dim()
         );
 
-        // Fetch formula
+        // Fetch formula, authenticating its JSON against the signed index hash.
+        let expected_hash = db
+            .get_formula(name)
+            .ok()
+            .flatten()
+            .and_then(|info| info.json_hash);
         let formula = sync
-            .fetch_formula_cached(name, None)
+            .fetch_formula_cached(name, expected_hash.as_deref())
             .await
             .context(format!("Failed to fetch formula {}", name))?;
 

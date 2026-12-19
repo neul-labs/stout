@@ -255,8 +255,11 @@ fn install_from_dmg_sync(
     let mount_point = mount_dmg(dmg_path)?;
     debug!("DMG mounted, installing artifacts for {}...", cask.token);
 
-    // Install based on cask artifacts metadata
-    let result = install_cask_artifacts(cask, &mount_point, options);
+    // Install based on cask artifacts metadata. Verify the mounted tree first:
+    // a malicious DMG can contain a symlink that points outside the mount,
+    // which `exists`/`fs::copy` would otherwise happily follow.
+    let result = verify_extracted_tree(&mount_point)
+        .and_then(|_| install_cask_artifacts(cask, &mount_point, options));
 
     // Always try to unmount, even on error
     if let Err(e) = unmount_dmg(&mount_point) {

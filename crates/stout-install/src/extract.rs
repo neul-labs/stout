@@ -20,7 +20,7 @@ const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 
 /// Returns true if `s` is safe to use as a single path component beneath a
 /// trusted root: non-empty, not `.`/`..`, no path separators, no NUL.
-pub(crate) fn is_safe_component(s: &str) -> bool {
+pub fn is_safe_component(s: &str) -> bool {
     !s.is_empty()
         && s != "."
         && s != ".."
@@ -85,6 +85,105 @@ fn allowed_symlink_root(cellar: &Path) -> PathBuf {
     }
 }
 
+/// Resolve `path` lexically and through any *existing* symlinks, using `root`
+/// as the base for relative paths.
+///
+/// This closes the classic "lexical check passes, OS follows a symlink" hole:
+/// `bin/esc -> ../../..` followed by `bin/out -> esc/../../../etc/passwd` is
+/// lexically inside the prefix but really resolves to `/etc/passwd`.
+fn resolve_through_symlinks(root: &Path, path: &Path) -> Result<PathBuf> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+
+    /// An owned path component (avoids borrowing a temporary symlink target).
+    enum Pending {
+        Root,
+        Cur,
+        Parent,
+        Normal(OsString),
+    }
+
+    fn components(path: &Path) -> VecDeque<Pending> {
+        path.components()
+            .map(|c| match c {
+                Component::RootDir => Pending::Root,
+                Component::CurDir => Pending::Cur,
+                Component::ParentDir => Pending::Parent,
+                Component::Prefix(_) => Pending::Root,
+                Component::Normal(name) => Pending::Normal(name.to_os_string()),
+            })
+            .collect()
+    }
+
+    let root_norm = normalize_lexical(root);
+    let mut out = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        root_norm.clone()
+    };
+    let mut pending = components(path);
+    let mut hops = 0usize;
+
+    while let Some(component) = pending.pop_front() {
+        match component {
+            Pending::Root => out = PathBuf::from("/"),
+            Pending::Cur => {}
+            Pending::Parent => {
+                out.pop();
+            }
+            Pending::Normal(name) => {
+                out.push(name);
+                let is_symlink = out
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if is_symlink {
+                    hops += 1;
+                    if hops > 32 {
+                        return Err(Error::InvalidBottle(format!(
+                            "too many symlink levels while resolving {}",
+                            path.display()
+                        )));
+                    }
+                    let target = std::fs::read_link(&out)?;
+                    // Drop the link itself; resolve its target in its place.
+                    out.pop();
+                    if target.is_absolute() {
+                        out = PathBuf::from("/");
+                    }
+                    let mut next = components(&target);
+                    next.append(&mut pending);
+                    pending = next;
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Ensure `path` stays within `root` even after following existing symlinks.
+fn ensure_within_root(root: &Path, path: &Path) -> Result<PathBuf> {
+    // Canonicalize the root as well: on macOS `/var` is a symlink to
+    // `/private/var`, so comparing a symlink-resolved child against an
+    // unresolved root would reject every legitimate entry under a tempdir.
+    let root_norm = if root.is_absolute() {
+        resolve_through_symlinks(Path::new("/"), root).unwrap_or_else(|_| normalize_lexical(root))
+    } else {
+        normalize_lexical(root)
+    };
+    let resolved = resolve_through_symlinks(&root_norm, path)?;
+    if !resolved.starts_with(&root_norm) {
+        return Err(Error::InvalidBottle(format!(
+            "path '{}' escapes '{}' (resolves to {})",
+            path.display(),
+            root.display(),
+            resolved.display()
+        )));
+    }
+    Ok(resolved)
+}
+
 /// Ensure a symlink target does not escape `allowed_root`.
 ///
 /// `dest` is the symlink's own path; relative targets are resolved against its
@@ -93,35 +192,31 @@ fn validate_symlink_target(allowed_root: &Path, dest: &Path, link_name: &Path) -
     if link_name.as_os_str().is_empty() {
         return Err(Error::InvalidBottle("empty symlink target".to_string()));
     }
-    let resolved = if link_name.is_absolute() {
-        normalize_lexical(link_name)
+    let target = if link_name.is_absolute() {
+        link_name.to_path_buf()
     } else {
         let parent = dest.parent().unwrap_or(allowed_root);
-        normalize_lexical(&parent.join(link_name))
+        parent.join(link_name)
     };
-    let root_norm = normalize_lexical(allowed_root);
-    if !resolved.starts_with(&root_norm) {
-        return Err(Error::InvalidBottle(format!(
-            "symlink target '{}' escapes the Homebrew prefix (resolves to {})",
-            link_name.display(),
-            resolved.display()
-        )));
-    }
+    ensure_within_root(allowed_root, &target).map_err(|_| {
+        Error::InvalidBottle(format!(
+            "symlink target '{}' escapes the Homebrew prefix",
+            link_name.display()
+        ))
+    })?;
     Ok(())
 }
 
 /// Ensure a hardlink target (a path relative to the archive root, i.e. relative
-/// to `cellar`) stays within `cellar`.
-fn validate_hardlink_target(cellar: &Path, link_name: &Path) -> Result<()> {
+/// to `cellar`) stays within `root`.
+fn validate_hardlink_target(root: &Path, link_name: &Path) -> Result<()> {
     validate_relative_path(link_name)?;
-    let cellar_norm = normalize_lexical(cellar);
-    let resolved = normalize_lexical(&cellar.join(link_name));
-    if !resolved.starts_with(&cellar_norm) {
-        return Err(Error::InvalidBottle(format!(
+    ensure_within_root(root, &root.join(link_name)).map_err(|_| {
+        Error::InvalidBottle(format!(
             "hardlink target '{}' escapes cellar",
             link_name.display()
-        )));
-    }
+        ))
+    })?;
     Ok(())
 }
 
@@ -188,6 +283,8 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
     let symlink_root = allowed_symlink_root(cellar);
 
     let mut install_path: Option<PathBuf> = None;
+    // Path of the keg root relative to the Cellar (`<name>/<version>`).
+    let mut install_rel: Option<PathBuf> = None;
     let mut hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut entry_count: usize = 0;
 
@@ -245,11 +342,32 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
                     remove_existing(&dest_path)?;
                 }
 
+                install_rel = Some(PathBuf::from(&*pkg_name).join(&*version));
                 install_path = Some(dest_path);
             }
         }
 
+        // Every entry must live inside the keg root established by the first
+        // entry. Without this, a bottle could publish `wget/1.0/...` and then
+        // smuggle `git/2.0/bin/git` into another installed package.
+        if let Some(rel_root) = &install_rel {
+            if !path.starts_with(rel_root) {
+                return Err(Error::InvalidBottle(format!(
+                    "bottle entry '{}' is outside '{}'",
+                    path.display(),
+                    rel_root.display()
+                )));
+            }
+        }
+
         let dest = cellar.join(&path);
+
+        // Reject writes that would traverse a symlink out of the keg. This is
+        // checked at extraction time because later entries can create the
+        // symlink that an earlier lexical check would have missed.
+        if let Some(root) = &install_path {
+            ensure_within_root(root, &dest)?;
+        }
 
         match entry.header().entry_type() {
             EntryType::Link => {
@@ -275,7 +393,7 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
                     )));
                 }
             }
-            _ => {
+            ty if ty.is_file() => {
                 // Create parent directories
                 if let Some(parent) = dest.parent() {
                     create_dir_all_force(parent)?;
@@ -291,6 +409,15 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
                         path.display()
                     )));
                 }
+            }
+            other => {
+                // FIFOs, block/char devices and unknown entry types must never
+                // be materialised (especially when running as root).
+                return Err(Error::InvalidBottle(format!(
+                    "unsupported entry type {:?} for '{}'",
+                    other,
+                    path.display()
+                )));
             }
         }
     }
@@ -308,6 +435,23 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
     for (link_path, target_path) in hardlinks {
         let link_dest = cellar.join(&link_path);
         let target_dest = cellar.join(&target_path);
+
+        if let Some(root) = &install_path {
+            ensure_within_root(root, &link_dest)?;
+            ensure_within_root(root, &target_dest)?;
+        }
+
+        // Hardlink targets must be regular files inside the same keg. Refuse
+        // symlinks so the copy fallback cannot follow one out of the tree.
+        match target_dest.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_file() => {}
+            _ => {
+                return Err(Error::InvalidBottle(format!(
+                    "hardlink target '{}' is not a regular extracted file",
+                    target_path.display()
+                )));
+            }
+        }
 
         if let Some(parent) = link_dest.parent() {
             create_dir_all_force(parent)?;
@@ -605,12 +749,11 @@ pub fn relocate_bottle(install_path: impl AsRef<Path>, prefix: impl AsRef<Path>)
 /// through the bottle path (`extract_bottle`). Symlinks are inspected with
 /// `entry.file_type()`, which reports a link without following it, so the walk
 /// never descends through a symlinked directory.
-pub(crate) fn verify_extracted_tree(root: &Path) -> Result<()> {
+pub fn verify_extracted_tree(root: &Path) -> Result<()> {
     if !root.exists() {
         return Ok(());
     }
 
-    let root_norm = normalize_lexical(root);
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
@@ -645,7 +788,9 @@ pub(crate) fn verify_extracted_tree(root: &Path) -> Result<()> {
                 } else {
                     path.parent().unwrap_or(root).join(&target)
                 };
-                if !normalize_lexical(&resolved).starts_with(&root_norm) {
+                // Follows existing symlink chains too, so `a -> ..` combined
+                // with `b -> a/../../etc/passwd` cannot slip through.
+                if ensure_within_root(root, &resolved).is_err() {
                     return Err(Error::Archive(format!(
                         "symlink escapes extraction directory: {} -> {}",
                         path.display(),

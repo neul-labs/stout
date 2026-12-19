@@ -259,13 +259,21 @@ fn parse_public_key(hex_key: &str) -> Result<VerifyingKey> {
         .map_err(|e| Error::SignatureInvalid(format!("Invalid public key: {}", e)))
 }
 
-/// Compute SHA-256 hash of a file
+/// Compute SHA-256 hash of a file, streaming it in fixed-size chunks.
 pub fn compute_file_sha256(path: &Path) -> Result<String> {
-    let data = std::fs::read(path)?;
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    hasher.update(&data);
-    let hash = hasher.finalize();
-    Ok(hex::encode(hash))
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Compute SHA-256 hash of data

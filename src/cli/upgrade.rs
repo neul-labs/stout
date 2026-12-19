@@ -440,7 +440,15 @@ pub async fn run(args: Args) -> Result<()> {
     let mut index_refreshed = false;
 
     for candidate in upgradable {
-        match sync.fetch_formula_cached(&candidate.name, None).await {
+        let expected_hash = db
+            .get_formula(&candidate.name)
+            .ok()
+            .flatten()
+            .and_then(|info| info.json_hash);
+        match sync
+            .fetch_formula_cached(&candidate.name, expected_hash.as_deref())
+            .await
+        {
             Ok(formula) => {
                 // Verify formula version matches expected version from index.
                 // Compare effective versions (with _N revision suffix) so that

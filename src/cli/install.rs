@@ -741,8 +741,15 @@ async fn install_formulas(
             continue;
         }
 
+        // Verify the JSON document against the hash recorded in the signed
+        // index database, not just against the mirror that served it.
+        let expected_hash = db
+            .get_formula(&step.name)
+            .ok()
+            .flatten()
+            .and_then(|info| info.json_hash);
         let formula = sync
-            .fetch_formula_cached(&step.name, None)
+            .fetch_formula_cached(&step.name, expected_hash.as_deref())
             .await
             .context(format!("Failed to fetch formula {}", step.name))?;
 
@@ -1415,6 +1422,11 @@ pub(crate) async fn resolve_casks(
             let index_base_url = index_base_url.clone();
             let stout_dir = stout_dir.clone();
             let security_policy = security_policy.clone();
+            let expected_hash = db
+                .get_cask(&token)
+                .ok()
+                .flatten()
+                .and_then(|info| info.json_hash);
 
             async move {
                 // Verify cask exists in database (tap casks are fetched directly)
@@ -1460,7 +1472,10 @@ pub(crate) async fn resolve_casks(
                     }
                 };
 
-                let cask = match sync.fetch_cask_cached(&token, None).await {
+                let cask = match sync
+                    .fetch_cask_cached(&token, expected_hash.as_deref())
+                    .await
+                {
                     Ok(c) => c,
                     Err(e) => {
                         return (

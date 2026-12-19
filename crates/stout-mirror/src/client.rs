@@ -154,12 +154,27 @@ impl MirrorClient {
         let url = format!("{}/manifest.json", self.config.url.trim_end_matches('/'));
         debug!("Fetching manifest from {}", url);
 
+        const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+
         let client = http_client();
-        let response = client.get(&url).send().await?;
+        let mut response = client.get(&url).send().await?.error_for_status()?;
         if let Some(len) = response.content_length() {
-            check_size(len)?;
+            if len > MAX_MANIFEST_BYTES {
+                return Err(Error::Manifest(format!(
+                    "manifest is {len} bytes, exceeding the {MAX_MANIFEST_BYTES} byte limit"
+                )));
+            }
         }
-        let manifest = response.json().await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() as u64 + chunk.len() as u64 > MAX_MANIFEST_BYTES {
+                return Err(Error::Manifest(format!(
+                    "manifest exceeds the {MAX_MANIFEST_BYTES} byte limit"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let manifest = serde_json::from_slice(&body)?;
 
         Ok(manifest)
     }

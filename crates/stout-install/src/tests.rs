@@ -489,18 +489,12 @@ fn test_extract_rejects_symlink_escape() {
 
     write_bottle(
         &bottle,
-        &[
-            file_header(b"wget/1.0.0/bin/wget", b"x"),
-            (escape, b""),
-        ],
+        &[file_header(b"wget/1.0.0/bin/wget", b"x"), (escape, b"")],
     );
 
     let result = extract_bottle(&bottle, &cellar);
     assert!(matches!(result, Err(Error::InvalidBottle(_))));
-    assert!(cellar
-        .join("wget/1.0.0/escape")
-        .symlink_metadata()
-        .is_err());
+    assert!(cellar.join("wget/1.0.0/escape").symlink_metadata().is_err());
 }
 
 #[test]
@@ -563,6 +557,64 @@ fn test_extract_allows_prefix_symlink() {
 }
 
 #[test]
+fn test_extract_rejects_cross_package_entries() {
+    // A bottle must not be able to write into another package's keg (which
+    // would then be linked into the prefix).
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let bottle = tmp.path().join("crosstalk.tar.gz");
+
+    write_bottle(
+        &bottle,
+        &[
+            file_header(b"wget/1.0.0/bin/wget", b"x"),
+            file_header(b"git/2.0.0/bin/git", b"evil"),
+        ],
+    );
+
+    let result = extract_bottle(&bottle, &cellar);
+    assert!(matches!(result, Err(Error::InvalidBottle(_))));
+    assert!(!cellar.join("git/2.0.0/bin/git").exists());
+}
+
+#[test]
+fn test_extract_rejects_symlink_chain_escape() {
+    // Lexically `bin/out -> esc/../../../etc/passwd` looks like it stays in
+    // the prefix, but `esc -> ../../..` makes the OS resolve it outside.
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let bottle = tmp.path().join("chain.tar.gz");
+
+    let esc = raw_header(
+        b"wget/1.0.0/bin/esc",
+        Some(b"../../.."),
+        tar::EntryType::Symlink,
+        0,
+    );
+    let out = raw_header(
+        b"wget/1.0.0/bin/out",
+        Some(b"esc/../../../etc/passwd"),
+        tar::EntryType::Symlink,
+        0,
+    );
+
+    write_bottle(
+        &bottle,
+        &[
+            file_header(b"wget/1.0.0/bin/wget", b"x"),
+            (esc, b""),
+            (out, b""),
+        ],
+    );
+
+    let result = extract_bottle(&bottle, &cellar);
+    assert!(matches!(result, Err(Error::InvalidBottle(_))));
+    assert!(cellar
+        .join("wget/1.0.0/bin/out")
+        .symlink_metadata()
+        .is_err());
+}
+#[test]
 fn test_extract_rejects_hardlink_escape() {
     let tmp = tempdir().unwrap();
     let cellar = tmp.path().join("Cellar");
@@ -578,7 +630,11 @@ fn test_extract_rejects_hardlink_escape() {
 
     write_bottle(
         &bottle,
-        &[file_header(b"wget/1.0.0/bin/wget", b"x"), (abs, b""), (parent, b"")],
+        &[
+            file_header(b"wget/1.0.0/bin/wget", b"x"),
+            (abs, b""),
+            (parent, b""),
+        ],
     );
 
     let result = extract_bottle(&bottle, &cellar);

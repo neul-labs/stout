@@ -20,6 +20,12 @@ const MAX_COMPRESSED_INDEX_SIZE: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 /// Upper bound on a decompressed index payload (guards against zstd bombs from
 /// a hostile or compromised mirror).
 const MAX_DECOMPRESSED_INDEX_SIZE: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+/// Manifest documents are tiny; a hard cap keeps an untrusted mirror from
+/// forcing an unbounded `response.json()` allocation.
+const MAX_MANIFEST_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB
+/// Per-formula/cask JSON documents are small too.
+const MAX_JSON_COMPRESSED_SIZE: u64 = 32 * 1024 * 1024; // 32 MiB
+const MAX_JSON_DECOMPRESSED_SIZE: u64 = 64 * 1024 * 1024; // 64 MiB
 
 /// Best-effort check that `remote` is strictly older than `local`.
 ///
@@ -43,7 +49,7 @@ fn version_is_older(remote: &str, local: &str) -> bool {
 
 /// Stream a response body into memory, aborting as soon as `max` bytes have
 /// been exceeded rather than buffering the whole body first.
-async fn read_capped(mut response: reqwest::Response, max: u64) -> Result<Vec<u8>> {
+pub(crate) async fn read_capped(mut response: reqwest::Response, max: u64) -> Result<Vec<u8>> {
     if let Some(len) = response.content_length() {
         if len > max {
             return Err(Error::InvalidIndex(format!(
@@ -139,7 +145,13 @@ pub fn validate_package_name(name: &str) -> Result<()> {
         ));
     }
     // Reject path traversal and null characters, but allow slashes for tap formulas
-    if name.contains("..") || name.contains('\0') {
+    if name.contains("..")
+        || name.contains('\0')
+        || name.contains('?')
+        || name.contains('#')
+        || name.contains('\\')
+        || name.starts_with('-')
+    {
         return Err(Error::InvalidInput(format!(
             "package name '{}' contains invalid characters for file path",
             name
@@ -182,7 +194,13 @@ pub fn validate_cask_token(token: &str) -> Result<()> {
     }
     // Reject path traversal and null characters, but allow slashes for
     // tap-qualified cask names (e.g., user/tap/cask).
-    if token.contains("..") || token.contains('\0') {
+    if token.contains("..")
+        || token.contains('\0')
+        || token.contains('?')
+        || token.contains('#')
+        || token.contains('\\')
+        || token.starts_with('-')
+    {
         return Err(Error::InvalidInput(format!(
             "cask token '{}' contains invalid characters for file path",
             token
@@ -449,8 +467,9 @@ impl IndexSync {
         let url = format!("{}/manifest.json", self.base_url);
         debug!("Fetching manifest from {}", url);
 
-        let response = self.client.get(&url).send().await?;
-        let manifest: Manifest = response.json().await?;
+        let response = self.client.get(&url).send().await?.error_for_status()?;
+        let body = read_capped(response, MAX_MANIFEST_SIZE).await?;
+        let manifest: Manifest = serde_json::from_slice(&body)?;
 
         Ok(manifest)
     }
@@ -639,6 +658,16 @@ impl IndexSync {
     /// Tries the stout-index first, then falls back to Homebrew's official API
     /// if the formula is not found in the index.
     pub async fn fetch_formula(&self, name: &str) -> Result<Formula> {
+        self.fetch_formula_checked(name, None).await
+    }
+
+    /// Fetch a formula, verifying the index JSON against the signed database's
+    /// `json_hash` when one is available.
+    pub async fn fetch_formula_checked(
+        &self,
+        name: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<Formula> {
         // Check if this is a tap formula (format: user/tap/formula)
         let parts: Vec<&str> = name.split('/').collect();
         if parts.len() == 3 {
@@ -650,9 +679,10 @@ impl IndexSync {
                 .fetch_tap_formula(tap_user, tap_repo, formula_name)
                 .await;
         }
+        validate_package_name(name)?;
 
         // Try stout-index first
-        match self.fetch_formula_from_index(name).await {
+        match self.fetch_formula_from_index(name, expected_hash).await {
             Ok(formula) => Ok(formula),
             Err(Error::FormulaNotFound(_)) => {
                 // Fall back to Homebrew API
@@ -678,7 +708,11 @@ impl IndexSync {
     }
 
     /// Fetch a formula from the stout-index mirror
-    async fn fetch_formula_from_index(&self, name: &str) -> Result<Formula> {
+    async fn fetch_formula_from_index(
+        &self,
+        name: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<Formula> {
         let first_char = name.chars().next().unwrap_or('_');
         let url = format!(
             "{}/formulas/data/{}/{}.json.zst",
@@ -693,11 +727,24 @@ impl IndexSync {
             return Err(Error::FormulaNotFound(name.to_string()));
         }
 
-        let compressed = read_capped(response, MAX_COMPRESSED_INDEX_SIZE).await?;
+        let compressed = read_capped(response, MAX_JSON_COMPRESSED_SIZE).await?;
 
         // Decompress
         let decoder = zstd::Decoder::new(Cursor::new(compressed))?;
-        let json_bytes = read_all_capped(decoder, MAX_DECOMPRESSED_INDEX_SIZE)?;
+        let json_bytes = read_all_capped(decoder, MAX_JSON_DECOMPRESSED_SIZE)?;
+
+        // Authenticate the document against the hash stored in the signed
+        // index database. Without this, a hostile mirror can serve arbitrary
+        // `bottle.url`/`bottle.sha256` values with a valid index signature.
+        if let Some(expected) = expected_hash {
+            let actual = hex::encode(Sha256::digest(&json_bytes));
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(Error::ChecksumMismatch(format!(
+                    "formula '{}' JSON: expected {}, got {}",
+                    name, expected, actual
+                )));
+            }
+        }
 
         // Parse
         let formula: Formula = serde_json::from_slice(&json_bytes)?;
@@ -793,8 +840,8 @@ impl IndexSync {
             return Ok(serde_json::from_str(&cached)?);
         }
 
-        // Fetch fresh
-        let formula = self.fetch_formula(name).await?;
+        // Fetch fresh (and verify against the signed index hash, if known)
+        let formula = self.fetch_formula_checked(name, expected_hash).await?;
 
         // Cache it
         let json = serde_json::to_string_pretty(&formula)?;
@@ -809,6 +856,16 @@ impl IndexSync {
     /// if the cask is not found in the index. Tap-qualified names
     /// (`user/tap/cask`) are fetched directly from the tap's GitHub repo.
     pub async fn fetch_cask(&self, token: &str) -> Result<Cask> {
+        self.fetch_cask_checked(token, None).await
+    }
+
+    /// Fetch a cask, verifying the index JSON against the signed database's
+    /// `json_hash` when one is available.
+    pub async fn fetch_cask_checked(
+        &self,
+        token: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<Cask> {
         // Check if this is a tap cask (format: user/tap/cask)
         let parts: Vec<&str> = token.split('/').collect();
         if parts.len() == 3 {
@@ -818,9 +875,10 @@ impl IndexSync {
             let cask_name = parts[2];
             return self.fetch_tap_cask(tap_user, tap_repo, cask_name).await;
         }
+        validate_cask_token(token)?;
 
         // Try stout-index first
-        match self.fetch_cask_from_index(token).await {
+        match self.fetch_cask_from_index(token, expected_hash).await {
             Ok(cask) => Ok(cask),
             Err(Error::CaskNotFound(_)) => {
                 // Fall back to Homebrew API
@@ -835,7 +893,11 @@ impl IndexSync {
     }
 
     /// Fetch a cask from the stout-index mirror
-    async fn fetch_cask_from_index(&self, token: &str) -> Result<Cask> {
+    async fn fetch_cask_from_index(
+        &self,
+        token: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<Cask> {
         let first_char = token.chars().next().unwrap_or('_');
         let url = format!(
             "{}/casks/data/{}/{}.json.zst",
@@ -850,11 +912,21 @@ impl IndexSync {
             return Err(Error::CaskNotFound(token.to_string()));
         }
 
-        let compressed = read_capped(response, MAX_COMPRESSED_INDEX_SIZE).await?;
+        let compressed = read_capped(response, MAX_JSON_COMPRESSED_SIZE).await?;
 
         // Decompress
         let decoder = zstd::Decoder::new(Cursor::new(compressed))?;
-        let json_bytes = read_all_capped(decoder, MAX_DECOMPRESSED_INDEX_SIZE)?;
+        let json_bytes = read_all_capped(decoder, MAX_JSON_DECOMPRESSED_SIZE)?;
+
+        if let Some(expected) = expected_hash {
+            let actual = hex::encode(Sha256::digest(&json_bytes));
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(Error::ChecksumMismatch(format!(
+                    "cask '{}' JSON: expected {}, got {}",
+                    token, expected, actual
+                )));
+            }
+        }
 
         // Parse
         let cask: Cask = serde_json::from_slice(&json_bytes)?;
@@ -904,8 +976,8 @@ impl IndexSync {
             return Ok(serde_json::from_str(&cached)?);
         }
 
-        // Fetch fresh
-        let cask = self.fetch_cask(token).await?;
+        // Fetch fresh (and verify against the signed index hash, if known)
+        let cask = self.fetch_cask_checked(token, expected_hash).await?;
 
         // Cache it
         let json = serde_json::to_string_pretty(&cask)?;
