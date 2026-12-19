@@ -3,9 +3,10 @@
 use crate::download::ArtifactType;
 use crate::error::{Error, Result};
 use crate::install::CaskInstallOptions;
+use crate::state::InstalledArtifact;
 use console::style;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use stout_index::Cask;
 use tracing::{debug, warn};
@@ -26,6 +27,258 @@ fn homebrew_prefix() -> PathBuf {
     {
         return PathBuf::from("/usr/local");
     }
+}
+
+/// Validate a cask token for safe use in filesystem paths.
+///
+/// Mirrors the Linux implementation so a malformed token (which ends up in
+/// temp-dir names, mount points, etc.) cannot traverse out of its directory.
+fn validate_token(token: &str) -> Result<()> {
+    if token.is_empty() {
+        return Err(Error::InvalidInput(
+            "cask token cannot be empty".to_string(),
+        ));
+    }
+    if token.contains("..") || token.contains('/') || token.contains('\0') {
+        return Err(Error::InvalidInput(format!(
+            "cask token '{}' contains invalid characters for file path",
+            token
+        )));
+    }
+    Ok(())
+}
+
+/// Lexical containment test: true if every component of `root` is a prefix of
+/// `child`. Neither path needs to exist.
+fn is_within(child: &Path, root: &Path) -> bool {
+    let mut c = child.components();
+    for rc in root.components() {
+        match c.next() {
+            Some(cc) if cc == rc => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Roots that cask artifacts are allowed to be installed into / removed from.
+fn allowed_roots(appdir: &Path, prefix: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![
+        appdir.to_path_buf(),
+        prefix.to_path_buf(),
+        PathBuf::from("/Applications"),
+        PathBuf::from("/Library"),
+        PathBuf::from("/usr/local"),
+        PathBuf::from("/opt/homebrew"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home);
+    }
+    roots
+}
+
+/// Safely join an untrusted relative path onto `root`.
+///
+/// Rejects absolute paths, NUL bytes and `..` traversal, then asserts the
+/// result stays within `root`.
+fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
+    if rel.is_empty() {
+        return Err(Error::InvalidInput("empty artifact source path".to_string()));
+    }
+    if rel.contains('\0') {
+        return Err(Error::InvalidInput(
+            "artifact source contains NUL byte".to_string(),
+        ));
+    }
+    let rel_path = Path::new(rel);
+    for comp in rel_path.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::InvalidInput(format!(
+                    "unsafe artifact source path: {}",
+                    rel
+                )));
+            }
+            _ => {}
+        }
+    }
+    let joined = root.join(rel_path);
+    if !is_within(&joined, root) {
+        return Err(Error::InvalidInput(format!(
+            "artifact source escapes extraction directory: {}",
+            rel
+        )));
+    }
+    Ok(joined)
+}
+
+/// Validate a destination path derived from cask metadata before copying into
+/// or removing from it: reject `..` and require an allowed root.
+fn confine_dest(dest: &Path, allowed: &[PathBuf]) -> Result<()> {
+    if dest
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(Error::InvalidInput(format!(
+            "refusing path containing '..': {}",
+            dest.display()
+        )));
+    }
+    // Never treat an allowlisted root itself as a removable/copyable target:
+    // a cask `target` stanza of `/Applications` must not delete the directory.
+    if allowed.iter().any(|r| dest == r.as_path()) {
+        return Err(Error::InvalidInput(format!(
+            "refusing to operate on allowlist root itself: {}",
+            dest.display()
+        )));
+    }
+    if !allowed.iter().any(|r| is_within(dest, r)) {
+        return Err(Error::InvalidInput(format!(
+            "refusing to install outside allowed directories: {}",
+            dest.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Build the per-token temp directory, validating the token first.
+fn token_temp_dir(token: &str) -> Result<PathBuf> {
+    validate_token(token)?;
+    let base = std::env::temp_dir();
+    let path = base.join(format!("stout-{}", token));
+    if !is_within(&path, &base) || path == base {
+        return Err(Error::InvalidInput(format!(
+            "unsafe temp directory for token '{}'",
+            token
+        )));
+    }
+    Ok(path)
+}
+
+/// Remove a directory tree only if it is a genuine child of the temp dir.
+fn remove_temp_dir(path: &Path) -> Result<()> {
+    let base = std::env::temp_dir();
+    if path == base || !is_within(path, &base) {
+        return Err(Error::InvalidInput(format!(
+            "refusing to remove non-temp directory: {}",
+            path.display()
+        )));
+    }
+    if path.exists() {
+        std::fs::remove_dir_all(path)?;
+    }
+    Ok(())
+}
+
+/// Reject archive member names that would escape the extraction directory.
+fn validate_archive_member(name: &str, root: &Path) -> Result<()> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(Error::InstallFailed(format!(
+            "archive contains an invalid member name: {:?}",
+            name
+        )));
+    }
+    let p = Path::new(name);
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::InstallFailed(format!(
+                    "archive member has an unsafe path: {}",
+                    name
+                )));
+            }
+            _ => {}
+        }
+    }
+    if !is_within(&root.join(p), root) {
+        return Err(Error::InstallFailed(format!(
+            "archive member escapes extraction directory: {}",
+            name
+        )));
+    }
+    Ok(())
+}
+
+/// List archive members with a system tool and reject unsafe names *before*
+/// extraction.
+fn validate_archive_members(
+    cmd: &str,
+    list_args: &[&str],
+    archive: &Path,
+    root: &Path,
+) -> Result<()> {
+    let output = Command::new(cmd)
+        .args(list_args)
+        .arg(archive)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| Error::CommandFailed {
+            cmd: cmd.to_string(),
+            message: e.to_string(),
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::InstallFailed(format!(
+            "failed to list archive {}: {}",
+            archive.display(),
+            stderr
+        )));
+    }
+
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let name = line.trim();
+        if name.is_empty() {
+            continue;
+        }
+        validate_archive_member(name, root)?;
+    }
+    Ok(())
+}
+
+/// Normalize a path lexically (resolving `.` and `..` without touching disk).
+fn normalize_lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Walk an extracted tree and refuse any symlink whose target escapes `root`.
+fn verify_extracted_tree(root: &Path) -> Result<()> {
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+    {
+        let entry =
+            entry.map_err(|e| Error::InstallFailed(format!("failed to walk extracted tree: {}", e)))?;
+        if !entry.file_type().is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let target = std::fs::read_link(path)?;
+        let resolved = if target.is_absolute() {
+            target.clone()
+        } else {
+            path.parent().unwrap_or(root).join(&target)
+        };
+        let normalized = normalize_lexical(&resolved);
+        if !is_within(&normalized, root) {
+            return Err(Error::InstallFailed(format!(
+                "archive symlink escapes extraction directory: {} -> {}",
+                path.display(),
+                target.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Expand `$HOMEBREW_PREFIX` / `${HOMEBREW_PREFIX}` / `#{HOMEBREW_PREFIX}` and `$HOME`
@@ -116,7 +369,7 @@ impl TempDirGuard {
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         if self.0.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            if let Err(e) = remove_temp_dir(&self.0) {
                 warn!(
                     "Failed to clean up temp directory {}: {}",
                     self.0.display(),
@@ -133,28 +386,38 @@ pub async fn install_artifact(
     artifact_path: &Path,
     artifact_type: ArtifactType,
     options: &CaskInstallOptions,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     // Delegate to sync version - all operations are synchronous anyway
     install_artifact_sync(cask, artifact_path, artifact_type, options)
 }
 
-/// Synchronous version for use with spawn_blocking
+/// Synchronous version for use with spawn_blocking.
+///
+/// Returns the primary installed path together with every artifact path that
+/// was created, so the caller can record them all for uninstall.
 pub fn install_artifact_sync(
     cask: &Cask,
     artifact_path: &Path,
     artifact_type: ArtifactType,
     options: &CaskInstallOptions,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
+    // Validate the token before it is ever used to build a path.
+    validate_token(&cask.token)?;
+
     match artifact_type {
         ArtifactType::Dmg => install_from_dmg_sync(cask, artifact_path, options),
         ArtifactType::Pkg => install_from_pkg_sync(cask, artifact_path, options),
         ArtifactType::Zip => install_from_zip_sync(cask, artifact_path, options),
-        ArtifactType::TarGz | ArtifactType::TarBz2 => {
-            install_from_archive_sync(cask, artifact_path, options)
+        ArtifactType::TarGz | ArtifactType::TarBz2 | ArtifactType::TarXz => {
+            install_from_archive_sync(cask, artifact_path, artifact_type, options)
         }
         ArtifactType::AppImage => Err(Error::UnsupportedPlatform(
             "AppImage is not supported on macOS".to_string(),
         )),
+        ArtifactType::Unsupported => Err(Error::UnsupportedArchive(format!(
+            "{} uses an archive format that stout cannot extract",
+            cask.token
+        ))),
     }
 }
 
@@ -163,7 +426,7 @@ fn install_from_dmg_sync(
     cask: &Cask,
     dmg_path: &Path,
     options: &CaskInstallOptions,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     debug!("Mounting DMG for {}...", cask.token);
     let mount_point = mount_dmg(dmg_path)?;
     debug!("DMG mounted, installing artifacts for {}...", cask.token);
@@ -184,7 +447,7 @@ fn install_from_pkg_sync(
     cask: &Cask,
     pkg_path: &Path,
     _options: &CaskInstallOptions,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     debug!("Installing package {}...", pkg_path.display());
 
     // Security: Verify PKG file exists and is a regular file before running installer
@@ -263,16 +526,34 @@ fn install_from_pkg_sync(
     // PKG installers typically put apps in /Applications
     let appdir = PathBuf::from("/Applications");
     let mut last_installed: Option<PathBuf> = None;
+    let mut artifacts: Vec<InstalledArtifact> = Vec::new();
 
     for artifact in &cask.artifacts {
         if artifact.artifact_type == "app" {
             if let Some(source) = &artifact.source {
+                // Reject `..` traversal in the app source before joining.
+                if Path::new(source)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+                {
+                    warn!("Skipping unsafe PKG app artifact source: {}", source);
+                    continue;
+                }
                 let dest = appdir.join(source.trim_start_matches('/'));
+                if !is_within(&dest, &appdir) {
+                    warn!("Skipping PKG app artifact escaping /Applications: {}", source);
+                    continue;
+                }
                 if dest.exists() {
                     debug!("Removing quarantine from {}", dest.display());
                     if let Err(e) = remove_quarantine(&dest) {
                         warn!("Failed to remove quarantine from {}: {}", dest.display(), e);
                     }
+                    artifacts.push(InstalledArtifact {
+                        artifact_type: artifact.artifact_type.clone(),
+                        source: source.clone(),
+                        installed_path: dest.clone(),
+                    });
                     last_installed = Some(dest);
                 }
             }
@@ -302,6 +583,11 @@ fn install_from_pkg_sync(
                 if let Err(e) = remove_quarantine(&dest) {
                     warn!("Failed to remove quarantine from {}: {}", dest.display(), e);
                 }
+                artifacts.push(InstalledArtifact {
+                    artifact_type: "app".to_string(),
+                    source: app_name.clone(),
+                    installed_path: dest.clone(),
+                });
                 last_installed = Some(dest);
                 break;
             }
@@ -309,7 +595,8 @@ fn install_from_pkg_sync(
     }
 
     // Return the installed path or a placeholder
-    Ok(last_installed.unwrap_or_else(|| PathBuf::from("/Applications")))
+    let path = last_installed.unwrap_or_else(|| PathBuf::from("/Applications"));
+    Ok((path, artifacts))
 }
 
 /// Install from ZIP (synchronous)
@@ -317,13 +604,13 @@ fn install_from_zip_sync(
     cask: &Cask,
     zip_path: &Path,
     options: &CaskInstallOptions,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     let token = &cask.token;
-    let temp_dir = std::env::temp_dir().join(format!("stout-{}", token));
+    let temp_dir = token_temp_dir(token)?;
 
     // Clean up temp dir from any previous failed attempt
     if temp_dir.exists() {
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = remove_temp_dir(&temp_dir);
     }
     std::fs::create_dir_all(&temp_dir)?;
 
@@ -332,6 +619,10 @@ fn install_from_zip_sync(
 
     // Extract ZIP
     debug!("Extracting ZIP for {}...", token);
+
+    // Reject hostile member names before extracting anything.
+    validate_archive_members("unzip", &["-Z1"], zip_path, &temp_dir)?;
+
     let output = Command::new("unzip")
         .args(["-q", "-o"])
         .arg(zip_path)
@@ -349,6 +640,9 @@ fn install_from_zip_sync(
         return Err(Error::InstallFailed(format!("Unzip failed: {}", stderr)));
     }
 
+    // Refuse symlinks that point outside the extraction directory.
+    verify_extracted_tree(&temp_dir)?;
+
     debug!("ZIP extracted, installing artifacts for {}...", token);
 
     // Install based on cask artifacts metadata
@@ -360,16 +654,20 @@ fn install_cask_artifacts(
     cask: &Cask,
     extracted_dir: &Path,
     options: &CaskInstallOptions,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     let appdir = options
         .appdir
         .clone()
         .unwrap_or_else(|| PathBuf::from("/Applications"));
-    let bindir = PathBuf::from("/opt/homebrew/bin");
     let prefix = homebrew_prefix();
+    // Derive the bin directory from the detected prefix instead of hardcoding
+    // the Apple-silicon Homebrew path (which breaks Intel/multi-prefix setups).
+    let bindir = prefix.join("bin");
+    let allowed = allowed_roots(&appdir, &prefix);
 
     let mut last_installed: Option<PathBuf> = None;
     let mut generic_install_path: Option<PathBuf> = None;
+    let mut artifacts: Vec<InstalledArtifact> = Vec::new();
 
     // Phase 1: handle generic artifacts (artifact, suite, font, etc.) before binaries.
     // These move files/dirs from the extracted archive to their final locations
@@ -379,7 +677,7 @@ fn install_cask_artifacts(
         match artifact.artifact_type.as_str() {
             "artifact" | "suite" => {
                 if let Some(source) = &artifact.source {
-                    let src_path = extracted_dir.join(source);
+                    let src_path = safe_join(extracted_dir, source)?;
                     if !src_path.exists() {
                         debug!("Generic artifact source not found: {}", src_path.display());
                         continue;
@@ -400,24 +698,31 @@ fn install_cask_artifacts(
                     };
                     let expanded = expand_vars(&target_str, &prefix);
                     let dest = PathBuf::from(&expanded);
+                    // Never write outside the allow-listed roots.
+                    confine_dest(&dest, &allowed)?;
 
                     // If dest is the target directory itself (e.g. .../latest), move src there
                     // Create parent dirs
                     if let Some(parent) = dest.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
+                    if dest.exists() && !options.force {
+                        debug!("{} already exists, skipping", dest.display());
+                        artifacts.push(InstalledArtifact {
+                            artifact_type: artifact.artifact_type.clone(),
+                            source: source.clone(),
+                            installed_path: dest.clone(),
+                        });
+                        last_installed = Some(dest.clone());
+                        generic_install_path = Some(dest);
+                        continue;
+                    }
                     if dest.exists() {
-                        if options.force {
-                            debug!("Removing existing {}", dest.display());
-                            if dest.is_dir() {
-                                std::fs::remove_dir_all(&dest)?;
-                            } else {
-                                std::fs::remove_file(&dest)?;
-                            }
+                        debug!("Removing existing {}", dest.display());
+                        if dest.is_dir() {
+                            std::fs::remove_dir_all(&dest)?;
                         } else {
-                            debug!("{} already exists, skipping", dest.display());
-                            last_installed = Some(dest.clone());
-                            continue;
+                            std::fs::remove_file(&dest)?;
                         }
                     }
                     debug!("Installing generic artifact {} -> {}", src_path.display(), dest.display());
@@ -430,13 +735,18 @@ fn install_cask_artifacts(
                         std::fs::copy(&src_path, &dest)?;
                     }
                     remove_quarantine(&dest)?;
+                    artifacts.push(InstalledArtifact {
+                        artifact_type: artifact.artifact_type.clone(),
+                        source: source.clone(),
+                        installed_path: dest.clone(),
+                    });
                     last_installed = Some(dest.clone());
                     generic_install_path = Some(dest);
                 }
             }
             "font" => {
                 if let Some(source) = &artifact.source {
-                    let src_path = extracted_dir.join(source);
+                    let src_path = safe_join(extracted_dir, source)?;
                     if !src_path.exists() {
                         // Search recursively for font file
                         if let Some(found) = find_file_recursive(extracted_dir, source)? {
@@ -451,6 +761,11 @@ fn install_cask_artifacts(
                             if !dest.exists() {
                                 std::fs::copy(&found, &dest)?;
                             }
+                            artifacts.push(InstalledArtifact {
+                                artifact_type: artifact.artifact_type.clone(),
+                                source: source.clone(),
+                                installed_path: dest.clone(),
+                            });
                             last_installed = Some(dest);
                         }
                         continue;
@@ -469,6 +784,11 @@ fn install_cask_artifacts(
                         debug!("Installing font {} to {}", source, font_dir.display());
                         std::fs::copy(&src_path, &dest)?;
                     }
+                    artifacts.push(InstalledArtifact {
+                        artifact_type: artifact.artifact_type.clone(),
+                        source: source.clone(),
+                        installed_path: dest.clone(),
+                    });
                     last_installed = Some(dest);
                 }
             }
@@ -476,7 +796,7 @@ fn install_cask_artifacts(
             | "input_method" | "internet_plugin" | "audio_unit_plugin" | "vst_plugin"
             | "vst3_plugin" | "screen_saver" | "service" | "keyboard_layout" => {
                 if let Some(source) = &artifact.source {
-                    let src_path = extracted_dir.join(source);
+                    let src_path = safe_join(extracted_dir, source)?;
                     if !src_path.exists() {
                         continue;
                     }
@@ -494,6 +814,7 @@ fn install_cask_artifacts(
                     if let Some(base) = dest_base {
                         std::fs::create_dir_all(&base)?;
                         let dest = base.join(src_path.file_name().unwrap());
+                        confine_dest(&dest, &allowed)?;
                         if dest.exists() && options.force {
                             if dest.is_dir() {
                                 std::fs::remove_dir_all(&dest)?;
@@ -506,6 +827,11 @@ fn install_cask_artifacts(
                         } else {
                             std::fs::copy(&src_path, &dest)?;
                         }
+                        artifacts.push(InstalledArtifact {
+                            artifact_type: artifact.artifact_type.clone(),
+                            source: source.clone(),
+                            installed_path: dest.clone(),
+                        });
                         last_installed = Some(dest);
                         continue;
                     }
@@ -550,6 +876,7 @@ fn install_cask_artifacts(
                     .map(|e| e.path())
             };
             if let Some(src_path) = src_opt {
+                confine_dest(&share_target, &allowed)?;
                 if src_path.exists() && !share_target.exists() {
                     // Destination for android-commandlinetools is .../latest; src is .../cmdline-tools
                     // Copy src dir to share_target
@@ -567,9 +894,19 @@ fn install_cask_artifacts(
                         std::fs::copy(&src_path, &share_target)?;
                     }
                     remove_quarantine(&share_target)?;
+                    artifacts.push(InstalledArtifact {
+                        artifact_type: "artifact".to_string(),
+                        source: cask.token.clone(),
+                        installed_path: share_target.clone(),
+                    });
                     last_installed = Some(share_target.clone());
                     generic_install_path = Some(share_target);
                 } else if share_target.exists() {
+                    artifacts.push(InstalledArtifact {
+                        artifact_type: "artifact".to_string(),
+                        source: cask.token.clone(),
+                        installed_path: share_target.clone(),
+                    });
                     last_installed = Some(share_target.clone());
                     generic_install_path = Some(share_target);
                 }
@@ -583,10 +920,11 @@ fn install_cask_artifacts(
             continue;
         }
         if let Some(source) = &artifact.source {
-            let app_path = extracted_dir.join(source);
+            let app_path = safe_join(extracted_dir, source)?;
             if app_path.exists() {
                 let app_name = app_path.file_name().unwrap().to_string_lossy().to_string();
                 let dest = appdir.join(&app_name);
+                confine_dest(&dest, &allowed)?;
 
                 // Remove existing if force
                 if dest.exists() && options.force {
@@ -601,6 +939,11 @@ fn install_cask_artifacts(
                     copy_dir_all(&app_path, &dest)?;
                     remove_quarantine(&dest)?;
                 }
+                artifacts.push(InstalledArtifact {
+                    artifact_type: artifact.artifact_type.clone(),
+                    source: source.clone(),
+                    installed_path: dest.clone(),
+                });
                 last_installed = Some(dest);
             }
         }
@@ -618,16 +961,19 @@ fn install_cask_artifacts(
             let mut binary_path: Option<PathBuf> = None;
 
             if expanded_path.is_absolute() && expanded_path.exists() {
-                binary_path = Some(expanded_path);
+                // Sources outside the extraction dir must live in an allowed root.
+                if allowed.iter().any(|r| is_within(&expanded_path, r)) {
+                    binary_path = Some(expanded_path);
+                }
             } else {
                 // Try 2: Caskroom-style stripped prefix → archive-relative
                 let relative = strip_cask_source_prefix(source, &cask.token, &cask.version);
-                let candidate = extracted_dir.join(relative);
+                let candidate = safe_join(extracted_dir, relative)?;
                 if candidate.exists() {
                     binary_path = Some(candidate);
                 } else {
                     // Try 3: treat source as archive-relative directly (handles staged_path stripped)
-                    let candidate2 = extracted_dir.join(source.trim_start_matches('/'));
+                    let candidate2 = safe_join(extracted_dir, source.trim_start_matches('/'))?;
                     if candidate2.exists() {
                         binary_path = Some(candidate2);
                     } else {
@@ -636,7 +982,7 @@ fn install_cask_artifacts(
                         let rel_from_prefix = expanded_str
                             .trim_start_matches(&prefix.to_string_lossy().to_string())
                             .trim_start_matches('/');
-                        let candidate3 = extracted_dir.join(rel_from_prefix);
+                        let candidate3 = safe_join(extracted_dir, rel_from_prefix)?;
                         if candidate3.exists() {
                             binary_path = Some(candidate3);
                         } else {
@@ -668,6 +1014,7 @@ fn install_cask_artifacts(
                         .to_string_lossy()
                         .to_string();
                     let dest = bindir.join(&binary_name);
+                    confine_dest(&dest, &allowed)?;
 
                     // Remove existing if force
                     if dest.exists() && options.force {
@@ -692,6 +1039,11 @@ fn install_cask_artifacts(
                             )?;
                         }
                     }
+                    artifacts.push(InstalledArtifact {
+                        artifact_type: artifact.artifact_type.clone(),
+                        source: source.clone(),
+                        installed_path: dest.clone(),
+                    });
                     last_installed = Some(dest);
                 }
             }
@@ -707,6 +1059,7 @@ fn install_cask_artifacts(
                 .to_string_lossy()
                 .to_string();
             let dest = appdir.join(&app_name);
+            confine_dest(&dest, &allowed)?;
 
             if dest.exists() && options.force {
                 debug!("Removing existing {}", dest.display());
@@ -717,34 +1070,42 @@ fn install_cask_artifacts(
                 debug!("Installing {} to {}", app_name, appdir.display());
                 copy_dir_all(&app_bundle, &dest)?;
                 remove_quarantine(&dest)?;
-                last_installed = Some(dest);
+                last_installed = Some(dest.clone());
             }
+            artifacts.push(InstalledArtifact {
+                artifact_type: "app".to_string(),
+                source: app_name,
+                installed_path: dest,
+            });
         }
     }
 
     // Prefer generic artifact target as the primary install path (e.g. share dir)
     // for casks that have both a generic artifact and binaries.
-    if let Some(generic) = generic_install_path {
-        return Ok(generic);
-    }
+    let primary = if let Some(generic) = generic_install_path {
+        generic
+    } else {
+        last_installed.ok_or_else(|| {
+            Error::ArtifactNotFound(format!("No installable artifacts found in {}", cask.token))
+        })?
+    };
 
-    last_installed.ok_or_else(|| {
-        Error::ArtifactNotFound(format!("No installable artifacts found in {}", cask.token))
-    })
+    Ok((primary, artifacts))
 }
 
-/// Install from tar.gz or tar.bz2 (synchronous)
+/// Install from tar.gz, tar.bz2, or tar.xz (synchronous)
 fn install_from_archive_sync(
     cask: &Cask,
     archive_path: &Path,
+    artifact_type: ArtifactType,
     options: &CaskInstallOptions,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     let token = &cask.token;
-    let temp_dir = std::env::temp_dir().join(format!("stout-{}", token));
+    let temp_dir = token_temp_dir(token)?;
 
     // Clean up temp dir from any previous failed attempt
     if temp_dir.exists() {
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        let _ = remove_temp_dir(&temp_dir);
     }
     std::fs::create_dir_all(&temp_dir)?;
 
@@ -753,21 +1114,39 @@ fn install_from_archive_sync(
 
     // Extract archive
     debug!("Extracting archive for {}...", token);
-    let output = Command::new("tar")
-        .args(["-xf"])
-        .arg(archive_path)
-        .args(["-C"])
-        .arg(&temp_dir)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| Error::CommandFailed {
-            cmd: "tar".to_string(),
-            message: e.to_string(),
-        })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::InstallFailed(format!("Extract failed: {}", stderr)));
+    if artifact_type == ArtifactType::TarGz {
+        // In-process extraction with the `tar` crate. `Archive::unpack`
+        // sanitizes member paths, and we additionally verify the resulting
+        // tree for escaping symlinks.
+        let file = std::fs::File::open(archive_path)?;
+        let decoder = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(decoder);
+        archive
+            .unpack(&temp_dir)
+            .map_err(|e| Error::InstallFailed(format!("Extract failed: {}", e)))?;
+        verify_extracted_tree(&temp_dir)?;
+    } else {
+        // tar.bz2: validate member names before extracting, then verify the
+        // extracted tree afterwards.
+        validate_archive_members("tar", &["-tf"], archive_path, &temp_dir)?;
+        let output = Command::new("tar")
+            .args(["-xf"])
+            .arg(archive_path)
+            .args(["-C"])
+            .arg(&temp_dir)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| Error::CommandFailed {
+                cmd: "tar".to_string(),
+                message: e.to_string(),
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::InstallFailed(format!("Extract failed: {}", stderr)));
+        }
+        verify_extracted_tree(&temp_dir)?;
     }
 
     // Install based on cask artifacts metadata
@@ -776,10 +1155,25 @@ fn install_from_archive_sync(
 
 /// Mount a DMG file
 fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
-    let mount_point = std::env::temp_dir().join(format!(
-        "stout-mount-{}",
-        dmg_path.file_stem().unwrap().to_string_lossy()
-    ));
+    let stem = dmg_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // The stem becomes a directory name under the temp dir - reject anything
+    // that could escape it before it is ever joined or removed.
+    if stem.is_empty() || stem == ".." || stem.contains('/') || stem.contains('\0') {
+        return Err(Error::InvalidInput(format!(
+            "unsafe DMG filename: {}",
+            dmg_path.display()
+        )));
+    }
+    let mount_point = std::env::temp_dir().join(format!("stout-mount-{}", stem));
+    if mount_point == std::env::temp_dir() || !is_within(&mount_point, &std::env::temp_dir()) {
+        return Err(Error::InvalidInput(format!(
+            "unsafe DMG mount point: {}",
+            mount_point.display()
+        )));
+    }
 
     // Clean up mount point from any previous failed attempt
     if mount_point.exists() {
@@ -790,7 +1184,7 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
             .stdin(std::process::Stdio::null())
             .output();
         // Remove leftover directory
-        let _ = std::fs::remove_dir_all(&mount_point);
+        let _ = remove_temp_dir(&mount_point);
     }
 
     // Create fresh mount point
@@ -1059,4 +1453,54 @@ fn find_file_recursive(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_join_rejects_traversal_and_absolute() {
+        let root = Path::new("/tmp/stout-root");
+        assert!(safe_join(root, "a/b/c").unwrap().starts_with(root));
+        assert!(safe_join(root, "../etc").is_err());
+        assert!(safe_join(root, "a/../../etc").is_err());
+        assert!(safe_join(root, "/etc/passwd").is_err());
+        assert!(safe_join(root, "").is_err());
+    }
+
+    #[test]
+    fn confine_dest_requires_allowed_root() {
+        let allowed = vec![
+            PathBuf::from("/opt/homebrew"),
+            PathBuf::from("/Applications"),
+        ];
+        assert!(confine_dest(Path::new("/opt/homebrew/share/x"), &allowed).is_ok());
+        assert!(confine_dest(Path::new("/Applications/Thing.app"), &allowed).is_ok());
+        assert!(confine_dest(Path::new("/etc/passwd"), &allowed).is_err());
+        assert!(confine_dest(Path::new("/opt/homebrew/../etc"), &allowed).is_err());
+    }
+
+    #[test]
+    fn validate_archive_member_rejects_escapes() {
+        let root = Path::new("/tmp/stout-root");
+        assert!(validate_archive_member("a/b", root).is_ok());
+        assert!(validate_archive_member("../evil", root).is_err());
+        assert!(validate_archive_member("/etc/passwd", root).is_err());
+        assert!(validate_archive_member("a/../../evil", root).is_err());
+    }
+
+    #[test]
+    fn token_temp_dir_validates_token() {
+        assert!(token_temp_dir("firefox").is_ok());
+        assert!(token_temp_dir("../evil").is_err());
+        assert!(token_temp_dir("a/b").is_err());
+        assert!(token_temp_dir("").is_err());
+    }
+
+    #[test]
+    fn remove_temp_dir_refuses_outside_temp() {
+        assert!(remove_temp_dir(Path::new("/etc")).is_err());
+        assert!(remove_temp_dir(&std::env::temp_dir()).is_err());
+    }
 }

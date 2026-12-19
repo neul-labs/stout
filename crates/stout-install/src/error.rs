@@ -22,6 +22,9 @@ pub enum Error {
     #[error("Invalid bottle format: {0}")]
     InvalidBottle(String),
 
+    #[error("Invalid path component: {0}")]
+    InvalidName(String),
+
     #[error("Build failed: {0}")]
     Build(#[from] BuildError),
 

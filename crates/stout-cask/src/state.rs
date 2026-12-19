@@ -46,16 +46,19 @@ impl InstalledCasks {
         }
     }
 
-    /// Save installed casks to file
+    /// Save installed casks to file.
+    ///
+    /// Writers are serialised with a [`stout_state::StateLock`] and the file is
+    /// replaced atomically via [`stout_state::write_atomic`], so concurrent
+    /// `stout` processes cannot interleave writes or observe a partial file.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| Error::State(format!("Failed to create directory: {}", e)))?;
-        }
-
         let contents = serde_json::to_string_pretty(self)
             .map_err(|e| Error::State(format!("Failed to serialize casks: {}", e)))?;
-        std::fs::write(path, contents)
+
+        let _lock = stout_state::StateLock::acquire(path)
+            .map_err(|e| Error::State(format!("Failed to lock casks file: {}", e)))?;
+
+        stout_state::write_atomic(path, contents)
             .map_err(|e| Error::State(format!("Failed to write casks file: {}", e)))?;
         Ok(())
     }
@@ -101,7 +104,7 @@ impl InstalledCasks {
     }
 }
 
-/// Simple timestamp
+/// Current UTC timestamp in RFC 3339 form (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn now_timestamp() -> String {
     stout_state::timestamp::now_utc()
 }

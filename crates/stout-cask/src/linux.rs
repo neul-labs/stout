@@ -3,6 +3,7 @@
 use crate::download::ArtifactType;
 use crate::error::{Error, Result};
 use crate::install::CaskInstallOptions;
+use crate::state::InstalledArtifact;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,7 +49,7 @@ pub async fn install_artifact(
     artifact_path: &Path,
     artifact_type: ArtifactType,
     options: &CaskInstallOptions,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     // Delegate to sync version
     install_artifact_sync(cask, artifact_path, artifact_type, options)
 }
@@ -59,15 +60,19 @@ pub fn install_artifact_sync(
     artifact_path: &Path,
     artifact_type: ArtifactType,
     options: &CaskInstallOptions,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     match artifact_type {
         ArtifactType::AppImage => install_appimage_sync(cask, artifact_path, options),
-        ArtifactType::Zip | ArtifactType::TarGz | ArtifactType::TarBz2 => {
+        ArtifactType::Zip | ArtifactType::TarGz | ArtifactType::TarBz2 | ArtifactType::TarXz => {
             install_from_archive_sync(cask, artifact_path, artifact_type, options)
         }
         ArtifactType::Dmg | ArtifactType::Pkg => Err(Error::UnsupportedPlatform(
             "DMG and PKG are macOS-only formats".to_string(),
         )),
+        ArtifactType::Unsupported => Err(Error::UnsupportedArchive(format!(
+            "{} uses an archive format that stout cannot extract",
+            cask.token
+        ))),
     }
 }
 
@@ -76,7 +81,7 @@ fn install_appimage_sync(
     cask: &Cask,
     appimage_path: &Path,
     options: &CaskInstallOptions,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     let token = &cask.token;
 
     // Determine install location
@@ -125,7 +130,20 @@ fn install_appimage_sync(
         debug!("Could not extract desktop file: {}", e);
     }
 
-    Ok(dest)
+    let artifacts = vec![
+        InstalledArtifact {
+            artifact_type: "appimage".to_string(),
+            source: token.clone(),
+            installed_path: dest.clone(),
+        },
+        InstalledArtifact {
+            artifact_type: "binary".to_string(),
+            source: token.clone(),
+            installed_path: bin_link,
+        },
+    ];
+
+    Ok((dest, artifacts))
 }
 
 /// Install from archive on Linux (synchronous)
@@ -134,7 +152,7 @@ fn install_from_archive_sync(
     archive_path: &Path,
     artifact_type: ArtifactType,
     options: &CaskInstallOptions,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     let token = &cask.token;
 
     // Validate token to prevent path traversal
@@ -146,11 +164,21 @@ fn install_from_archive_sync(
     // Use RAII guard for automatic cleanup
     let _guard = TempDirGuard(temp_dir.clone());
 
+    // Reject hostile member names before extracting anything.
+    match artifact_type {
+        ArtifactType::Zip => validate_archive_members("unzip", &["-Z1"], archive_path, &temp_dir)?,
+        ArtifactType::TarGz | ArtifactType::TarBz2 | ArtifactType::TarXz => {
+            validate_archive_members("tar", &["-tf"], archive_path, &temp_dir)?
+        }
+        _ => {}
+    }
+
     // Extract archive
     let extract_args: Vec<&str> = match artifact_type {
         ArtifactType::Zip => vec!["-xf"],
         ArtifactType::TarGz => vec!["-xzf"],
         ArtifactType::TarBz2 => vec!["-xjf"],
+        ArtifactType::TarXz => vec!["-xJf"],
         _ => {
             return Err(Error::UnsupportedPlatform(
                 "Unknown archive type".to_string(),
@@ -189,10 +217,12 @@ fn install_from_archive_sync(
         return Err(Error::InstallFailed(format!("Extract failed: {}", stderr)));
     }
 
+    // Refuse symlinks that point outside the extraction directory.
+    verify_extracted_tree(&temp_dir)?;
+
     // Look for AppImage or executable
     if let Some(appimage) = find_file_by_extension(&temp_dir, "AppImage")? {
-        let result = install_appimage_sync(cask, &appimage, options)?;
-        return Ok(result);
+        return install_appimage_sync(cask, &appimage, options);
     }
 
     // Look for executable binary
@@ -215,12 +245,117 @@ fn install_from_archive_sync(
         perms.set_mode(0o755);
         std::fs::set_permissions(&dest, perms)?;
 
-        return Ok(dest);
+        let artifacts = vec![InstalledArtifact {
+            artifact_type: "binary".to_string(),
+            source: token.clone(),
+            installed_path: dest.clone(),
+        }];
+        return Ok((dest, artifacts));
     }
 
     Err(Error::ArtifactNotFound(
         "No AppImage or executable found in archive".to_string(),
     ))
+}
+
+/// Reject archive member names that would escape the extraction directory.
+fn validate_archive_member(name: &str, root: &Path) -> Result<()> {
+    use std::path::Component;
+    if name.is_empty() || name.contains('\0') {
+        return Err(Error::InstallFailed(format!(
+            "archive contains an invalid member name: {:?}",
+            name
+        )));
+    }
+    for comp in Path::new(name).components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::InstallFailed(format!(
+                    "archive member has an unsafe path: {}",
+                    name
+                )));
+            }
+            _ => {}
+        }
+    }
+    let _ = root;
+    Ok(())
+}
+
+/// List archive members with a system tool and reject unsafe names.
+fn validate_archive_members(
+    cmd: &str,
+    list_args: &[&str],
+    archive: &Path,
+    root: &Path,
+) -> Result<()> {
+    let output = Command::new(cmd)
+        .args(list_args)
+        .arg(archive)
+        .output()
+        .map_err(|e| Error::CommandFailed {
+            cmd: cmd.to_string(),
+            message: e.to_string(),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::InstallFailed(format!(
+            "failed to list archive {}: {}",
+            archive.display(),
+            stderr
+        )));
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let name = line.trim();
+        if name.is_empty() {
+            continue;
+        }
+        validate_archive_member(name, root)?;
+    }
+    Ok(())
+}
+
+/// Normalize a path lexically (resolving `.` and `..` without touching disk).
+fn normalize_lexical(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Walk an extracted tree and refuse any symlink whose target escapes `root`.
+fn verify_extracted_tree(root: &Path) -> Result<()> {
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        let entry =
+            entry.map_err(|e| Error::InstallFailed(format!("failed to walk extracted tree: {}", e)))?;
+        if !entry.file_type().is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let target = std::fs::read_link(path)?;
+        let resolved = if target.is_absolute() {
+            target.clone()
+        } else {
+            path.parent().unwrap_or(root).join(&target)
+        };
+        let normalized = normalize_lexical(&resolved);
+        if normalized.as_path() != root && !normalized.starts_with(root) {
+            return Err(Error::InstallFailed(format!(
+                "archive symlink escapes extraction directory: {} -> {}",
+                path.display(),
+                target.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Find a file by extension in a directory (recursive)

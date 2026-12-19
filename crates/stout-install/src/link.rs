@@ -5,6 +5,65 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
+/// Validate the package name/version components of a Cellar install path.
+fn validate_install_path(install_path: &Path) -> Result<()> {
+    let name = install_path.parent().and_then(|p| p.file_name());
+    let version = install_path.file_name();
+    if let (Some(name), Some(version)) = (name, version) {
+        let name = name.to_string_lossy();
+        let version = version.to_string_lossy();
+        if !crate::extract::is_safe_component(&name)
+            || !crate::extract::is_safe_component(&version)
+        {
+            return Err(crate::error::Error::LinkFailed(format!(
+                "unsafe package name/version in install path: {}",
+                install_path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Return the parent directory of `path` or a typed error.
+fn parent_of(path: &Path) -> Result<&Path> {
+    path.parent().ok_or_else(|| {
+        crate::error::Error::LinkFailed(format!("{} has no parent directory", path.display()))
+    })
+}
+
+/// Create a symlink, tolerating a concurrent creation of the same link.
+///
+/// Multiple install workers may race to link the same file (e.g. two packages
+/// satisfying overlapping paths). If the link already exists and points at the
+/// intended source we treat it as success; otherwise we surface an error rather
+/// than aborting the whole install.
+fn create_symlink(target: &Path, source: &Path) -> Result<()> {
+    match symlink(source, target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = std::fs::read_link(target).ok();
+            if existing.as_deref() == Some(source) {
+                Ok(())
+            } else {
+                Err(crate::error::Error::LinkFailed(format!(
+                    "{} already exists and points to {} instead of {}",
+                    target.display(),
+                    existing
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<non-symlink>".to_string()),
+                    source.display()
+                )))
+            }
+        }
+        Err(e) => Err(crate::error::Error::LinkFailed(format!(
+            "{} -> {}: {}",
+            target.display(),
+            source.display(),
+            e
+        ))),
+    }
+}
+
 /// Directories to link from Cellar to prefix
 const LINK_DIRS: &[&str] = &[
     "bin", "sbin", "lib", "include", "share", "etc", "var", "opt",
@@ -31,6 +90,7 @@ pub fn link_package(
 ) -> Result<LinkResult> {
     let install_path = install_path.as_ref();
     let prefix = prefix.as_ref();
+    validate_install_path(install_path)?;
 
     let mut linked = Vec::new();
     let mut overwritten = Vec::new();
@@ -60,9 +120,13 @@ pub fn link_package(
         // Link all files in this directory
         for entry in walkdir(&source_dir)? {
             let entry = entry?;
-            let relative = entry
-                .strip_prefix(&source_dir)
-                .expect("entry should be under source_dir");
+            let relative = entry.strip_prefix(&source_dir).map_err(|_| {
+                crate::error::Error::LinkFailed(format!(
+                    "{} is not under {}",
+                    entry.display(),
+                    source_dir.display()
+                ))
+            })?;
             let target = target_dir.join(relative);
 
             // Create parent directories for nested files
@@ -77,10 +141,7 @@ pub fn link_package(
                 // Check if it's a symlink pointing to our file
                 if let Ok(link_target) = std::fs::read_link(&target) {
                     // Resolve the link target relative to its parent
-                    let resolved = target
-                        .parent()
-                        .expect("target should have a parent directory")
-                        .join(&link_target);
+                    let resolved = parent_of(&target)?.join(&link_target);
 
                     // Compare canonicalized paths if possible
                     let matches = if let (Ok(resolved_canon), Ok(entry_canon)) =
@@ -178,27 +239,15 @@ pub fn link_package(
             }
 
             // Create relative symlink
-            let relative_source = pathdiff::diff_paths(
-                &entry,
-                target
-                    .parent()
-                    .expect("target should have a parent directory"),
-            )
-            .unwrap_or_else(|| entry.to_path_buf());
+            let relative_source = pathdiff::diff_paths(&entry, parent_of(&target)?)
+                .unwrap_or_else(|| entry.to_path_buf());
 
             debug!(
                 "Linking {} -> {}",
                 target.display(),
                 relative_source.display()
             );
-            symlink(&relative_source, &target).map_err(|e| {
-                crate::error::Error::LinkFailed(format!(
-                    "{} -> {}: {}",
-                    target.display(),
-                    relative_source.display(),
-                    e
-                ))
-            })?;
+            create_symlink(&target, &relative_source)?;
             linked.push(target);
         }
     }
@@ -223,18 +272,18 @@ pub fn link_package(
                     // Remove stale link and recreate
                     debug!("Removing stale opt link: {}", opt_link.display());
                     std::fs::remove_file(&opt_link)?;
-                    symlink(&relative, &opt_link)?;
+                    create_symlink(&opt_link, &relative)?;
                     linked.push(opt_link);
                 }
             } else {
                 // Not a symlink (regular file), remove and create symlink
                 debug!("Replacing opt link: {}", opt_link.display());
                 std::fs::remove_file(&opt_link)?;
-                symlink(&relative, &opt_link)?;
+                create_symlink(&opt_link, &relative)?;
                 linked.push(opt_link);
             }
         } else {
-            symlink(&relative, &opt_link)?;
+            create_symlink(&opt_link, &relative)?;
             linked.push(opt_link);
         }
     }
@@ -252,6 +301,7 @@ pub fn unlink_package(
 ) -> Result<Vec<PathBuf>> {
     let install_path = install_path.as_ref();
     let prefix = prefix.as_ref();
+    validate_install_path(install_path)?;
 
     let mut unlinked = Vec::new();
 
@@ -268,17 +318,18 @@ pub fn unlink_package(
 
         for entry in walkdir(&source_dir)? {
             let entry = entry?;
-            let relative = entry
-                .strip_prefix(&source_dir)
-                .expect("entry should be under source_dir");
+            let relative = entry.strip_prefix(&source_dir).map_err(|_| {
+                crate::error::Error::LinkFailed(format!(
+                    "{} is not under {}",
+                    entry.display(),
+                    source_dir.display()
+                ))
+            })?;
             let target = target_dir.join(relative);
 
             if let Ok(link_target) = std::fs::read_link(&target) {
                 // Check if it points to our file
-                let resolved = target
-                    .parent()
-                    .expect("target should have a parent directory")
-                    .join(&link_target);
+                let resolved = parent_of(&target)?.join(&link_target);
                 if resolved.canonicalize().ok() == entry.canonicalize().ok() {
                     debug!("Unlinking {}", target.display());
                     std::fs::remove_file(&target)?;

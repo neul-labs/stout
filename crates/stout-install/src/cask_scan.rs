@@ -91,11 +91,25 @@ fn read_cask_version(cask_dir: &Path) -> Option<String> {
 /// from prior installs or Homebrew-managed upgrades), then creates the fresh
 /// entry. This ensures `scan_caskroom` sees only the current version.
 pub fn register_cask_in_caskroom(prefix: &Path, token: &str, version: &str) -> std::io::Result<()> {
+    validate_safe_name("cask token", token)?;
+    validate_safe_name("cask version", version)?;
+
     let token_dir = caskroom_path(prefix).join(token);
     if token_dir.exists() {
         std::fs::remove_dir_all(&token_dir)?;
     }
     std::fs::create_dir_all(token_dir.join(version))
+}
+
+/// Reject names that would escape the Caskroom when joined onto a path.
+fn validate_safe_name(kind: &str, name: &str) -> std::io::Result<()> {
+    if !crate::extract::is_safe_component(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unsafe {}: '{}'", kind, name),
+        ));
+    }
+    Ok(())
 }
 
 /// Remove a cask's entire Caskroom entry on uninstall.
@@ -106,8 +120,11 @@ pub fn register_cask_in_caskroom(prefix: &Path, token: &str, version: &str) -> s
 pub fn unregister_cask_from_caskroom(
     prefix: &Path,
     token: &str,
-    _version: &str,
+    version: &str,
 ) -> std::io::Result<()> {
+    validate_safe_name("cask token", token)?;
+    validate_safe_name("cask version", version)?;
+
     let token_dir = caskroom_path(prefix).join(token);
 
     if token_dir.exists() {

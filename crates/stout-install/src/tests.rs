@@ -1,10 +1,60 @@
 //! Tests for stout-install
 
 use crate::error::Error;
-use crate::extract::remove_package;
+use crate::extract::{extract_bottle, remove_package};
 use crate::link::{link_package, unlink_package};
 use crate::receipt::{read_receipt, write_receipt, InstallReceipt, RuntimeDependency};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use std::path::Path;
 use tempfile::tempdir;
+
+// ============================================================================
+// Adversarial tar fixture helpers
+// ============================================================================
+
+/// Build a tar header with raw (unsanitized) name/linkname bytes, bypassing
+/// `Header::set_path`'s `..`/absolute-path validation so we can craft
+/// malicious archives.
+fn raw_header(
+    name: &[u8],
+    linkname: Option<&[u8]>,
+    entry_type: tar::EntryType,
+    size: u64,
+) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(entry_type);
+    header.set_mode(0o644);
+    header.set_size(size);
+    {
+        let old = header.as_old_mut();
+        old.name[..name.len()].copy_from_slice(name);
+        if let Some(link) = linkname {
+            old.linkname[..link.len()].copy_from_slice(link);
+        }
+    }
+    header.set_cksum();
+    header
+}
+
+/// Write a gzipped tarball from pre-built (header, data) entries.
+fn write_bottle(path: &Path, entries: &[(tar::Header, &[u8])]) {
+    let file = std::fs::File::create(path).unwrap();
+    let encoder = GzEncoder::new(file, Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    for (header, data) in entries {
+        builder.append(header, *data).unwrap();
+    }
+    let encoder = builder.into_inner().unwrap();
+    encoder.finish().unwrap();
+}
+
+fn file_header<'a>(name: &[u8], data: &'a [u8]) -> (tar::Header, &'a [u8]) {
+    (
+        raw_header(name, None, tar::EntryType::Regular, data.len() as u64),
+        data,
+    )
+}
 
 // ============================================================================
 // InstallReceipt tests
@@ -374,4 +424,184 @@ fn test_error_display_invalid_bottle() {
 fn test_error_display_archive() {
     let err = Error::Archive("Corrupted tarball".to_string());
     assert!(err.to_string().contains("Archive error"));
+}
+
+// ============================================================================
+// Adversarial extraction tests
+// ============================================================================
+
+#[test]
+fn test_extract_rejects_parent_dir_traversal() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let bottle = tmp.path().join("evil.tar.gz");
+
+    let valid = b"#!/bin/sh\n";
+    write_bottle(
+        &bottle,
+        &[
+            file_header(b"wget/1.0.0/bin/wget", valid),
+            // `..` must never escape the cellar.
+            file_header(b"../evil.txt", b"pwned"),
+        ],
+    );
+
+    let result = extract_bottle(&bottle, &cellar);
+    assert!(matches!(result, Err(Error::InvalidBottle(_))));
+
+    // Nothing must be written outside the cellar.
+    assert!(!tmp.path().join("evil.txt").exists());
+    assert!(!cellar.join("../evil.txt").exists());
+    assert!(!tmp.path().join("Cellar").join("evil.txt").exists());
+}
+
+#[test]
+fn test_extract_rejects_absolute_path() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let bottle = tmp.path().join("abs.tar.gz");
+
+    write_bottle(
+        &bottle,
+        &[
+            file_header(b"wget/1.0.0/bin/wget", b"x"),
+            file_header(b"/etc/evil.conf", b"pwned"),
+        ],
+    );
+
+    let result = extract_bottle(&bottle, &cellar);
+    assert!(matches!(result, Err(Error::InvalidBottle(_))));
+    assert!(!tmp.path().join("etc").exists());
+}
+
+#[test]
+fn test_extract_rejects_symlink_escape() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let bottle = tmp.path().join("symlink.tar.gz");
+
+    let escape = raw_header(
+        b"wget/1.0.0/escape",
+        Some(b"../../../../etc/passwd"),
+        tar::EntryType::Symlink,
+        0,
+    );
+
+    write_bottle(
+        &bottle,
+        &[
+            file_header(b"wget/1.0.0/bin/wget", b"x"),
+            (escape, b""),
+        ],
+    );
+
+    let result = extract_bottle(&bottle, &cellar);
+    assert!(matches!(result, Err(Error::InvalidBottle(_))));
+    assert!(cellar
+        .join("wget/1.0.0/escape")
+        .symlink_metadata()
+        .is_err());
+}
+
+#[test]
+fn test_extract_allows_internal_symlink() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let bottle = tmp.path().join("ok.tar.gz");
+
+    let link = raw_header(
+        b"wget/1.0.0/lib/libfoo.dylib",
+        Some(b"libfoo.1.dylib"),
+        tar::EntryType::Symlink,
+        0,
+    );
+
+    write_bottle(
+        &bottle,
+        &[
+            file_header(b"wget/1.0.0/lib/libfoo.1.dylib", b"dylib"),
+            (link, b""),
+        ],
+    );
+
+    let install_path = extract_bottle(&bottle, &cellar).unwrap();
+    let link_path = install_path.join("lib/libfoo.dylib");
+    assert!(link_path.symlink_metadata().is_ok());
+    assert_eq!(
+        std::fs::read_link(&link_path).unwrap(),
+        Path::new("libfoo.1.dylib")
+    );
+}
+
+#[test]
+fn test_extract_rejects_hardlink_escape() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let bottle = tmp.path().join("hardlink.tar.gz");
+
+    let abs = raw_header(b"wget/1.0.0/link", Some(b"/etc/passwd"), tar::EntryType::Link, 0);
+    let parent = raw_header(
+        b"wget/1.0.0/link2",
+        Some(b"../../../../etc/passwd"),
+        tar::EntryType::Link,
+        0,
+    );
+
+    write_bottle(
+        &bottle,
+        &[file_header(b"wget/1.0.0/bin/wget", b"x"), (abs, b""), (parent, b"")],
+    );
+
+    let result = extract_bottle(&bottle, &cellar);
+    assert!(matches!(result, Err(Error::InvalidBottle(_))));
+    assert!(cellar.join("wget/1.0.0/link").symlink_metadata().is_err());
+}
+
+#[test]
+fn test_extract_rejects_symlinked_package_dir() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&cellar).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    // Pre-existing `Cellar/wget` symlink pointing outside the cellar.
+    std::os::unix::fs::symlink(&outside, cellar.join("wget")).unwrap();
+
+    let bottle = tmp.path().join("b.tar.gz");
+    write_bottle(&bottle, &[file_header(b"wget/1.0.0/bin/wget", b"x")]);
+
+    let result = extract_bottle(&bottle, &cellar);
+    assert!(matches!(result, Err(Error::InvalidName(_))));
+    assert!(!outside.join("1.0.0").exists());
+}
+
+// ============================================================================
+// Safe-name validation tests
+// ============================================================================
+
+#[test]
+fn test_remove_package_rejects_unsafe_name() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    std::fs::create_dir_all(&cellar).unwrap();
+
+    for (name, version) in [("..", "1.0.0"), ("a/b", "1.0.0"), ("wget", "../1.0")] {
+        let result = remove_package(&cellar, name, version);
+        assert!(
+            matches!(result, Err(Error::InvalidName(_))),
+            "expected InvalidName for {name}/{version}, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_cask_registration_rejects_unsafe_token() {
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path();
+
+    assert!(crate::cask_scan::register_cask_in_caskroom(prefix, "../evil", "1.0").is_err());
+    assert!(crate::cask_scan::register_cask_in_caskroom(prefix, "ok", "../../etc").is_err());
+    assert!(crate::cask_scan::unregister_cask_from_caskroom(prefix, "a/b", "1.0").is_err());
+    assert!(!tmp.path().join("etc").exists());
 }

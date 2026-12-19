@@ -164,13 +164,15 @@ pub struct SecurityPolicy {
 
 impl Default for SecurityPolicy {
     fn default() -> Self {
+        // Strict by default in release builds; permissive in debug builds to
+        // keep local development/testing against unsigned mirrors working.
+        // This matches docs/SECURITY.md.
+        let strict = !cfg!(debug_assertions);
         Self {
-            // TODO: Enable signature requirement once index server implements signing
-            require_signature: false,
+            require_signature: strict,
             max_signature_age: 7 * 24 * 60 * 60, // 7 days
             additional_keys: vec![],
-            // TODO: Set to false once index server implements signing
-            allow_unsigned: true,
+            allow_unsigned: !strict,
         }
     }
 }
@@ -358,16 +360,17 @@ impl IndexSync {
             }
         }
 
-        // Build signed data string (must match sign_index.py format)
-        // Use accessor methods to support both old and new manifest formats
+        // Build signed data string (must match sign_index.py format and the
+        // shared canonical formatter). Use accessor methods to support both old
+        // and new manifest formats.
         let index_sha256 = manifest.formula_sha256().unwrap_or("");
-        let signed_data = format!(
-            "stout-index:v1:{}:{}:{}:{}:{}",
+        let signed_data = crate::signature::canonical_signed_string(
+            1,
             index_sha256,
             signed_at,
-            manifest.index_version,
-            manifest.formula_count(),
-            manifest.cask_count()
+            &manifest.index_version,
+            manifest.formula_count() as usize,
+            manifest.cask_count() as usize,
         );
 
         // Parse and verify signature
@@ -923,5 +926,111 @@ impl IndexSync {
             "{}/{} formula '{}' not found on GitHub",
             tap_user, tap_repo, name
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signature::canonical_signed_string;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn manifest(signature: Option<String>, sha: &str, signed_at: u64) -> Manifest {
+        Manifest {
+            version: "2024.01.01".to_string(),
+            created_at: "2024-01-01T00:00:00Z".to_string(),
+            stout_min_version: None,
+            indexes: None,
+            index_version: "2024.01.01".to_string(),
+            index_sha256: Some(sha.to_string()),
+            index_size: Some(1),
+            formula_count: Some(7),
+            homebrew_commit: None,
+            signature,
+            signed_at: Some(signed_at),
+            cask_count: Some(3),
+        }
+    }
+
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    #[test]
+    fn default_policy_matches_build_profile() {
+        let policy = SecurityPolicy::default();
+        if cfg!(debug_assertions) {
+            assert!(!policy.require_signature);
+            assert!(policy.allow_unsigned);
+        } else {
+            assert!(policy.require_signature);
+            assert!(!policy.allow_unsigned);
+        }
+    }
+
+    #[test]
+    fn strict_policy_rejects_unsigned_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync = IndexSync::strict(Some("https://example.com"), dir.path()).unwrap();
+        let m = manifest(None, &"00".repeat(32), now());
+        assert!(matches!(
+            sync.verify_manifest_signature(&m),
+            Err(Error::SignatureMissing)
+        ));
+    }
+
+    #[test]
+    fn strict_policy_accepts_valid_signature() {
+        let signing_key = SigningKey::from_bytes(&[21u8; 32]);
+        let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SecurityPolicy {
+            require_signature: true,
+            max_signature_age: 7 * 24 * 60 * 60,
+            additional_keys: vec![pub_hex],
+            allow_unsigned: false,
+        };
+        let sync = IndexSync::with_security_policy(Some("https://example.com"), dir.path(), policy)
+            .unwrap();
+
+        let sha = "ab".repeat(32);
+        let signed_at = now();
+        let data = canonical_signed_string(1, &sha, signed_at, "2024.01.01", 7, 3);
+        let signature = hex::encode(signing_key.sign(data.as_bytes()).to_bytes());
+
+        let m = manifest(Some(signature), &sha, signed_at);
+        sync.verify_manifest_signature(&m).unwrap();
+    }
+
+    #[test]
+    fn strict_policy_rejects_tampered_signature() {
+        let signing_key = SigningKey::from_bytes(&[22u8; 32]);
+        let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SecurityPolicy {
+            require_signature: true,
+            max_signature_age: 7 * 24 * 60 * 60,
+            additional_keys: vec![pub_hex],
+            allow_unsigned: false,
+        };
+        let sync = IndexSync::with_security_policy(Some("https://example.com"), dir.path(), policy)
+            .unwrap();
+
+        let sha = "ab".repeat(32);
+        let signed_at = now();
+        // Sign a different payload than the manifest advertises.
+        let data = canonical_signed_string(1, &"cd".repeat(32), signed_at, "2024.01.01", 7, 3);
+        let signature = hex::encode(signing_key.sign(data.as_bytes()).to_bytes());
+
+        let m = manifest(Some(signature), &sha, signed_at);
+        assert!(matches!(
+            sync.verify_manifest_signature(&m),
+            Err(Error::SignatureInvalid(_))
+        ));
     }
 }
