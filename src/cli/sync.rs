@@ -6,9 +6,10 @@ use console::style;
 use stout_cask::InstalledCasks;
 use stout_install::cask_scan::scan_caskroom;
 use stout_install::cellar::{scan_cellar, scan_cellar_package};
-use stout_state::{InstalledPackages, Paths};
+use stout_state::{now_rfc3339, InstalledPackages, Paths};
 
-use crate::cli::import::{import_cellar_package, timestamp_now_iso};
+use crate::cli::import::import_cellar_package;
+use crate::cli::upgrade::version_string;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -122,7 +123,10 @@ pub fn detect_drift(installed: &InstalledPackages, paths: &Paths) -> Result<Vec<
                 });
             }
             Some(state_pkg) => {
-                if state_pkg.version != pkg.version {
+                // Compare the composed Cellar name (bare version + `_N`
+                // revision) so a revisioned formula tracked by its bare version
+                // is not reported as drift.
+                if version_string(&state_pkg.version, state_pkg.revision) != pkg.version {
                     changes.push(DriftChange::FormulaVersionChanged {
                         name: pkg.name.clone(),
                         old_version: state_pkg.version.clone(),
@@ -314,7 +318,7 @@ pub fn apply_changes(
                         }
                         continue;
                     }
-                    let now = timestamp_now_iso();
+                    let now = now_rfc3339();
                     installed.add_imported(
                         name,
                         new_version,
@@ -336,7 +340,7 @@ pub fn apply_changes(
                 }
             }
             DriftChange::CaskAdded { token, version } => {
-                let timestamp = timestamp_now_iso();
+                let timestamp = now_rfc3339();
                 let imported_cask = stout_cask::InstalledCask {
                     version: version.clone().unwrap_or_else(|| "unknown".to_string()),
                     installed_at: timestamp,
@@ -456,5 +460,83 @@ fn describe_change(change: &DriftChange) -> String {
                 new_version.as_deref().unwrap_or("unknown")
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempPaths {
+        dir: std::path::PathBuf,
+        paths: Paths,
+    }
+
+    impl Drop for TempPaths {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn temp_paths(tag: &str) -> TempPaths {
+        let dir = std::env::temp_dir().join(format!(
+            "stout-sync-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prefix = dir.join("prefix");
+        let stout = dir.join("stout");
+        std::fs::create_dir_all(prefix.join("Cellar")).unwrap();
+        std::fs::create_dir_all(&stout).unwrap();
+        TempPaths {
+            dir,
+            paths: Paths::new(stout, prefix),
+        }
+    }
+
+    /// A tap formula installed via `stout install user/tap/foo` lives in the
+    /// Cellar as just `foo`; state must be keyed by that bare name so `sync`
+    /// does not report spurious add/remove drift.
+    #[test]
+    fn tap_formula_tracked_by_bare_name_has_no_drift() {
+        let tp = temp_paths("bare-name");
+        let paths = &tp.paths;
+        std::fs::create_dir_all(paths.cellar.join("foo").join("1.0")).unwrap();
+
+        let mut installed = InstalledPackages::default();
+        installed.add("foo", "1.0", 0, true);
+
+        let changes = detect_drift(&installed, paths).unwrap();
+        assert!(changes.is_empty(), "unexpected drift: {:?}", changes);
+    }
+
+    /// Regression guard: the previous full-path key produced false drift.
+    #[test]
+    fn tap_formula_tracked_by_full_path_reports_drift() {
+        let tp = temp_paths("full-path");
+        let paths = &tp.paths;
+        std::fs::create_dir_all(paths.cellar.join("foo").join("1.0")).unwrap();
+
+        let mut installed = InstalledPackages::default();
+        installed.add("user/tap/foo", "1.0", 0, true);
+
+        let changes = detect_drift(&installed, paths).unwrap();
+        assert!(!changes.is_empty());
+    }
+
+    /// A revisioned formula tracked with a bare version + revision must not be
+    /// flagged as version drift against its suffixed Cellar directory.
+    #[test]
+    fn revisioned_formula_has_no_drift() {
+        let tp = temp_paths("revision");
+        let paths = &tp.paths;
+        std::fs::create_dir_all(paths.cellar.join("foo").join("1.2.3_1")).unwrap();
+
+        let mut installed = InstalledPackages::default();
+        installed.add("foo", "1.2.3", 1, true);
+
+        let changes = detect_drift(&installed, paths).unwrap();
+        assert!(changes.is_empty(), "unexpected drift: {:?}", changes);
     }
 }

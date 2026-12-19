@@ -50,6 +50,17 @@ pub async fn run(args: Args) -> Result<()> {
     let show_formulas = !args.cask;
     let show_casks = !args.formula;
 
+    // `--json` emits a single valid JSON document covering whichever kinds
+    // were selected, rather than interleaving JSON with the text output.
+    if args.json {
+        return list_json(&args, &paths, show_formulas, show_casks);
+    }
+
+    // Listing is pure display output; `--quiet` suppresses it entirely.
+    if crate::output::is_quiet() {
+        return Ok(());
+    }
+
     if show_formulas {
         list_formulas(&args, &paths)?;
     }
@@ -61,18 +72,11 @@ pub async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
-    let installed = InstalledPackages::load(paths)?;
-
-    if installed.count() == 0 {
-        if args.cask {
-            return Ok(()); // Skip silently when only showing casks
-        }
-        println!("\n{}", style("No packages installed.").dim());
-        return Ok(());
-    }
-
-    // Collect, filter, and sort
+/// Apply the `--source`/`--requested`/`--deps`/`--pinned` filters and sort.
+fn filtered_formulas<'a>(
+    args: &Args,
+    installed: &'a InstalledPackages,
+) -> Vec<(&'a String, &'a InstalledPackage)> {
     let mut packages: Vec<(&String, &InstalledPackage)> = installed
         .packages
         .iter()
@@ -96,6 +100,74 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
         .collect();
 
     packages.sort_by(|a, b| a.0.cmp(b.0));
+    packages
+}
+
+/// Emit formulas and casks as one valid JSON array.
+fn list_json(args: &Args, paths: &Paths, show_formulas: bool, show_casks: bool) -> Result<()> {
+    let mut items: Vec<serde_json::Value> = Vec::new();
+
+    if show_formulas {
+        let installed = InstalledPackages::load(paths)?;
+        for (name, pkg) in filtered_formulas(args, &installed) {
+            let mut obj = serde_json::json!({
+                "type": "formula",
+                "name": name,
+                "version": pkg.version,
+                "revision": pkg.revision,
+                "installed_by": pkg.installed_by,
+                "installed_at": pkg.installed_at,
+                "requested": pkg.requested,
+                "pinned": pkg.pinned,
+            });
+            if args.paths {
+                obj["path"] =
+                    serde_json::Value::String(
+                        paths
+                            .package_path(
+                                name,
+                                &stout_state::version_string(&pkg.version, pkg.revision),
+                            )
+                            .display()
+                            .to_string(),
+                    );
+            }
+            items.push(obj);
+        }
+    }
+
+    if show_casks {
+        let cask_state_path = paths.stout_dir.join("casks.json");
+        let installed_casks = stout_cask::InstalledCasks::load(&cask_state_path)?;
+        let mut casks: Vec<(&String, &stout_cask::InstalledCask)> =
+            installed_casks.iter().collect();
+        casks.sort_by(|a, b| a.0.cmp(b.0));
+        for (token, cask) in casks {
+            items.push(serde_json::json!({
+                "type": "cask",
+                "token": token,
+                "version": cask.version,
+                "installed_at": cask.installed_at,
+            }));
+        }
+    }
+
+    println!("{}", serde_json::to_string_pretty(&items)?);
+    Ok(())
+}
+
+fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
+    let installed = InstalledPackages::load(paths)?;
+
+    if installed.count() == 0 {
+        if args.cask {
+            return Ok(()); // Skip silently when only showing casks
+        }
+        println!("\n{}", style("No packages installed.").dim());
+        return Ok(());
+    }
+
+    let packages = filtered_formulas(args, &installed);
 
     if packages.is_empty() {
         if !args.cask {
@@ -144,7 +216,10 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
 
     for (name, pkg) in &packages {
         if args.paths {
-            let path = paths.package_path(name, &pkg.version);
+            let path = paths.package_path(
+                name,
+                &stout_state::version_string(&pkg.version, pkg.revision),
+            );
             println!(
                 "  {:<width$}  {}",
                 style(name).green(),
@@ -218,21 +293,6 @@ fn list_casks(args: &Args, paths: &Paths) -> Result<()> {
 
     let mut casks: Vec<_> = installed_casks.iter().collect();
     casks.sort_by(|a, b| a.0.cmp(b.0));
-
-    if args.json {
-        let cask_list: Vec<serde_json::Value> = casks
-            .iter()
-            .map(|(token, cask)| {
-                serde_json::json!({
-                    "token": token,
-                    "version": cask.version,
-                    "installed_at": cask.installed_at,
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&cask_list)?);
-        return Ok(());
-    }
 
     println!(
         "\n{} ({}):\n",

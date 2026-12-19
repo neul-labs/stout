@@ -372,26 +372,23 @@ pub async fn run(args: Args) -> Result<()> {
         .filter(|candidate| {
             if let Ok(Some(cellar_pkg)) = scan_cellar_package(&paths.cellar, &candidate.name) {
                 if cellar_pkg.version == candidate.new_version {
-                    // Already at target version in Cellar — just update state
+                    // Already at target version in Cellar — just update state.
+                    // Store the *bare* version with the revision kept separately.
                     // Preserve installed_by since stout didn't perform this upgrade
+                    let (bare, revision) = split_version_revision(&candidate.new_version);
                     if let Some(existing) = installed.get(&candidate.name) {
                         let existing = existing.clone();
                         installed.add_imported(
                             &candidate.name,
-                            &candidate.new_version,
-                            0,
+                            &bare,
+                            revision,
                             candidate.explicitly_requested,
                             &existing.installed_by,
                             &existing.installed_at,
                             existing.dependencies.clone(),
                         );
                     } else {
-                        installed.add(
-                            &candidate.name,
-                            &candidate.new_version,
-                            0,
-                            candidate.explicitly_requested,
-                        );
+                        installed.add(&candidate.name, &bare, revision, candidate.explicitly_requested);
                     }
                     println!(
                         "  {} {} {} → {} {}",
@@ -708,14 +705,29 @@ pub async fn run(args: Args) -> Result<()> {
                 warn!("Failed to write receipt for {}: {}", candidate.name, e);
             }
 
-            // Update state - remove old, add new
-            installed.remove(&candidate.name);
-            installed.add(
-                &candidate.name,
-                &candidate.new_version,
-                formula.revision,
-                candidate.explicitly_requested,
-            );
+            // Update state, storing the *bare* version with the revision kept
+            // separately, and preserving dependencies / provenance from the
+            // previous install (mirrors the external-upgrade branch above).
+            let (bare, revision) = split_version_revision(&candidate.new_version);
+            if let Some(existing) = installed.get(&candidate.name) {
+                let existing = existing.clone();
+                installed.add_imported(
+                    &candidate.name,
+                    &bare,
+                    revision,
+                    candidate.explicitly_requested,
+                    &existing.installed_by,
+                    &existing.installed_at,
+                    existing.dependencies.clone(),
+                );
+            } else {
+                installed.add(
+                    &candidate.name,
+                    &bare,
+                    revision,
+                    candidate.explicitly_requested,
+                );
+            }
             if let Some(bottle) = formula.bottle_for_platform(&platform) {
                 if let Some(pkg) = installed.packages.get_mut(&candidate.name) {
                     pkg.bottle_sha256 = Some(bottle.sha256.clone());
@@ -747,19 +759,12 @@ pub async fn run(args: Args) -> Result<()> {
             .map(|(t, old, new)| (t.clone(), (old.clone(), new.clone())))
             .collect();
 
-        // Phase 1: Download all artifacts in parallel
-        let downloads = crate::cli::install::download_casks(
-            &tokens,
-            &db,
-            &cask_cache_dir,
-            &config,
-            &paths,
-            true,
-            false,
-        )
-        .await;
+        // Phase 1: resolve cask metadata. The transfer and artifact recording
+        // happen inside `install_cask` (which owns the cask state file), so we
+        // only resolve the casks up front and skip a redundant download.
+        let downloads = crate::cli::install::resolve_casks(&tokens, &db, &config, &paths).await;
 
-        // Report download errors
+        // Report resolution errors
         for dl in &downloads {
             if let Some(e) = &dl.error {
                 println!(
@@ -773,17 +778,23 @@ pub async fn run(args: Args) -> Result<()> {
             }
         }
 
-        // Phase 2: Install all casks sequentially
-        let mut installed_casks =
-            stout_cask::InstalledCasks::load(&cask_state_path).unwrap_or_default();
-
+        // Phase 2: Install all casks sequentially. `install_cask` writes the
+        // state file atomically and records the full artifact list so that
+        // uninstall/zap continue to work after an upgrade.
         for dl in downloads {
-            if dl.error.is_some() {
+            let crate::cli::install::CaskDownload {
+                token, cask, error, ..
+            } = dl;
+            if error.is_some() {
                 continue;
             }
+            let cask = match cask {
+                Some(c) => c,
+                None => continue,
+            };
 
             let (old_version, new_version) = version_map
-                .get(&dl.token)
+                .get(&token)
                 .cloned()
                 .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
 
@@ -795,14 +806,7 @@ pub async fn run(args: Args) -> Result<()> {
 
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(CASK_INSTALL_TIMEOUT_SECS),
-                tokio::task::spawn_blocking(move || {
-                    stout_cask::install_artifact_sync(
-                        &dl.cask.unwrap(),
-                        &dl.artifact_path,
-                        dl.artifact_type,
-                        &install_options,
-                    )
-                }),
+                stout_cask::install_cask(&cask, &cask_cache_dir, &cask_state_path, &install_options),
             )
             .await;
 
@@ -811,7 +815,7 @@ pub async fn run(args: Args) -> Result<()> {
                     println!(
                         "  {} {} - {}",
                         style("✗").red(),
-                        style(&dl.token).yellow(),
+                        style(&token).yellow(),
                         style(format!(
                             "install timed out after {}s",
                             CASK_INSTALL_TIMEOUT_SECS
@@ -819,62 +823,39 @@ pub async fn run(args: Args) -> Result<()> {
                         .dim()
                     );
                     had_upgrade_errors = true;
-                    affected_packages.push(dl.token.clone());
+                    affected_packages.push(token.clone());
                 }
-                Ok(Ok(Ok(install_path))) => {
+                Ok(Ok(_install_path)) => {
                     casks_upgraded += 1;
-                    let installed = stout_cask::InstalledCask {
-                        version: new_version.clone(),
-                        installed_at: stout_cask::now_timestamp(),
-                        artifact_path: install_path,
-                        auto_updates: false,
-                        artifacts: vec![],
-                    };
-                    installed_casks.add(&dl.token, installed);
 
                     // Update Caskroom so sync sees the correct version
                     if let Err(e) = stout_install::cask_scan::register_cask_in_caskroom(
                         &paths.prefix,
-                        &dl.token,
+                        &token,
                         &new_version,
                     ) {
-                        tracing::debug!("Failed to register {} in Caskroom: {}", dl.token, e);
+                        tracing::debug!("Failed to register {} in Caskroom: {}", token, e);
                     }
 
                     println!(
                         "  {} {} {} → {}",
                         style("✓").green(),
-                        dl.token,
+                        token,
                         style(&old_version).dim(),
                         style(&new_version).cyan()
                     );
-                }
-                Ok(Ok(Err(e))) => {
-                    println!(
-                        "  {} {} - {}",
-                        style("✗").red(),
-                        style(&dl.token).yellow(),
-                        style(format!("install failed: {}", e)).dim()
-                    );
-                    had_upgrade_errors = true;
-                    affected_packages.push(dl.token.clone());
                 }
                 Ok(Err(e)) => {
                     println!(
                         "  {} {} - {}",
                         style("✗").red(),
-                        style(&dl.token).yellow(),
-                        style(format!("spawn error: {}", e)).dim()
+                        style(&token).yellow(),
+                        style(format!("install failed: {}", e)).dim()
                     );
                     had_upgrade_errors = true;
-                    affected_packages.push(dl.token.clone());
+                    affected_packages.push(token.clone());
                 }
             }
-        }
-
-        // Save state once
-        if let Err(e) = installed_casks.save(&cask_state_path) {
-            warn!("Failed to save cask state: {}", e);
         }
     }
 
@@ -955,15 +936,116 @@ fn get_remote_head_sha(url: &str, branch: &Option<String>) -> Result<String> {
     Ok(sha.to_string())
 }
 
+/// Strip a single trailing Homebrew revision suffix (`_N`) from a version.
+///
+/// `installed.version` is canonically stored as the *bare* version with the
+/// revision held separately in `installed.revision`, so an already-suffixed
+/// value must be normalised before a new suffix is appended.
+pub(crate) fn bare_version(version: &str) -> &str {
+    if let Some((base, suffix)) = version.rsplit_once('_') {
+        if !base.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return base;
+        }
+    }
+    version
+}
+
+/// Split a possibly revision-suffixed version into `(bare_version, revision)`.
+pub(crate) fn split_version_revision(version: &str) -> (String, u32) {
+    let bare = bare_version(version);
+    if bare == version {
+        (version.to_string(), 0)
+    } else {
+        let revision = version[bare.len() + 1..].parse().unwrap_or(0);
+        (bare.to_string(), revision)
+    }
+}
+
+/// Canonical Homebrew version string (bare version plus `_N` revision suffix)
+/// used for Cellar directory names and display.
+///
+/// Idempotent: composing an already-suffixed value yields the same string, so a
+/// value such as `1.2.3_1` normalises back to `1.2.3_1` rather than becoming
+/// `1.2.3_1_1`.
+pub(crate) fn version_string(version: &str, revision: u32) -> String {
+    let bare = bare_version(version);
+    if revision > 0 {
+        format!("{}_{}", bare, revision)
+    } else {
+        bare.to_string()
+    }
+}
+
 /// Build the effective version string used for comparison, incorporating the
 /// Homebrew revision suffix (`_N`) when revision > 0.
 ///
 /// This ensures that a rebuild of the same base version (e.g. `25.9.0_1`)
 /// is correctly detected as newer than the previously installed `25.9.0`.
 fn effective_version(version: &str, revision: u32) -> String {
-    if revision > 0 {
-        format!("{}_{}", version, revision)
-    } else {
-        version.to_string()
+    version_string(version, revision)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_string_is_idempotent_for_bare_and_suffixed_inputs() {
+        // Bare version + revision composes the Cellar name.
+        assert_eq!(version_string("1.2.3", 1), "1.2.3_1");
+        // Composing again must not append a second suffix (the old bug produced
+        // `1.2.3_1_1`, which permanently broke future upgrades).
+        assert_eq!(version_string(&version_string("1.2.3", 1), 1), "1.2.3_1");
+        // A value that already carries the suffix normalises instead of doubling.
+        assert_eq!(version_string("1.2.3_1", 1), "1.2.3_1");
+        // No revision -> bare version, unchanged.
+        assert_eq!(version_string("1.2.3", 0), "1.2.3");
+        // HEAD-style versions are untouched.
+        assert_eq!(version_string("HEAD-abc1234", 0), "HEAD-abc1234");
+    }
+
+    #[test]
+    fn split_version_revision_round_trips() {
+        assert_eq!(split_version_revision("1.2.3"), ("1.2.3".to_string(), 0));
+        assert_eq!(
+            split_version_revision("1.2.3_7"),
+            ("1.2.3".to_string(), 7)
+        );
+        // A double-suffixed (legacy-corrupt) value keeps the outermost revision
+        // and the inner suffix is healed on the next `version_string` call.
+        let (bare, rev) = split_version_revision("1.2.3_1_1");
+        assert_eq!(rev, 1);
+        assert_eq!(version_string(&bare, rev), "1.2.3_1");
+    }
+
+    /// Simulates an install/upgrade round-trip for a revised formula: state
+    /// stores the bare version + revision, and the effective version used for
+    /// comparison still equals the Cellar directory name afterwards, so a
+    /// second upgrade is detected correctly instead of being stuck.
+    #[test]
+    fn revised_formula_upgrade_can_upgrade_again() {
+        // Install `1.2.3` revision 1 -> Cellar dir `1.2.3_1`, state stores the
+        // bare version with the revision held separately.
+        let mut installed = InstalledPackages::default();
+        installed.add("foo", "1.2.3", 1, true);
+
+        let pkg = installed.get("foo").expect("stored");
+        assert_eq!(pkg.version, "1.2.3");
+        assert_eq!(pkg.revision, 1);
+        assert_eq!(version_string(&pkg.version, pkg.revision), "1.2.3_1");
+
+        // Index offers `1.2.3` revision 2 (a rebuild) -> strictly newer.
+        let index_ver = version_string("1.2.3", 2);
+        assert_eq!(
+            compare_versions(&version_string(&pkg.version, pkg.revision), &index_ver),
+            Ordering::Less
+        );
+
+        // After the upgrade we store the same bare version with the new revision
+        // and the Cellar directory is still derivable (no `_1_2` corruption).
+        installed.add("foo", "1.2.3", 2, true);
+        let pkg = installed.get("foo").expect("stored");
+        assert_eq!(pkg.version, "1.2.3");
+        assert_eq!(version_string(&pkg.version, pkg.revision), "1.2.3_2");
     }
 }

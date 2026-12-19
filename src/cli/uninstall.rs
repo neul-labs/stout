@@ -39,7 +39,7 @@ pub struct Args {
 }
 
 /// Find all packages that depend on the given package.
-fn find_dependents(
+pub(crate) fn find_dependents(
     name: &str,
     installed: &InstalledPackages,
     paths: &Paths,
@@ -124,7 +124,7 @@ pub async fn run(args: Args) -> Result<()> {
         } else if is_cask_installed {
             uninstall_cask(name, &cask_state_path, &paths, args.zap, args.dry_run).await?;
         } else {
-            eprintln!("{} {} is not installed", style("error:").red().bold(), name);
+            bail!("{} is not installed", name);
         }
     }
 
@@ -151,14 +151,11 @@ fn uninstall_formula(
                 // Check dependents even for untracked packages
                 let dependents = find_dependents(name, installed, paths, db);
                 if !dependents.is_empty() && !force {
-                    eprintln!(
-                        "{} {} is a dependency of: {}",
-                        style("error:").red().bold(),
+                    bail!(
+                        "{} is a dependency of: {}\n  Use --force to remove anyway",
                         name,
                         dependents.join(", ")
                     );
-                    eprintln!("  {}", style("Use --force to remove anyway").dim());
-                    return Ok(());
                 }
 
                 if !dependents.is_empty() {
@@ -201,22 +198,20 @@ fn uninstall_formula(
                     );
                     return Ok(());
                 } else {
-                    eprintln!(
-                        "{} {} is not tracked by stout (use --force to remove from Cellar)",
-                        style("error:").red().bold(),
+                    bail!(
+                        "{} is not tracked by stout (use --force to remove from Cellar)",
                         name
                     );
-                    return Ok(());
                 }
             }
 
-            eprintln!("{} {} is not installed", style("error:").red().bold(), name);
-            return Ok(());
+            bail!("{} is not installed", name);
         }
     };
 
     // Targeted sync: check if already removed from Cellar externally
-    let install_path = paths.package_path(name, &pkg.version);
+    let version = stout_state::version_string(&pkg.version, pkg.revision);
+    let install_path = paths.package_path(name, &version);
     if !install_path.exists() {
         // Package was removed externally — clean up state
         installed.remove(name);
@@ -234,14 +229,11 @@ fn uninstall_formula(
     let dependents = find_dependents(name, installed, paths, db);
 
     if !dependents.is_empty() && !force {
-        eprintln!(
-            "{} {} is a dependency of: {}",
-            style("error:").red().bold(),
+        bail!(
+            "{} is a dependency of: {}\n  Use --force to remove anyway",
             name,
             dependents.join(", ")
         );
-        eprintln!("  {}", style("Use --force to remove anyway").dim());
-        return Ok(());
     }
 
     if !dependents.is_empty() {
@@ -274,7 +266,7 @@ fn uninstall_formula(
     unlink_package(&install_path, &paths.prefix)?;
 
     // Remove from Cellar
-    remove_package(&paths.cellar, name, &pkg.version)?;
+    remove_package(&paths.cellar, name, &version)?;
 
     // Update state
     installed.remove(name);
@@ -338,11 +330,7 @@ async fn uninstall_cask(
             println!("  {} {} {}", style("✓").green(), name, cask.version);
         }
         None => {
-            eprintln!(
-                "{} cask {} is not installed",
-                style("error:").red().bold(),
-                name
-            );
+            bail!("cask {} is not installed", name);
         }
     }
 

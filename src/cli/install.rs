@@ -97,7 +97,7 @@ pub async fn run(args: Args) -> Result<()> {
             "{} Index not initialized. Run 'stout update' first.",
             style("error:").red().bold()
         );
-        std::process::exit(1);
+        bail!("Index not initialized. Run 'stout update' first.");
     }
 
     // Categorize packages as formulas or casks
@@ -109,7 +109,7 @@ pub async fn run(args: Args) -> Result<()> {
             // Explicitly marked as cask
             if name.matches('/').count() == 2 {
                 // Tap cask (format: user/tap/cask) - not in the database,
-                // fetched directly from the tap by download_casks.
+                // fetched directly from the tap by resolve_casks.
                 casks.push(name.clone());
             } else if db.get_cask(name)?.is_none() {
                 let suggestions = db.find_similar_casks(name, 3)?;
@@ -124,7 +124,7 @@ pub async fn run(args: Args) -> Result<()> {
                         eprintln!("  {} {}", style("•").dim(), s);
                     }
                 }
-                std::process::exit(1);
+                bail!("cask '{}' not found", name);
             }
             casks.push(name.clone());
         } else if args.formula {
@@ -148,7 +148,7 @@ pub async fn run(args: Args) -> Result<()> {
                         eprintln!("  {} {}", style("•").dim(), s);
                     }
                 }
-                std::process::exit(1);
+                bail!("formula '{}' not found", name);
             } else {
                 formulas.push(name.clone());
             }
@@ -185,7 +185,10 @@ pub async fn run(args: Args) -> Result<()> {
                             style("$").dim(),
                             name
                         );
-                        std::process::exit(1);
+                        bail!(
+                            "'{}' exists as both a formula and a cask; use --cask or --formula",
+                            name
+                        );
                     }
                     (true, false) => formulas.push(name.clone()),
                     (false, true) => casks.push(name.clone()),
@@ -395,7 +398,7 @@ async fn install_tap_formulas(
                 write_receipt(&install_path, &receipt)?;
 
                 installed.add_with_deps(
-                    name,
+                    formula_name,
                     &formula.version,
                     formula.revision,
                     true,
@@ -581,7 +584,10 @@ async fn install_formulas(
     let mut stale_packages: Vec<String> = Vec::new();
     for name in &plan.already_installed {
         if let Some(pkg) = installed.get(name) {
-            let install_path = paths.cellar.join(name).join(&pkg.version);
+            let install_path = paths
+                .cellar
+                .join(name)
+                .join(crate::cli::upgrade::version_string(&pkg.version, pkg.revision));
             if !install_path.exists() {
                 stale_packages.push(name.clone());
             }
@@ -1179,17 +1185,11 @@ async fn install_casks(
     let cask_cache_dir = paths.stout_dir.join("cache").join("casks");
     let cask_state_path = paths.stout_dir.join("casks.json");
 
-    // Phase 1: Download all artifacts in parallel
-    let downloads = download_casks(
-        casks,
-        db,
-        &cask_cache_dir,
-        config,
-        paths,
-        args.force,
-        args.dry_run,
-    )
-    .await;
+    // Phase 1: resolve cask metadata. The actual transfer happens inside
+    // `install_cask`, which downloads the artifact and records every path it
+    // created (app bundle, binaries, ... plus zap targets), so only resolve the
+    // casks up front and skip a redundant transfer here.
+    let downloads = resolve_casks(casks, db, config, paths).await;
     let mut errors = collect_download_errors(&downloads);
 
     if args.dry_run {
@@ -1207,33 +1207,48 @@ async fn install_casks(
                     style(e).dim()
                 );
             }
-            bail!("Failed to download {} cask(s)", errors.len());
+            bail!("Failed to resolve {} cask(s)", errors.len());
         }
         return Ok(0);
     }
 
-    // Phase 2: Install all casks sequentially (terminal access for sudo, etc.)
-    let mut installed_casks =
-        stout_cask::InstalledCasks::load(&cask_state_path).unwrap_or_default();
+    // Phase 2: Install all casks sequentially (terminal access for sudo, etc.).
+    // `install_cask` owns the cask state file: it serialises writers with a
+    // `StateLock`, writes atomically, and records the full artifact list so that
+    // uninstall and `--zap` can later remove everything that was installed.
     let mut installed_count: usize = 0;
 
     for dl in downloads {
-        if let Some(e) = &dl.error {
+        let CaskDownload {
+            token,
+            cask,
+            version,
+            artifact_type,
+            error,
+            ..
+        } = dl;
+
+        if let Some(e) = error {
             println!(
                 "  {} {} - {}",
                 style("✗").red(),
-                style(&dl.token).yellow(),
-                style(e).dim()
+                style(&token).yellow(),
+                style(&e).dim()
             );
-            errors.push((dl.token, e.clone()));
+            errors.push((token, e));
             continue;
         }
+
+        let cask = match cask {
+            Some(c) => c,
+            None => continue,
+        };
 
         println!(
             "  {} {} {}",
             style("→").cyan(),
-            dl.token,
-            style(format!("({})", dl.artifact_type.extension())).dim(),
+            style(&token).yellow(),
+            style(format!("({})", artifact_type.extension())).dim(),
         );
         use std::io::Write;
         let _ = std::io::stdout().flush();
@@ -1248,14 +1263,7 @@ async fn install_casks(
 
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(CASK_INSTALL_TIMEOUT_SECS),
-            tokio::task::spawn_blocking(move || {
-                stout_cask::install_artifact_sync(
-                    &dl.cask.unwrap(),
-                    &dl.artifact_path,
-                    dl.artifact_type,
-                    &install_options,
-                )
-            }),
+            stout_cask::install_cask(&cask, &cask_cache_dir, &cask_state_path, &install_options),
         )
         .await;
 
@@ -1264,7 +1272,7 @@ async fn install_casks(
                 println!(
                     "  {} {} - {}",
                     style("✗").red(),
-                    style(&dl.token).yellow(),
+                    style(&token).yellow(),
                     style(format!(
                         "install timed out after {}s",
                         CASK_INSTALL_TIMEOUT_SECS
@@ -1272,60 +1280,37 @@ async fn install_casks(
                     .dim()
                 );
                 errors.push((
-                    dl.token,
+                    token,
                     format!("install timed out after {}s", CASK_INSTALL_TIMEOUT_SECS),
                 ));
             }
-            Ok(Ok(Ok(install_path))) => {
-                let version = dl.version.clone().or_else(|| {
-                    db.get_cask(&dl.token).ok().flatten().map(|i| i.version)
-                }).unwrap_or_else(|| "unknown".to_string());
-
-                let installed = stout_cask::InstalledCask {
-                    version: version.clone(),
-                    installed_at: stout_cask::now_timestamp(),
-                    artifact_path: install_path,
-                    auto_updates: false,
-                    artifacts: vec![],
-                };
-                installed_casks.add(&dl.token, installed);
-                installed_count += 1;
+            Ok(Ok(_install_path)) => {
+                let version = version
+                    .or_else(|| db.get_cask(&token).ok().flatten().map(|i| i.version))
+                    .unwrap_or_else(|| "unknown".to_string());
 
                 // Register in Caskroom so sync sees the correct version
                 if let Err(e) = stout_install::cask_scan::register_cask_in_caskroom(
                     &paths.prefix,
-                    &dl.token,
+                    &token,
                     &version,
                 ) {
-                    tracing::debug!("Failed to register {} in Caskroom: {}", dl.token, e);
+                    tracing::debug!("Failed to register {} in Caskroom: {}", token, e);
                 }
 
-                println!("  {} {}", style("✓").green(), dl.token);
-            }
-            Ok(Ok(Err(e))) => {
-                println!(
-                    "  {} {} - {}",
-                    style("✗").red(),
-                    style(&dl.token).yellow(),
-                    style(&e).dim()
-                );
-                errors.push((dl.token, format!("install failed: {}", e)));
+                installed_count += 1;
+                println!("  {} {}", style("✓").green(), token);
             }
             Ok(Err(e)) => {
                 println!(
                     "  {} {} - {}",
                     style("✗").red(),
-                    style(&dl.token).yellow(),
+                    style(&token).yellow(),
                     style(&e).dim()
                 );
-                errors.push((dl.token, format!("spawn error: {}", e)));
+                errors.push((token, format!("install failed: {}", e)));
             }
         }
-    }
-
-    // Save state once
-    if let Err(e) = installed_casks.save(&cask_state_path) {
-        tracing::warn!("Failed to save cask state: {}", e);
     }
 
     if !errors.is_empty() {
@@ -1340,21 +1325,33 @@ pub(crate) struct CaskDownload {
     pub token: String,
     pub cask: Option<stout_index::Cask>,
     pub version: Option<String>,
-    pub artifact_path: std::path::PathBuf,
     pub artifact_type: stout_cask::ArtifactType,
     pub error: Option<String>,
 }
 
-/// Download cask artifacts in parallel. Returns results in original order.
-/// Skips the install step — the caller handles installation sequentially.
-pub(crate) async fn download_casks(
+impl CaskDownload {
+    /// Build a resolution-failure entry for a token.
+    fn failure(token: String, message: String) -> Self {
+        Self {
+            token,
+            cask: None,
+            version: None,
+            artifact_type: stout_cask::ArtifactType::Dmg,
+            error: Some(message),
+        }
+    }
+}
+
+/// Resolve cask metadata needed to install each token, in original order.
+///
+/// Only metadata is fetched here; the artifact transfer and installation are
+/// performed by `install_cask`, which also records every installed artifact so
+/// that uninstall/`--zap` can find them.
+pub(crate) async fn resolve_casks(
     tokens: &[String],
     db: &Database,
-    cache_dir: &std::path::Path,
     config: &Config,
     paths: &Paths,
-    _force: bool,
-    _dry_run: bool,
 ) -> Vec<CaskDownload> {
     use futures_util::stream::{FuturesUnordered, StreamExt};
     use stout_cask;
@@ -1362,14 +1359,12 @@ pub(crate) async fn download_casks(
     let index_base_url = config.index.base_url.clone();
     let security_policy = config.security.to_security_policy();
     let stout_dir = paths.stout_dir.clone();
-    let cache_dir = cache_dir.to_path_buf();
 
     let mut futures: FuturesUnordered<_> = tokens
         .iter()
         .enumerate()
         .map(|(idx, token)| {
             let token = token.to_string();
-            let cache_dir = cache_dir.clone();
             let index_base_url = index_base_url.clone();
             let stout_dir = stout_dir.clone();
             let security_policy = security_policy.clone();
@@ -1377,35 +1372,25 @@ pub(crate) async fn download_casks(
             async move {
                 // Verify cask exists in database (tap casks are fetched directly)
                 let is_tap_cask = token.matches('/').count() == 2;
-                // Safe filename for cache (tap casks: user/tap/cask -> user-tap-cask)
-                let safe_token = token.replace('/', "-");
                 if !is_tap_cask {
                     match db.get_cask(&token) {
                         Ok(Some(_)) => {}
                         Ok(None) => {
                             return (
                                 idx,
-                                CaskDownload {
-                                    token: token.clone(),
-                                    cask: None,
-                                    version: None,
-                                    artifact_path: std::path::PathBuf::new(),
-                                    artifact_type: stout_cask::ArtifactType::Dmg,
-                                    error: Some("cask not found in database".to_string()),
-                                },
+                                CaskDownload::failure(
+                                    token,
+                                    "cask not found in database".to_string(),
+                                ),
                             )
                         }
                         Err(e) => {
                             return (
                                 idx,
-                                CaskDownload {
-                                    token: token.clone(),
-                                    cask: None,
-                                    version: None,
-                                    artifact_path: std::path::PathBuf::new(),
-                                    artifact_type: stout_cask::ArtifactType::Dmg,
-                                    error: Some(format!("database error: {}", e)),
-                                },
+                                CaskDownload::failure(
+                                    token,
+                                    format!("database error: {}", e),
+                                ),
                             )
                         }
                     }
@@ -1420,14 +1405,10 @@ pub(crate) async fn download_casks(
                     Err(e) => {
                         return (
                             idx,
-                            CaskDownload {
-                                token: token.clone(),
-                                cask: None,
-                                version: None,
-                                artifact_path: std::path::PathBuf::new(),
-                                artifact_type: stout_cask::ArtifactType::Dmg,
-                                error: Some(format!("failed to create sync: {}", e)),
-                            },
+                            CaskDownload::failure(
+                                token,
+                                format!("failed to create sync: {}", e),
+                            ),
                         )
                     }
                 };
@@ -1437,14 +1418,10 @@ pub(crate) async fn download_casks(
                     Err(e) => {
                         return (
                             idx,
-                            CaskDownload {
-                                token: token.clone(),
-                                cask: None,
-                                version: None,
-                                artifact_path: std::path::PathBuf::new(),
-                                artifact_type: stout_cask::ArtifactType::Dmg,
-                                error: Some(format!("failed to fetch cask: {}", e)),
-                            },
+                            CaskDownload::failure(
+                                token,
+                                format!("failed to fetch cask: {}", e),
+                            ),
                         )
                     }
                 };
@@ -1452,76 +1429,11 @@ pub(crate) async fn download_casks(
                 let url = match cask.download_url() {
                     Some(u) => u.to_string(),
                     None => {
-                        return (
-                            idx,
-                            CaskDownload {
-                                token: token.clone(),
-                                cask: None,
-                                version: None,
-                                artifact_path: std::path::PathBuf::new(),
-                                artifact_type: stout_cask::ArtifactType::Dmg,
-                                error: Some("no download URL".to_string()),
-                            },
-                        )
+                        return (idx, CaskDownload::failure(token, "no download URL".to_string()))
                     }
                 };
 
-                let mut artifact_type = stout_cask::detect_artifact_type_from_cask(&cask, &url);
-                let sha256 = cask.sha256.as_str();
-
-                let mut artifact_path = match stout_cask::download_cask_artifact(
-                    &url,
-                    &cache_dir,
-                    &safe_token,
-                    sha256,
-                    artifact_type,
-                )
-                .await
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return (
-                            idx,
-                            CaskDownload {
-                                token: token.clone(),
-                                cask: Some(cask),
-                                version: None,
-                                artifact_path: std::path::PathBuf::new(),
-                                artifact_type,
-                                error: Some(format!("download failed: {}", e)),
-                            },
-                        )
-                    }
-                };
-
-                // Re-check actual file type via magic bytes
-                if let Some(real_type) = stout_cask::detect_artifact_type_from_magic(&artifact_path)
-                {
-                    if real_type != artifact_type {
-                        let correct_path = artifact_path
-                            .parent()
-                            .unwrap_or(&artifact_path)
-                            .join(format!("{}.{}", safe_token, real_type.extension()));
-                        if let Err(e) = std::fs::rename(&artifact_path, &correct_path) {
-                            tracing::warn!(
-                                "Could not rename {} to {}: {}",
-                                artifact_path.display(),
-                                correct_path.display(),
-                                e
-                            );
-                        } else {
-                            tracing::debug!(
-                                "Corrected artifact type for {} from {} to {}",
-                                token,
-                                artifact_type.extension(),
-                                real_type.extension()
-                            );
-                            artifact_path = correct_path;
-                            artifact_type = real_type;
-                        }
-                    }
-                }
-
+                let artifact_type = stout_cask::detect_artifact_type_from_cask(&cask, &url);
                 let cask_version = cask.version.clone();
 
                 (
@@ -1530,7 +1442,6 @@ pub(crate) async fn download_casks(
                         token,
                         cask: Some(cask),
                         version: Some(cask_version),
-                        artifact_path,
                         artifact_type,
                         error: None,
                     },
@@ -1541,14 +1452,7 @@ pub(crate) async fn download_casks(
 
     // Collect results preserving original order
     let mut results: Vec<CaskDownload> = (0..tokens.len())
-        .map(|i| CaskDownload {
-            token: tokens[i].clone(),
-            cask: None,
-            version: None,
-            artifact_path: std::path::PathBuf::new(),
-            artifact_type: stout_cask::ArtifactType::Dmg,
-            error: Some("download not completed".to_string()),
-        })
+        .map(|i| CaskDownload::failure(tokens[i].clone(), "resolution not completed".to_string()))
         .collect();
 
     while let Some((idx, dl)) = futures.next().await {
@@ -1557,6 +1461,8 @@ pub(crate) async fn download_casks(
 
     results
 }
+
+/// Collect errors from resolution results for reporting.
 
 /// Collect errors from download results for reporting.
 pub(crate) fn collect_download_errors(downloads: &[CaskDownload]) -> Vec<(String, String)> {

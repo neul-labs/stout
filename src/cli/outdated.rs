@@ -1,12 +1,14 @@
 //! Outdated command - list packages with available updates
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use std::cmp::Ordering;
 use stout_audit::compare_versions;
 use stout_index::{Database, IndexSync};
 use stout_state::{Config, InstalledPackages, Paths};
+
+use crate::cli::upgrade::version_string;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -76,7 +78,7 @@ pub async fn run(args: Args) -> Result<()> {
             "{} Index not initialized. Run 'stout update' first.",
             style("error:").red().bold()
         );
-        std::process::exit(1);
+        bail!("Index not initialized. Run 'stout update' first.");
     }
 
     let mut outdated: Vec<OutdatedPackage> = Vec::new();
@@ -102,14 +104,18 @@ pub async fn run(args: Args) -> Result<()> {
                 continue;
             }
 
-            // Look up current version in index
+            // Look up current version in index. Compare effective versions
+            // (bare version + `_N` revision) so a rebuild of the same base
+            // version is reported as outdated too.
             if let Ok(Some(info)) = db.get_formula(&name) {
+                let installed_ver = version_string(&pkg.version, pkg.revision);
+                let current_ver = version_string(&info.version, info.revision);
                 // Only mark as outdated if installed version is strictly less than current
-                if compare_versions(&pkg.version, &info.version) == Ordering::Less {
+                if compare_versions(&installed_ver, &current_ver) == Ordering::Less {
                     outdated.push(OutdatedPackage {
                         name: name.clone(),
-                        installed_version: pkg.version.clone(),
-                        current_version: info.version,
+                        installed_version: installed_ver,
+                        current_version: current_ver,
                         pinned: pkg.pinned,
                     });
                 }

@@ -12,6 +12,8 @@ use stout_install::{
 };
 use stout_state::{Config, InstalledPackages, Paths};
 
+use crate::cli::upgrade::version_string;
+
 #[derive(ClapArgs)]
 pub struct Args {
     /// Formulas to reinstall
@@ -88,7 +90,10 @@ pub async fn run(args: Args) -> Result<()> {
         let reinstall_as_head = args.head || (old_pkg.is_head_install() && !args.build_from_source);
 
         // Unlink old version
-        let old_install_path = paths.cellar.join(name).join(&old_pkg.version);
+        let old_install_path = paths.cellar.join(name).join(version_string(
+            &old_pkg.version,
+            old_pkg.revision,
+        ));
         if old_install_path.exists() {
             println!("  {} Unlinking old version...", style("•").dim());
             let _ = unlink_package(&old_install_path, &paths.prefix);
@@ -300,15 +305,16 @@ pub async fn run(args: Args) -> Result<()> {
         };
         write_receipt(&install_path, &receipt)?;
 
-        // Update installed state
+        // Update installed state, storing the *bare* version with the revision
+        // kept separately so future upgrades/cleanups compose the Cellar name
+        // correctly instead of doubling the `_N` suffix.
         if reinstall_as_head {
             // HEAD install - state already updated in the HEAD build branch
         } else {
             // Stable install - preserve requested status
-            // Use installed_version which includes revision suffix
             installed.add(
                 name,
-                &installed_version,
+                &formula.version,
                 formula.revision,
                 old_pkg.requested,
             );
@@ -320,8 +326,11 @@ pub async fn run(args: Args) -> Result<()> {
             }
         }
 
-        // Remove old version from cellar if different
-        if old_pkg.version != installed_version && old_install_path.exists() {
+        // Remove old version from cellar if different. Compare against the
+        // composed Cellar name (bare version + revision), not the raw stored
+        // version, so a plain revision bump is not mistaken for a rename.
+        let old_version_string = version_string(&old_pkg.version, old_pkg.revision);
+        if old_version_string != installed_version && old_install_path.exists() {
             let _ = std::fs::remove_dir_all(&old_install_path);
         }
 
