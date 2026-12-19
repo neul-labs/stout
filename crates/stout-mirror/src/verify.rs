@@ -1,0 +1,79 @@
+//! Signature verification helpers for mirrors.
+//!
+//! Reuses `stout-index`'s canonical Ed25519 signing scheme so that a mirror
+//! preserves and re-verifies the upstream signature, and can optionally verify
+//! an enterprise mirror signature.
+
+use crate::error::{Error, Result};
+use crate::manifest::UpstreamSignature;
+
+/// Reconstruct the canonical signed manifest from a stored upstream signature.
+fn signed_manifest_from(sig: &UpstreamSignature) -> stout_index::SignedManifest {
+    stout_index::SignedManifest {
+        version: 1,
+        index_sha256: sig.index_sha256.clone(),
+        signed_at: sig.signed_at,
+        index_version: sig.index_version.clone(),
+        formula_count: sig.formula_count as usize,
+        cask_count: Some(sig.cask_count as usize),
+        signature: sig.signature.clone(),
+    }
+}
+
+/// Verify a preserved upstream signature against the default trusted key.
+pub fn verify_upstream_signature(sig: &UpstreamSignature) -> Result<()> {
+    let manifest = signed_manifest_from(sig);
+    verify_signed_manifest(&manifest, "upstream_signature")
+}
+
+/// Parse and verify an enterprise `mirror_signature` (a JSON-encoded
+/// `SignedManifest`). Fails loudly if the value is present but unverifiable.
+pub fn verify_mirror_signature(raw: &str) -> Result<()> {
+    let manifest: stout_index::SignedManifest = serde_json::from_str(raw).map_err(|e| {
+        Error::SignatureInvalid(format!("mirror_signature is not a valid signed manifest: {e}"))
+    })?;
+    verify_signed_manifest(&manifest, "mirror_signature")
+}
+
+fn verify_signed_manifest(manifest: &stout_index::SignedManifest, source: &str) -> Result<()> {
+    let verifier = stout_index::SignatureVerifier::new()?;
+    if verifier.verify_manifest(manifest)? {
+        Ok(())
+    } else {
+        Err(Error::SignatureInvalid(format!(
+            "{source} signature did not verify against any trusted key"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bogus() -> UpstreamSignature {
+        UpstreamSignature {
+            index_sha256: "00".repeat(32),
+            signature: "00".repeat(64),
+            signed_at: 1,
+            index_version: "test".to_string(),
+            formula_count: 1,
+            cask_count: 0,
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_upstream_signature() {
+        assert!(matches!(
+            verify_upstream_signature(&bogus()),
+            Err(Error::SignatureInvalid(_)) | Err(Error::Index(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_mirror_signature() {
+        assert!(matches!(
+            verify_mirror_signature("not json"),
+            Err(Error::SignatureInvalid(_))
+        ));
+    }
+}

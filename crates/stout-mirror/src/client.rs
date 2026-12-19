@@ -1,8 +1,8 @@
 //! Mirror client functionality
 
 use crate::error::{Error, Result};
+use crate::fsutil;
 use crate::manifest::{MirrorManifest, PackageInfo};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 
@@ -32,7 +32,7 @@ impl Default for MirrorClientConfig {
         Self {
             url: String::new(),
             fallback: Fallback::Error,
-            verify_checksums: false,
+            verify_checksums: true,
             cache_dir,
         }
     }
@@ -91,12 +91,31 @@ impl MirrorClient {
             self.fetch_http_manifest().await?
         };
 
+        // Verify preserved upstream / enterprise signatures before trusting data.
+        self.verify_signatures(&manifest)?;
+
         info!(
             "Connected: {} formulas, {} casks available",
             manifest.formulas.count, manifest.casks.count
         );
 
         self.manifest = Some(manifest);
+        Ok(())
+    }
+
+    /// Verify any signatures present in the manifest.
+    ///
+    /// Signatures that are present but cannot be verified are a hard error:
+    /// silently ignoring them would allow a tampered mirror to be used.
+    fn verify_signatures(&self, manifest: &MirrorManifest) -> Result<()> {
+        if let Some(sig) = &manifest.upstream_signature {
+            crate::verify::verify_upstream_signature(sig)?;
+            debug!("Upstream index signature verified");
+        }
+        if let Some(raw) = &manifest.mirror_signature {
+            crate::verify::verify_mirror_signature(raw)?;
+            debug!("Mirror operator signature verified");
+        }
         Ok(())
     }
 
@@ -118,7 +137,7 @@ impl MirrorClient {
         Ok(manifest)
     }
 
-    /// Get file path for file:// URLs
+    /// Get file path for file:// URLs, confined to the mirror root.
     fn file_path(&self, relative: &str) -> Result<PathBuf> {
         let base = self
             .config
@@ -126,7 +145,7 @@ impl MirrorClient {
             .strip_prefix("file://")
             .ok_or_else(|| Error::Manifest("Invalid file:// URL".to_string()))?;
 
-        Ok(PathBuf::from(base).join(relative))
+        fsutil::safe_join(Path::new(base), relative)
     }
 
     /// Check if a formula is in the mirror
@@ -163,15 +182,18 @@ impl MirrorClient {
             .get(platform)
             .ok_or_else(|| Error::PlatformNotAvailable(platform.to_string(), name.to_string()))?;
 
+        // Reject manifest paths that could escape the mirror root.
+        fsutil::validate_relative_path(&bottle.path)?;
+
         let bottle_path = if self.is_file_mirror {
             self.copy_file_bottle(&bottle.path, dest)?
         } else {
             self.download_http_bottle(&bottle.path, dest).await?
         };
 
-        // Verify checksum if enabled
+        // Verify checksum when enabled (default).
         if self.config.verify_checksums {
-            let actual = sha256_file(&bottle_path)?;
+            let actual = fsutil::sha256_file(&bottle_path)?;
             if actual != bottle.sha256 {
                 return Err(Error::ChecksumMismatch(
                     name.to_string(),
@@ -188,10 +210,11 @@ impl MirrorClient {
     /// Copy bottle from file:// mirror
     fn copy_file_bottle(&self, relative_path: &str, dest: &Path) -> Result<PathBuf> {
         let src = self.file_path(relative_path)?;
-        let dest_file = dest.join(
-            src.file_name()
-                .ok_or_else(|| Error::Manifest("Invalid bottle path".to_string()))?,
-        );
+        let filename = src
+            .file_name()
+            .ok_or_else(|| Error::Manifest("Invalid bottle path".to_string()))?;
+        // Confine the destination to `dest` as well.
+        let dest_file = fsutil::safe_join(dest, &filename.to_string_lossy())?;
 
         if let Some(parent) = dest_file.parent() {
             std::fs::create_dir_all(parent)?;
@@ -213,6 +236,9 @@ impl MirrorClient {
 
         let client = reqwest::Client::new();
         let response = client.get(&url).send().await?;
+        if !response.status().is_success() {
+            return Err(Error::Network(response.error_for_status().unwrap_err()));
+        }
         let bytes = response.bytes().await?;
 
         let filename = relative_path
@@ -220,7 +246,7 @@ impl MirrorClient {
             .next()
             .ok_or_else(|| Error::Manifest("Invalid bottle path".to_string()))?;
 
-        let dest_file = dest.join(filename);
+        let dest_file = fsutil::safe_join(dest, filename)?;
 
         if let Some(parent) = dest_file.parent() {
             std::fs::create_dir_all(parent)?;
@@ -260,10 +286,93 @@ impl MirrorClient {
     }
 }
 
-/// Calculate SHA256 hash of a file
-fn sha256_file(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    Ok(hex::encode(hasher.finalize()))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client_for(dir: &Path) -> MirrorClient {
+        MirrorClient::new(MirrorClientConfig {
+            url: format!("file://{}", dir.display()),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn verify_checksums_defaults_to_true() {
+        assert!(MirrorClientConfig::default().verify_checksums);
+    }
+
+    #[test]
+    fn file_path_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = client_for(dir.path());
+        assert!(client.file_path("manifest.json").is_ok());
+        assert!(client.file_path("../../etc/passwd").is_err());
+        assert!(client.file_path("/etc/passwd").is_err());
+    }
+
+    #[tokio::test]
+    async fn connect_accepts_unsigned_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = MirrorManifest::new();
+        manifest.save(&dir.path().join("manifest.json")).unwrap();
+
+        let mut client = client_for(dir.path());
+        client.connect().await.unwrap();
+        assert!(client.manifest.is_some());
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_present_but_unverifiable_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = MirrorManifest::new();
+        manifest.set_upstream_signature(crate::manifest::UpstreamSignature {
+            index_sha256: "00".repeat(32),
+            signature: "00".repeat(64),
+            signed_at: 1,
+            index_version: "test".to_string(),
+            formula_count: 1,
+            cask_count: 0,
+        });
+        manifest.save(&dir.path().join("manifest.json")).unwrap();
+
+        let mut client = client_for(dir.path());
+        let err = client.connect().await.unwrap_err();
+        assert!(matches!(err, Error::SignatureInvalid(_) | Error::Index(_)));
+    }
+
+    #[tokio::test]
+    async fn copy_file_bottle_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mirror_root = dir.path().join("mirror");
+        std::fs::create_dir_all(&mirror_root).unwrap();
+        let mut client = client_for(&mirror_root);
+
+        // Build a manifest pointing at a traversing path.
+        let mut manifest = MirrorManifest::new();
+        let mut bottles = std::collections::HashMap::new();
+        bottles.insert(
+            "arm64_sonoma".to_string(),
+            crate::manifest::BottleInfo {
+                path: "../../evil.tar.gz".to_string(),
+                sha256: "00".to_string(),
+                size: 0,
+            },
+        );
+        manifest.add_formula(
+            "jq",
+            PackageInfo {
+                version: "1.7".to_string(),
+                revision: 0,
+                json_path: "formulas/data/j/jq.json.zst".to_string(),
+                bottles,
+            },
+        );
+        manifest.save(&mirror_root.join("manifest.json")).unwrap();
+        client.connect().await.unwrap();
+
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        assert!(client.download_bottle("jq", "arm64_sonoma", &dest).await.is_err());
+    }
 }
