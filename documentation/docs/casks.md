@@ -20,16 +20,10 @@ Unlike formulas (command-line tools), casks install GUI applications.
 ### Search for Applications
 
 ```bash
-stout cask search firefox
+stout search --cask firefox
 ```
 
 ### Install an Application
-
-```bash
-stout cask install firefox
-```
-
-Or use the `--cask` flag with install:
 
 ```bash
 stout install --cask firefox
@@ -38,13 +32,13 @@ stout install --cask firefox
 ### List Installed Applications
 
 ```bash
-stout cask list
+stout list --cask
 ```
 
 ### Get Application Info
 
 ```bash
-stout cask info visual-studio-code
+stout info --cask visual-studio-code
 ```
 
 ---
@@ -56,13 +50,13 @@ stout cask info visual-studio-code
 Remove an application:
 
 ```bash
-stout cask uninstall firefox
+stout uninstall --cask firefox
 ```
 
 ### Uninstall with Zap
 
 ```bash
-stout cask uninstall --zap firefox
+stout uninstall --cask --zap firefox
 ```
 
 !!! warning
@@ -77,7 +71,7 @@ payloads cannot be derived this way and may need to be removed manually.
 ### Check for Updates
 
 ```bash
-stout cask outdated
+stout outdated --cask
 ```
 
 ### Upgrade Applications
@@ -85,13 +79,13 @@ stout cask outdated
 Upgrade a specific application:
 
 ```bash
-stout cask upgrade firefox
+stout upgrade --cask firefox
 ```
 
 Upgrade all applications:
 
 ```bash
-stout cask upgrade
+stout upgrade --cask
 ```
 
 ---
@@ -115,34 +109,34 @@ stout cask upgrade
 ### Browsers
 
 ```bash
-stout cask install firefox
-stout cask install google-chrome
-stout cask install brave-browser
+stout install --cask firefox
+stout install --cask google-chrome
+stout install --cask brave-browser
 ```
 
 ### Development Tools
 
 ```bash
-stout cask install visual-studio-code
-stout cask install iterm2
-stout cask install docker
-stout cask install postman
+stout install --cask visual-studio-code
+stout install --cask iterm2
+stout install --cask docker
+stout install --cask postman
 ```
 
 ### Productivity
 
 ```bash
-stout cask install slack
-stout cask install notion
-stout cask install 1password
+stout install --cask slack
+stout install --cask notion
+stout install --cask 1password
 ```
 
 ### Media
 
 ```bash
-stout cask install vlc
-stout cask install spotify
-stout cask install obs
+stout install --cask vlc
+stout install --cask spotify
+stout install --cask obs
 ```
 
 ---
@@ -152,15 +146,7 @@ stout cask install obs
 ### Force Reinstall
 
 ```bash
-stout cask install --force firefox
-```
-
-### Skip Quarantine (macOS)
-
-By default, macOS quarantines downloaded applications. To skip:
-
-```bash
-stout cask install --no-quarantine some-app
+stout install --cask --force firefox
 ```
 
 ---
@@ -210,7 +196,7 @@ xattr -d com.apple.quarantine /Applications/SomeApp.app
 Check if the cask includes a binary:
 
 ```bash
-stout cask info some-app
+stout info --cask some-app
 ```
 
 If it doesn't add to PATH, launch from Applications folder.
@@ -220,31 +206,8 @@ If it doesn't add to PATH, launch from Applications folder.
 Uninstall the existing version first, or use `--force`:
 
 ```bash
-stout cask install --force some-app
+stout install --cask --force some-app
 ```
-
----
-
-## Preferred Syntax: `--cask` Flag
-
-The `stout cask <command>` subcommand exists for muscle-memory compatibility
-with `brew cask` but is deprecated in current releases. Each invocation now
-prints a deprecation notice pointing at the canonical form, which uses the
-`--cask` flag on the top-level command:
-
-| Deprecated | Preferred |
-|------------|-----------|
-| `stout cask install firefox` | `stout install --cask firefox` |
-| `stout cask uninstall firefox` | `stout uninstall --cask firefox` |
-| `stout cask search browser` | `stout search --cask browser` |
-| `stout cask info visual-studio-code` | `stout info --cask visual-studio-code` |
-| `stout cask list` | `stout list --cask` |
-| `stout cask outdated` | `stout outdated --cask` |
-| `stout cask upgrade` | `stout upgrade --cask` |
-
-Cask logic lives in the `stout-cask` crate and is dispatched from
-`src/cli/cask.rs` for the deprecated path and from each top-level command
-module for the canonical path.
 
 ---
 

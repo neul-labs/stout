@@ -183,7 +183,7 @@ Detects drift between stout's tracked packages and what's actually installed in 
 |--------|-------------|
 | `-n, --dry-run` | Show what would change without modifying state |
 | `-y, --yes` | Apply all changes without prompting |
-| `-v, --verbose` | Show detailed output |
+| `--verbose` | Show detailed output (global) |
 
 **Examples:**
 
@@ -213,7 +213,7 @@ Scans the Homebrew Cellar and imports packages into stout's state. Also relocate
 |--------|-------------|
 | `-n, --dry-run` | Show what would be imported without modifying state |
 | `--overwrite` | Re-import packages already tracked by stout |
-| `-v, --verbose` | Show detailed output for each package |
+| `--verbose` | Show detailed output for each package (global) |
 
 **Examples:**
 
@@ -650,74 +650,23 @@ stout completions <shell>
 
 ---
 
-## Cask Commands
+## Casks
 
-> **Deprecated**: `stout cask <command>` is deprecated. Use `stout <command> --cask` instead.
-> The commands below still work but will print a deprecation warning.
+Casks are macOS applications and Linux apps. They use the top-level commands
+with the `--cask` flag:
 
-Casks are macOS applications and Linux apps.
+| Task | Command |
+|------|---------|
+| Install | `stout install --cask <cask>...` |
+| Uninstall | `stout uninstall --cask <cask>...` |
+| Search | `stout search --cask <query>` |
+| Info | `stout info --cask <cask>` |
+| List | `stout list --cask` |
+| Outdated | `stout outdated --cask` |
+| Upgrade | `stout upgrade --cask [cask]...` |
 
-### cask install
-
-```bash
-stout cask install <cask>...
-```
-
-Use instead: `stout install --cask <cask>...`
-
-### cask uninstall
-
-```bash
-stout cask uninstall <cask>...
-```
-
-Use instead: `stout uninstall --cask <cask>...`
-
-**Options:**
-
-| Option | Description |
-|--------|-------------|
-| `--zap` | Remove all associated files |
-
-### cask search
-
-```bash
-stout cask search <query>
-```
-
-Use instead: `stout search --cask <query>`
-
-### cask info
-
-```bash
-stout cask info <cask>
-```
-
-Use instead: `stout info --cask <cask>`
-
-### cask list
-
-```bash
-stout cask list
-```
-
-Use instead: `stout list --cask`
-
-### cask outdated
-
-```bash
-stout cask outdated
-```
-
-Use instead: `stout outdated --cask`
-
-### cask upgrade
-
-```bash
-stout cask upgrade [cask]...
-```
-
-Use instead: `stout upgrade --cask [cask]...`
+`stout uninstall --cask --zap <cask>` also removes associated preferences and
+caches.
 
 ---
 
@@ -1015,7 +964,7 @@ stout doctor --help
 # Generate shell completions
 stout completions bash > completions.bash
 
-# Generate roff man pages (stout.1 plus one page per subcommand)
+# Generate roff man pages (stout.1 plus one page per subcommand; requires --features man)
 stout man --out man
 ```
 

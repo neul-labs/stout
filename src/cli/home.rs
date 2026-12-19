@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
-use stout_index::{Database, IndexSync};
+use stout_index::Database;
 
 use super::CliContext;
 #[cfg(target_os = "linux")]
@@ -28,11 +28,7 @@ pub async fn run(args: Args) -> Result<()> {
         }
 
         // Try to get formula info
-        let sync = IndexSync::with_security_policy(
-            Some(&config.index.base_url),
-            &paths.stout_dir,
-            config.security.to_security_policy(),
-        )?;
+        let sync = super::index_sync(&config, &paths)?;
 
         // Try as formula first
         if let Ok(formula) = sync.fetch_formula_cached(name, None).await {

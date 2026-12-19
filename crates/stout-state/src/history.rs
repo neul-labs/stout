@@ -157,7 +157,7 @@ impl PackageHistory {
             version: version.to_string(),
             revision,
             action,
-            timestamp: chrono_lite_now(),
+            timestamp: crate::time::now_rfc3339(),
             from_version,
             from_revision,
             bottle_path: None,
@@ -238,22 +238,13 @@ impl PackageHistory {
     }
 }
 
-/// Current time as a sortable RFC 3339 UTC string.
-///
-/// Delegates to the shared [`crate::time::now_rfc3339`] helper; the previous
-/// hand-rolled implementation used an approximate 365-day year and 30-day month
-/// and produced incorrect dates.
-fn chrono_lite_now() -> String {
-    crate::timestamp::now_utc()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn chrono_lite_now_is_iso8601_utc() {
-        let now = chrono_lite_now();
+        let now = crate::timestamp::now_utc();
         assert!(crate::timestamp::is_iso8601_utc(&now), "{now}");
     }
 

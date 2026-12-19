@@ -343,7 +343,7 @@ pub struct FileDownloader {
 
 impl FileDownloader {
     /// Reuse an existing HTTP client (connection pool, timeouts, UA).
-    pub(crate) fn from_client(client: Client) -> Self {
+    pub fn from_client(client: Client) -> Self {
         Self { client }
     }
 
@@ -472,7 +472,10 @@ impl FileDownloader {
                     });
                 }
             }
-            _ => warn!(
+            // `Some("no_check")` is an explicit opt-out: the caller verifies
+            // the file itself (or intentionally accepts it), so do not warn.
+            Some(_) => {}
+            None => warn!(
                 "No checksum available for {} ({}); accepting download with sha256 {}",
                 req.label, req.url, actual_sha256
             ),

@@ -14,7 +14,7 @@ if [ ! -f "Cargo.toml" ]; then
 fi
 
 echo "Building stout..."
-cargo build --release
+cargo build --release --features man
 
 MAN_SRC="man"
 rm -rf "$MAN_SRC"

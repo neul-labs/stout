@@ -119,8 +119,6 @@ impl Default for VulnDatabaseConfig {
 /// Vulnerability database for querying package vulnerabilities
 pub struct VulnDatabase {
     conn: Connection,
-    #[allow(dead_code)]
-    config: VulnDatabaseConfig,
 }
 
 /// Vulnerability record from the database
@@ -155,11 +153,11 @@ impl VulnDatabase {
             return Err(Error::DatabaseNotFound(db_path));
         }
 
-        Self::open_path(&db_path, config)
+        Self::open_path(&db_path)
     }
 
     /// Open the vulnerability database from a specific path
-    pub fn open_path(path: &Path, config: VulnDatabaseConfig) -> Result<Self> {
+    pub fn open_path(path: &Path) -> Result<Self> {
         debug!("Opening vulnerability database at {:?}", path);
 
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -171,7 +169,7 @@ impl VulnDatabase {
              PRAGMA mmap_size = 268435456;",
         )?;
 
-        Ok(Self { conn, config })
+        Ok(Self { conn })
     }
 
     /// Open from a compressed database file
@@ -192,7 +190,7 @@ impl VulnDatabase {
 
         atomic_write(&db_path, &decompressed)?;
 
-        Self::open_path(&db_path, config)
+        Self::open_path(&db_path)
     }
 
     /// Download and open the latest vulnerability database
@@ -273,7 +271,7 @@ impl VulnDatabase {
         // Write the database atomically so a crash never leaves a partial file.
         atomic_write(&db_path, &decompressed)?;
 
-        Self::open_path(&db_path, config)
+        Self::open_path(&db_path)
     }
 
     /// Check if the database exists

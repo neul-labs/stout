@@ -3,22 +3,16 @@
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
-use std::cmp::Ordering;
-use stout_audit::compare_versions;
-use stout_index::{Database, IndexSync};
-use stout_state::{version_string, InstalledPackages};
+use stout_index::Database;
+use stout_state::InstalledPackages;
 
+use super::candidates::{self, CaskUpdate, FormulaUpdate, HeadUpdate};
 use super::CliContext;
-use crate::cli::util::get_remote_head_sha;
 
 #[derive(ClapArgs)]
 pub struct Args {
     /// Only check specific formulas
     pub formulas: Vec<String>,
-
-    /// Show detailed version information
-    #[arg(long, short = 'v')]
-    pub verbose: bool,
 
     /// Output in JSON format
     #[arg(long)]
@@ -41,32 +35,8 @@ pub struct Args {
     pub fetch_head: bool,
 }
 
-/// Information about an outdated package
-#[derive(Debug, serde::Serialize)]
-struct OutdatedPackage {
-    name: String,
-    installed_version: String,
-    current_version: String,
-    pinned: bool,
-}
-
-/// Information about an outdated cask
-#[derive(Debug, serde::Serialize)]
-struct OutdatedCask {
-    token: String,
-    installed_version: String,
-    current_version: String,
-}
-
-/// Information about a HEAD package with updates
-#[derive(Debug, serde::Serialize)]
-struct HeadUpdate {
-    name: String,
-    installed_sha: String,
-    latest_sha: String,
-}
-
 pub async fn run(args: Args) -> Result<()> {
+    let verbose = crate::output::is_verbose();
     let CliContext { paths, config } = CliContext::load()?;
     let installed = InstalledPackages::load(&paths)?;
 
@@ -81,125 +51,33 @@ pub async fn run(args: Args) -> Result<()> {
         bail!("Index not initialized. Run 'stout update' first.");
     }
 
-    let mut outdated: Vec<OutdatedPackage> = Vec::new();
+    let mut outdated: Vec<FormulaUpdate> = Vec::new();
     let mut head_updates: Vec<HeadUpdate> = Vec::new();
 
     // Check for outdated formulas (skip if --cask is set)
     if !args.cask {
-        // Get list of packages to check
-        let packages_to_check: Vec<String> = if args.formulas.is_empty() {
-            installed.names().map(|s| s.to_string()).collect()
-        } else {
-            args.formulas.clone()
-        };
-
-        for name in packages_to_check {
-            let pkg = match installed.get(&name) {
-                Some(p) => p,
-                None => continue,
-            };
-
-            // Skip HEAD formulas - they are not compared against stable versions
-            if pkg.is_head_install() {
-                continue;
-            }
-
-            // Look up current version in index. Compare effective versions
-            // (bare version + `_N` revision) so a rebuild of the same base
-            // version is reported as outdated too.
-            if let Ok(Some(info)) = db.get_formula(&name) {
-                let installed_ver = version_string(&pkg.version, pkg.revision);
-                let current_ver = version_string(&info.version, info.revision);
-                // Only mark as outdated if installed version is strictly less than current
-                if compare_versions(&installed_ver, &current_ver) == Ordering::Less {
-                    outdated.push(OutdatedPackage {
-                        name: name.clone(),
-                        installed_version: installed_ver,
-                        current_version: current_ver,
-                        pinned: pkg.pinned,
-                    });
-                }
-            }
-        }
-    } // end if !args.cask
+        outdated = candidates::formula_updates(&db, &installed, &args.formulas)?;
+    }
 
     // Homebrew lists pinned formulae here (annotated as `[pinned]`) and only
     // `brew upgrade` skips them; `--greedy` controls cask auto-updates instead,
     // so do not filter pinned packages out of the report.
 
-    // Check for outdated casks
-    let mut outdated_casks: Vec<OutdatedCask> = Vec::new();
-
+    // Check for outdated casks. Homebrew skips `version :latest` and
+    // self-updating (auto_updates) casks from ordinary outdated checks unless
+    // `--greedy` is given.
+    let mut outdated_casks: Vec<CaskUpdate> = Vec::new();
     if !args.formula {
         if let Ok(installed_casks) = stout_cask::InstalledCasks::load(&paths) {
-            let requested: std::collections::HashSet<&str> =
-                args.formulas.iter().map(String::as_str).collect();
-            for (token, cask) in installed_casks.iter() {
-                if !requested.is_empty() && !requested.contains(token.as_str()) {
-                    continue;
-                }
-                if cask.version == "unknown" {
-                    continue;
-                }
-
-                if let Ok(Some(info)) = db.get_cask(token) {
-                    // Homebrew skips `version :latest` and self-updating
-                    // (auto_updates) casks from ordinary outdated checks unless
-                    // `--greedy` is given. Auto-update status is recorded on the
-                    // installed cask at install time.
-                    if !args.greedy && (cask.auto_updates || info.version == "latest") {
-                        continue;
-                    }
-
-                    if compare_versions(&cask.version, &info.version) == Ordering::Less {
-                        outdated_casks.push(OutdatedCask {
-                            token: token.to_string(),
-                            installed_version: cask.version.clone(),
-                            current_version: info.version,
-                        });
-                    }
-                }
-            }
+            outdated_casks =
+                candidates::cask_updates(&db, &installed_casks, &args.formulas, args.greedy)?;
         }
     }
 
     // Check HEAD packages for updates if --fetch-HEAD is specified
     if args.fetch_head && !args.cask {
-        let sync = IndexSync::with_security_policy(
-            Some(&config.index.base_url),
-            &paths.stout_dir,
-            config.security.to_security_policy(),
-        )?;
-
-        for (name, pkg) in installed.iter() {
-            if !pkg.is_head_install() {
-                continue;
-            }
-
-            let formula = match sync.fetch_formula_cached(name, None).await {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-
-            let head_url = match &formula.urls.head {
-                Some(url) => url,
-                None => continue,
-            };
-
-            // Get remote HEAD SHA (without cloning)
-            let remote_sha = get_remote_head_sha(&head_url.url, &head_url.branch).ok();
-
-            if let (Some(current), Some(remote)) = (&pkg.head_sha, remote_sha) {
-                if current != &remote {
-                    let short_remote: String = remote.chars().take(7).collect();
-                    head_updates.push(HeadUpdate {
-                        name: name.clone(),
-                        installed_sha: pkg.short_sha().unwrap_or("?").to_string(),
-                        latest_sha: short_remote,
-                    });
-                }
-            }
-        }
+        let sync = super::index_sync(&config, &paths)?;
+        head_updates = candidates::head_updates(&sync, &installed).await;
     }
 
     if args.json {
@@ -222,7 +100,7 @@ pub async fn run(args: Args) -> Result<()> {
         // Human-readable output for outdated packages
         if !outdated.is_empty() {
             for pkg in &outdated {
-                if args.verbose {
+                if verbose {
                     println!(
                         "{} {} -> {}{}",
                         style(&pkg.name).cyan(),
@@ -258,7 +136,7 @@ pub async fn run(args: Args) -> Result<()> {
             }
 
             for cask in &outdated_casks {
-                if args.verbose {
+                if verbose {
                     println!(
                         "{} {} -> {}",
                         style(&cask.token).magenta(),

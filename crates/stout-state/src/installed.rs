@@ -317,23 +317,15 @@ impl InstalledPackages {
         requested: bool,
         dependencies: Vec<String>,
     ) {
-        let now = chrono_lite_now();
-        // Preserve pinned status if updating existing package
-        let pinned = self.packages.get(name).map(|p| p.pinned).unwrap_or(false);
-        self.packages.insert(
-            name.to_string(),
-            InstalledPackage {
-                version: version.to_string(),
-                revision,
-                installed_at: now,
-                installed_by: "stout".to_string(),
-                requested,
-                pinned,
-                dependencies,
-                head_sha: None,
-                is_head: version.starts_with("HEAD"),
-                bottle_sha256: None,
-            },
+        let now = crate::time::now_rfc3339();
+        self.add_imported(
+            name,
+            version,
+            revision,
+            requested,
+            "stout",
+            &now,
+            dependencies,
         );
     }
 
@@ -377,7 +369,7 @@ impl InstalledPackages {
         requested: bool,
         dependencies: Vec<String>,
     ) {
-        let now = chrono_lite_now();
+        let now = crate::time::now_rfc3339();
         // Preserve pinned status if updating existing package
         let pinned = self.packages.get(name).map(|p| p.pinned).unwrap_or(false);
         self.packages.insert(
@@ -474,9 +466,4 @@ impl InstalledPackages {
     pub fn iter(&self) -> impl Iterator<Item = (&String, &InstalledPackage)> {
         self.packages.iter()
     }
-}
-
-/// Current time as a sortable ISO 8601 UTC string.
-fn chrono_lite_now() -> String {
-    crate::timestamp::now_utc()
 }

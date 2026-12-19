@@ -37,29 +37,25 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     let CliContext { paths, .. } = CliContext::load()?;
-    let mut installed = InstalledPackages::load(&paths)?;
 
-    let mut pinned_count = 0;
+    // Hold the state lock across the load/modify/save so a concurrent command
+    // cannot overwrite the new pins with a stale snapshot.
+    InstalledPackages::update(&paths, |installed| {
+        for name in &args.formulas {
+            if !installed.is_installed(name) {
+                eprintln!("{} {} is not installed", style("Warning:").yellow(), name);
+                continue;
+            }
 
-    for name in &args.formulas {
-        if !installed.is_installed(name) {
-            eprintln!("{} {} is not installed", style("Warning:").yellow(), name);
-            continue;
+            if installed.is_pinned(name) {
+                println!("{} {} is already pinned", style("•").dim(), name);
+                continue;
+            }
+
+            installed.pin(name);
+            println!("{} Pinned {}", style("✓").green(), name);
         }
-
-        if installed.is_pinned(name) {
-            println!("{} {} is already pinned", style("•").dim(), name);
-            continue;
-        }
-
-        installed.pin(name);
-        pinned_count += 1;
-        println!("{} Pinned {}", style("✓").green(), name);
-    }
-
-    if pinned_count > 0 {
-        installed.save(&paths)?;
-    }
+    })?;
 
     Ok(())
 }

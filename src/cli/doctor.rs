@@ -211,9 +211,9 @@ fn fix_ownership(
     let mut failed = Vec::new();
     for path in root_owned {
         let mut cmd = if running_as_root {
-            std::process::Command::new("chown")
+            stout_util::tool_command("chown")
         } else {
-            let mut c = std::process::Command::new("sudo");
+            let mut c = stout_util::tool_command("sudo");
             c.arg("chown");
             c
         };
@@ -232,13 +232,13 @@ fn fix_ownership(
 
 #[cfg(unix)]
 fn current_uid() -> Option<u32> {
-    let out = std::process::Command::new("id").arg("-u").output().ok()?;
+    let out = stout_util::tool_command("id").arg("-u").output().ok()?;
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 #[cfg(unix)]
 fn current_gid() -> Option<u32> {
-    let out = std::process::Command::new("id").arg("-g").output().ok()?;
+    let out = stout_util::tool_command("id").arg("-g").output().ok()?;
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
@@ -674,19 +674,7 @@ pub async fn run(args: Args) -> Result<()> {
                     }
                     let install_args = crate::cli::install::Args {
                         formulas: missing_pkgs,
-                        ignore_dependencies: false,
-                        dry_run: false,
-                        build_from_source: false,
-                        head: false,
-                        keep_bottles: false,
-                        jobs: None,
-                        cc: None,
-                        cxx: None,
-                        force: false,
-                        cask: false,
-                        formula: false,
-                        no_verify: false,
-                        appdir: None,
+                        ..Default::default()
                     };
                     if let Err(e) = crate::cli::install::run(install_args).await {
                         println!("    {} Install failed: {}", style("✗").red(), e);

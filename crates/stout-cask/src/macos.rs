@@ -11,7 +11,6 @@ use crate::{
 use console::style;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use stout_index::Cask;
 use tracing::{debug, warn};
 
@@ -320,7 +319,7 @@ fn install_from_pkg_sync(
     // Pre-authenticate with sudo -v so credentials are cached for the session
     // via sudo's built-in timestamp mechanism (~5 min default). Subsequent PKG
     // installs within the same session will not re-prompt.
-    let status = Command::new("sudo")
+    let status = stout_util::tool_command("sudo")
         .arg("-v")
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::null())
@@ -341,7 +340,7 @@ fn install_from_pkg_sync(
     // PKG installation requires sudo — use installer command. Sudo credentials
     // were cached above so this won't re-prompt for a password. Discard stdout
     // to suppress installer's verbose progress output.
-    let mut child = Command::new("sudo")
+    let mut child = stout_util::tool_command("sudo")
         .args(["installer", "-pkg"])
         .arg(pkg_path)
         .args(["-target", "/"])
@@ -473,7 +472,7 @@ fn install_from_zip_sync(
     // Reject hostile member names before extracting anything.
     validate_archive_members("unzip", &["-Z1"], zip_path, &temp_dir)?;
 
-    let output = Command::new("unzip")
+    let output = stout_util::tool_command("unzip")
         .args(["-q", "-o"])
         .arg(zip_path)
         .args(["-d"])
@@ -1182,7 +1181,7 @@ fn plist_bool(xml: &str, key: &str) -> Option<bool> {
 /// caller must attach with inherited stdio. This is an explicit metadata check,
 /// not a timing guess.
 fn dmg_has_license_agreement(dmg_path: &Path) -> bool {
-    let output = Command::new("hdiutil")
+    let output = stout_util::tool_command("hdiutil")
         .args(["imageinfo", "-plist"])
         .arg(dmg_path)
         .stdin(std::process::Stdio::null())
@@ -1258,7 +1257,7 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
 
     // Remove quarantine from the DMG before mounting to prevent macOS from
     // blocking the attach with a Gatekeeper verification dialog.
-    let _ = Command::new("xattr")
+    let _ = stout_util::tool_command("xattr")
         .args(["-rd", "com.apple.quarantine"])
         .arg(dmg_path)
         .stdin(std::process::Stdio::null())
@@ -1283,7 +1282,7 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
              please respond to the prompt below.",
             console::style("⚠").yellow()
         );
-        Command::new("hdiutil")
+        stout_util::tool_command("hdiutil")
             .args([
                 "attach",
                 "-nobrowse",
@@ -1307,7 +1306,7 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
     } else {
         // Mount quietly (stdout suppressed). Most DMGs mount without
         // interaction and the disk info output is noisy.
-        Command::new("hdiutil")
+        stout_util::tool_command("hdiutil")
             .args([
                 "attach",
                 "-nobrowse",
@@ -1349,7 +1348,7 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
 fn unmount_dmg(mount_point: &Path) -> Result<()> {
     debug!("Unmounting {}", mount_point.display());
 
-    let output = Command::new("hdiutil")
+    let output = stout_util::tool_command("hdiutil")
         .args(["detach", "-quiet"])
         .arg(mount_point)
         .stdin(std::process::Stdio::null())
@@ -1423,7 +1422,7 @@ fn find_app_in_dir(dir: &Path) -> Result<PathBuf> {
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     // Use ditto on macOS to preserve extended attributes, resource forks, and ACLs.
     // std::fs::copy does NOT preserve these, which breaks code signatures on .app bundles.
-    let output = Command::new("ditto")
+    let output = stout_util::tool_command("ditto")
         .arg(src)
         .arg(dst)
         .stdin(std::process::Stdio::null())
@@ -1449,7 +1448,7 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
 fn remove_quarantine(path: &Path) -> Result<()> {
     debug!("Removing quarantine from {}", path.display());
 
-    let _ = Command::new("xattr")
+    let _ = stout_util::tool_command("xattr")
         .args(["-rd", "com.apple.quarantine"])
         .arg(path)
         .stdin(std::process::Stdio::null())

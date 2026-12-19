@@ -111,10 +111,10 @@ if ! $SKIP_BUILD; then
         info "Building for ${target}..."
 
         if $DRY_RUN; then
-            echo "  [dry-run] cargo zigbuild --release --target ${target}"
+            echo "  [dry-run] cargo zigbuild --release --features man --target ${target}"
         else
             # Use cargo-zigbuild for cross-compilation
-            cargo zigbuild --release --target "$target"
+            cargo zigbuild --release --features man --target "$target"
         fi
 
         # Create tarball

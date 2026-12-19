@@ -1,7 +1,6 @@
 //! Output formatting utilities
-#![allow(dead_code)]
 
-use console::{style, Style};
+use console::style;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Verbosity level: 0 = quiet, 1 = normal, 2 = verbose.
@@ -64,50 +63,9 @@ pub fn warn(msg: impl std::fmt::Display) {
     }
 }
 
-/// Print an error to stderr (never suppressed, matching `fatal`).
+/// Print an error to stderr (never suppressed).
 pub fn report_error(msg: impl std::fmt::Display) {
     eprintln!("{} {}", style("error:").red().bold(), msg);
-}
-
-/// Style for success messages
-pub fn success() -> Style {
-    Style::new().green()
-}
-
-/// Style for error messages
-pub fn error() -> Style {
-    Style::new().red().bold()
-}
-
-/// Style for warnings
-pub fn warning() -> Style {
-    Style::new().yellow()
-}
-
-/// Style for info/actions
-pub fn info() -> Style {
-    Style::new().cyan()
-}
-
-/// Style for muted/secondary text
-pub fn muted() -> Style {
-    Style::new().dim()
-}
-
-/// Format a package name
-pub fn package(name: &str) -> String {
-    style(name).green().to_string()
-}
-
-/// Format a version
-pub fn version(ver: &str) -> String {
-    style(ver).dim().to_string()
-}
-
-/// Print an error message and exit
-pub fn fatal(msg: &str) -> ! {
-    eprintln!("\n{} {}\n", style("error:").red().bold(), msg);
-    std::process::exit(1)
 }
 
 /// Truncate `s` to at most `n` characters (not bytes), appending `...` when the

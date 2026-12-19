@@ -194,21 +194,6 @@ pub(crate) fn derive_installed_artifacts(
     }
 }
 
-/// Install an artifact based on type (primary path only).
-#[allow(dead_code)]
-async fn install_artifact(
-    cask: &Cask,
-    artifact_path: &Path,
-    artifact_type: ArtifactType,
-    options: &CaskInstallOptions,
-) -> Result<PathBuf> {
-    Ok(
-        install_artifact_recorded(cask, artifact_path, artifact_type, options)
-            .await?
-            .0,
-    )
-}
-
 /// Uninstall a cask
 pub async fn uninstall_cask(
     token: &str,

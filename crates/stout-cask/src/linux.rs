@@ -1,4 +1,4 @@
-//! Linux-specific cask installation (AppImage, Flatpak)
+//! Linux-specific cask installation (AppImage)
 
 use crate::download::ArtifactType;
 use crate::error::{Error, Result};
@@ -409,55 +409,6 @@ fn extract_desktop_file(appimage_path: &Path, token: &str) -> Result<()> {
                 info!("Installed desktop file to {}", dest.display());
             }
         }
-    }
-
-    Ok(())
-}
-
-/// Install via Flatpak (if available)
-#[allow(dead_code)]
-pub async fn install_flatpak(app_id: &str, remote: &str) -> Result<PathBuf> {
-    info!("Installing {} via Flatpak...", app_id);
-
-    let output = Command::new("flatpak")
-        .args(["install", "--user", "-y", remote, app_id])
-        .output()
-        .map_err(|e| Error::CommandFailed {
-            cmd: "flatpak install".to_string(),
-            message: e.to_string(),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::InstallFailed(format!(
-            "Flatpak install failed: {}",
-            stderr
-        )));
-    }
-
-    // Flatpak manages its own paths
-    Ok(PathBuf::from(format!("/var/lib/flatpak/app/{}", app_id)))
-}
-
-/// Uninstall a Flatpak app
-#[allow(dead_code)]
-pub async fn uninstall_flatpak(app_id: &str) -> Result<()> {
-    info!("Uninstalling {} via Flatpak...", app_id);
-
-    let output = Command::new("flatpak")
-        .args(["uninstall", "--user", "-y", app_id])
-        .output()
-        .map_err(|e| Error::CommandFailed {
-            cmd: "flatpak uninstall".to_string(),
-            message: e.to_string(),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::UninstallFailed(format!(
-            "Flatpak uninstall failed: {}",
-            stderr
-        )));
     }
 
     Ok(())

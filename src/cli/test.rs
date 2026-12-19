@@ -16,10 +16,6 @@ pub struct Args {
     /// Formulas to test
     pub formulas: Vec<String>,
 
-    /// Show verbose output
-    #[arg(long, short)]
-    pub verbose: bool,
-
     /// Test all installed packages
     #[arg(long)]
     pub all: bool,
@@ -27,6 +23,7 @@ pub struct Args {
 
 pub async fn run(args: Args) -> Result<()> {
     let start = Instant::now();
+    let verbose = crate::output::is_verbose();
 
     let CliContext { paths, .. } = CliContext::load()?;
     let installed = InstalledPackages::load(&paths)?;
@@ -90,7 +87,7 @@ pub async fn run(args: Args) -> Result<()> {
         // Find binaries to test
         let bin_dir = install_path.join("bin");
         if !bin_dir.exists() {
-            if args.verbose {
+            if verbose {
                 println!(
                     "  {} {} {}",
                     style("○").dim(),
@@ -124,18 +121,17 @@ pub async fn run(args: Args) -> Result<()> {
                 }
 
                 // Try running with --version
-                let result =
-                    test_binary(&paths.prefix.join("bin").join(&binary_name), args.verbose);
+                let result = test_binary(&paths.prefix.join("bin").join(&binary_name), verbose);
 
                 if let Err(e) = result {
                     tested = true;
                     all_passed = false;
-                    if args.verbose {
+                    if verbose {
                         println!("    {} {} - {}", style("✗").red(), binary_name, e);
                     }
                 } else {
                     tested = true;
-                    if args.verbose {
+                    if verbose {
                         println!("    {} {}", style("✓").green(), binary_name);
                     }
                 }
@@ -144,7 +140,7 @@ pub async fn run(args: Args) -> Result<()> {
 
         if !tested {
             skipped_count += 1;
-            if args.verbose {
+            if verbose {
                 println!(
                     "  {} {} {}",
                     style("○").dim(),

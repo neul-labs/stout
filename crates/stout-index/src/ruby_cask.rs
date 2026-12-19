@@ -5,7 +5,8 @@
 
 use crate::cask::{Cask, CaskArtifact, CaskDependsOn, CaskSha256, UrlSpec};
 use crate::error::{Error, Result};
-use crate::ruby_formula::{extract_quoted, find_matching_end, strip_block_bodies};
+use crate::ruby::{extract_quoted, quoted_after_key, quoted_list};
+use crate::ruby_formula::{find_matching_end, strip_block_bodies};
 use std::collections::{HashMap, HashSet};
 
 /// Parse a Homebrew Ruby cask file and extract key fields into a `Cask`.
@@ -280,28 +281,7 @@ fn extract_cask_sha256(content: &str, arch: &str) -> Result<CaskSha256> {
 
 /// Extract a quoted value for `key:` in a `key: "value", key2: "value2"` list.
 fn symbol_value(line: &str, key: &str) -> Option<String> {
-    let needle = format!("{}:", key);
-    let mut rest = line;
-    while let Some(pos) = rest.find(&needle) {
-        // Ensure a word boundary before the key (e.g. don't match "intel:"
-        // when searching for "tel:").
-        let before = rest[..pos].chars().next_back();
-        if before
-            .map(|c| c.is_alphanumeric() || c == '_')
-            .unwrap_or(false)
-        {
-            rest = &rest[pos + needle.len()..];
-            continue;
-        }
-        let after = rest[pos + needle.len()..].trim_start();
-        if let Some(stripped) = after.strip_prefix('"') {
-            if let Some(end) = stripped.find('"') {
-                return Some(stripped[..end].to_string());
-            }
-        }
-        rest = &rest[pos + needle.len()..];
-    }
-    None
+    quoted_after_key(line, key)
 }
 
 /// Extract the download URL, interpolating `#{version}`, `#{arch}`, `#{token}`
@@ -597,9 +577,9 @@ fn extract_depends_on(content: &str) -> CaskDependsOn {
             continue;
         }
         if trimmed.starts_with("depends_on formula") {
-            formula.extend(extract_quoted_list(trimmed));
+            formula.extend(quoted_list(trimmed));
         } else if trimmed.starts_with("depends_on cask") {
-            cask.extend(extract_quoted_list(trimmed));
+            cask.extend(quoted_list(trimmed));
         }
     }
     CaskDependsOn {
@@ -607,24 +587,6 @@ fn extract_depends_on(content: &str) -> CaskDependsOn {
         cask,
         macos: None,
     }
-}
-
-/// Extract all quoted strings after a colon, e.g. `formula: ["a", "b"]`.
-fn extract_quoted_list(line: &str) -> Vec<String> {
-    let after_colon = line.split_once(':').map(|(_, rest)| rest).unwrap_or(line);
-    let mut result = Vec::new();
-    let mut rest = after_colon;
-    while let Some(start) = rest.find('"') {
-        let after = &rest[start + 1..];
-        match after.find('"') {
-            Some(end) => {
-                result.push(after[..end].to_string());
-                rest = &after[end + 1..];
-            }
-            None => break,
-        }
-    }
-    result
 }
 
 /// Extract the `auto_updates` flag.
@@ -823,12 +785,9 @@ b = "#{a}"
     }
 
     #[test]
-    fn test_extract_quoted_list() {
-        assert_eq!(
-            extract_quoted_list(r#"formula: ["a", "b"]"#),
-            vec!["a", "b"]
-        );
-        assert_eq!(extract_quoted_list(r#"cask: "java""#), vec!["java"]);
+    fn test_quoted_list() {
+        assert_eq!(quoted_list(r#"formula: ["a", "b"]"#), vec!["a", "b"]);
+        assert_eq!(quoted_list(r#"cask: "java""#), vec!["java"]);
     }
 
     #[test]

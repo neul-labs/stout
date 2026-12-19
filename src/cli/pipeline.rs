@@ -3,7 +3,7 @@
 use anyhow::{bail, Context, Result};
 use std::path::Path;
 use stout_fetch::BottleSpec;
-use stout_index::{Database, Formula};
+use stout_index::{Database, Formula, IndexSync};
 use stout_install::{
     write_receipt, BuildConfig, BuildResult, HeadBuildConfig, HeadBuildResult, HeadBuilder,
     InstallReceipt, RuntimeDependency, SourceBuilder,
@@ -37,6 +37,24 @@ pub fn runtime_dependencies(db: &Database, formula: &Formula) -> Vec<RuntimeDepe
                 })
         })
         .collect()
+}
+
+/// Fetch a formula and authenticate its JSON against the hash recorded in the
+/// signed index database.
+///
+/// The hash pins the formula document to the same index snapshot that supplied
+/// the version and bottle metadata, so a mirror cannot serve a different
+/// document than the one the index signed. Formulas without a recorded hash
+/// (for example tap formulas) are fetched without that check.
+pub async fn fetch_indexed_formula(db: &Database, sync: &IndexSync, name: &str) -> Result<Formula> {
+    let expected_hash = db
+        .get_formula(name)
+        .ok()
+        .flatten()
+        .and_then(|info| info.json_hash);
+    sync.fetch_formula_cached(name, expected_hash.as_deref())
+        .await
+        .with_context(|| format!("Failed to fetch formula {}", name))
 }
 
 /// Build a [`BottleSpec`] for `platform`, if the formula has a bottle for it.

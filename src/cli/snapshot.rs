@@ -8,26 +8,6 @@ use stout_bundle::{Snapshot, SnapshotManager};
 use stout_cask::InstalledCasks;
 use stout_state::{InstalledPackages, Paths};
 
-/// Build CLI args to route an install through the real install path.
-fn install_args(packages: Vec<String>, cask: bool, force: bool) -> crate::cli::install::Args {
-    crate::cli::install::Args {
-        formulas: packages,
-        ignore_dependencies: false,
-        dry_run: false,
-        build_from_source: false,
-        head: false,
-        keep_bottles: false,
-        jobs: None,
-        cc: None,
-        cxx: None,
-        force,
-        cask,
-        formula: !cask,
-        no_verify: false,
-        appdir: None,
-    }
-}
-
 #[derive(ClapArgs)]
 pub struct Args {
     #[command(subcommand)]
@@ -359,12 +339,22 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
 
     if !formulas_to_restore.is_empty() {
         println!("\n{}...", style("Installing formulas").cyan());
-        crate::cli::install::run(install_args(formulas_to_restore, false, args.force)).await?;
+        crate::cli::install::run(crate::cli::install::Args::batch(
+            formulas_to_restore,
+            false,
+            args.force,
+        ))
+        .await?;
     }
 
     if !casks_to_restore.is_empty() {
         println!("\n{}...", style("Installing casks").cyan());
-        crate::cli::install::run(install_args(casks_to_restore, true, args.force)).await?;
+        crate::cli::install::run(crate::cli::install::Args::batch(
+            casks_to_restore,
+            true,
+            args.force,
+        ))
+        .await?;
     }
 
     println!(

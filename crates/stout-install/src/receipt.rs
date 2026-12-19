@@ -95,8 +95,8 @@ pub fn write_receipt(install_path: impl AsRef<Path>, receipt: &InstallReceipt) -
     Ok(())
 }
 
-/// Read an existing INSTALL_RECEIPT.json
-#[allow(dead_code)]
+/// Read an existing INSTALL_RECEIPT.json (used in tests).
+#[cfg(test)]
 pub fn read_receipt(install_path: impl AsRef<Path>) -> Result<InstallReceipt> {
     let path = install_path.as_ref().join("INSTALL_RECEIPT.json");
     let json = std::fs::read_to_string(&path)?;

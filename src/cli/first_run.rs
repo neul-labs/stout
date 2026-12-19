@@ -9,7 +9,7 @@ use stout_cask::InstalledCasks;
 use stout_install::cask_scan::scan_caskroom;
 use stout_install::cellar::scan_cellar;
 use stout_install::relocate_bottle;
-use stout_state::{InstalledPackages, Paths};
+use stout_state::{now_rfc3339, InstalledPackages, Paths};
 
 use crate::cli::import::import_cellar_package;
 
@@ -112,7 +112,7 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
     if !untracked_casks.is_empty() {
         let mut cask_state = InstalledCasks::load(paths)?;
         for cask in &untracked_casks {
-            let timestamp = crate::cli::import::timestamp_now_iso();
+            let timestamp = now_rfc3339();
             let imported_cask = stout_cask::InstalledCask {
                 version: cask
                     .version

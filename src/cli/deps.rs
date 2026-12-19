@@ -99,11 +99,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     // Fetch full formula data
-    let sync = IndexSync::with_security_policy(
-        Some(&config.index.base_url),
-        &paths.stout_dir,
-        config.security.to_security_policy(),
-    )?;
+    let sync = super::index_sync(&config, &paths)?;
     let formula = sync
         .fetch_formula_cached(&args.formula, None)
         .await

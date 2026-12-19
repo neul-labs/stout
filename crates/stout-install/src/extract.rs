@@ -10,26 +10,17 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use stout_util::{tool_command, trusted_tool_path};
 use tar::{Archive, EntryType};
 use tracing::{debug, info, warn};
+
+pub use stout_state::is_safe_component;
 
 /// Maximum total decompressed size of a bottle archive. Bounds gzip bombs so a
 /// malicious (or corrupt) bottle cannot fill the disk.
 const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Maximum number of entries accepted from a bottle archive.
 const MAX_ARCHIVE_ENTRIES: usize = 100_000;
-
-/// Returns true if `s` is safe to use as a single path component beneath a
-/// trusted root: non-empty, not `.`/`..`, no path separators, no NUL.
-pub fn is_safe_component(s: &str) -> bool {
-    !s.is_empty()
-        && s != "."
-        && s != ".."
-        && !s.contains('/')
-        && !s.contains('\\')
-        && !s.contains('\0')
-        && !Path::new(s).is_absolute()
-}
 
 /// Reject archive entry paths that are absolute or contain `..`/prefix
 /// components. Only normal components (plus `.`) are allowed.
@@ -453,6 +444,15 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
                 create_dir_all_force(&dest)?;
             }
             EntryType::Symlink => {
+                // The keg root itself must be a real directory. If it is a
+                // symlink, every later containment check resolves through it
+                // and the attacker-chosen target becomes the trusted root,
+                // letting the bottle overwrite other installed kegs.
+                if install_rel.as_deref() == Some(rel.as_path()) {
+                    return Err(Error::InvalidBottle(
+                        "bottle keg root must not be a symlink".to_string(),
+                    ));
+                }
                 let link_target = entry.link_name()?.unwrap_or_default().into_owned();
                 validate_symlink_target(&symlink_root, &dest, &link_target)?;
                 if let Some(parent) = dest.parent() {
@@ -554,6 +554,18 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
         Error::InvalidBottle("Could not determine install path from bottle".to_string())
     })?;
 
+    // Belt and braces: whatever the archive did, the keg root we are about to
+    // commit must be a real directory inside the Cellar, never a symlink.
+    match install_path.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
+        _ => {
+            return Err(Error::InvalidBottle(format!(
+                "bottle did not produce a real keg directory at {}",
+                install_path.display()
+            )))
+        }
+    }
+
     // Extraction succeeded: keep the new keg and discard the old one.
     rollback.committed = true;
     if let Some(backup) = rollback.backup.take() {
@@ -606,63 +618,6 @@ fn is_macho_binary(path: &Path) -> bool {
     }
     false
 }
-/// Resolve an external relocation tool to an absolute path.
-///
-/// Trusted system directories are searched first. `PATH` is only consulted as a
-/// fallback and entries that look like they belong to a stout prefix / Cellar
-/// are skipped, so an installed package cannot shadow a tool (for example by
-/// dropping a fake `patchelf` into `<prefix>/bin`, which is commonly on `PATH`).
-fn trusted_tool_path(name: &str) -> Option<PathBuf> {
-    // Never include a package prefix/bin directory here: packages install
-    // into it, so a malicious bottle could shadow `install_name_tool`,
-    // `codesign`, etc. and get itself executed during a later install.
-    const TRUSTED_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
-    for dir in TRUSTED_DIRS {
-        let candidate = Path::new(dir).join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        if is_untrusted_prefix_dir(&dir) {
-            continue;
-        }
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-/// Whether a `PATH` directory looks like a stout prefix/Cellar location, where a
-/// malicious package could plant a tool shadowing a system binary.
-fn is_untrusted_prefix_dir(dir: &Path) -> bool {
-    if let Some(prefix) = std::env::var_os("STOUT_PREFIX") {
-        let prefix = Path::new(&prefix);
-        if !prefix.as_os_str().is_empty() && dir.starts_with(prefix) {
-            return true;
-        }
-    }
-    let s = dir.to_string_lossy();
-    s.contains("/Cellar/")
-        || s.ends_with("/Cellar")
-        || s.contains("/.stout/")
-        || s.contains("/stout/bin")
-}
-
-/// Build a `Command` for an external tool, preferring a trusted absolute path.
-fn tool_command(name: &str) -> std::process::Command {
-    match trusted_tool_path(name) {
-        Some(path) => std::process::Command::new(path),
-        // Fall back to an absolute system path rather than a bare name, which
-        // would re-introduce an untrusted `PATH` lookup.
-        None => std::process::Command::new(Path::new("/usr/bin").join(name)),
-    }
-}
-
 /// Relocate ELF binary using patchelf
 fn relocate_elf_binary(path: &Path, prefix: &str) -> Result<bool> {
     // Resolve patchelf from trusted locations only; refuse to fall back to a
@@ -1665,19 +1620,6 @@ pub(crate) fn create_dir_all_force(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tool_resolution_tests {
     use super::*;
-
-    #[test]
-    fn refuses_path_entries_inside_a_stout_prefix() {
-        assert!(is_untrusted_prefix_dir(Path::new(
-            "/opt/homebrew/Cellar/jq/1.7/bin"
-        )));
-        assert!(is_untrusted_prefix_dir(Path::new(
-            "/home/u/.stout/prefix/bin"
-        )));
-        assert!(is_untrusted_prefix_dir(Path::new("/x/stout/bin")));
-        assert!(!is_untrusted_prefix_dir(Path::new("/usr/bin")));
-        assert!(!is_untrusted_prefix_dir(Path::new("/opt/homebrew/bin")));
-    }
 
     #[test]
     fn trusted_tool_returns_absolute_path_when_found() {
