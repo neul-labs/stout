@@ -8,6 +8,26 @@ use stout_bundle::{Snapshot, SnapshotManager};
 use stout_cask::InstalledCasks;
 use stout_state::{InstalledPackages, Paths};
 
+/// Build CLI args to route an install through the real install path.
+fn install_args(packages: Vec<String>, cask: bool, force: bool) -> crate::cli::install::Args {
+    crate::cli::install::Args {
+        formulas: packages,
+        ignore_dependencies: false,
+        dry_run: false,
+        build_from_source: false,
+        head: false,
+        keep_bottles: false,
+        jobs: None,
+        cc: None,
+        cxx: None,
+        force,
+        cask,
+        formula: !cask,
+        no_verify: false,
+        appdir: None,
+    }
+}
+
 #[derive(ClapArgs)]
 pub struct Args {
     #[command(subcommand)]
@@ -291,23 +311,23 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
     let state_path = paths.stout_dir.join("casks.json");
     let installed_casks = InstalledCasks::load(&state_path)?;
 
-    // Find missing formulas
-    let mut missing_formulas = Vec::new();
+    // With --force, reinstall everything in the snapshot. Otherwise only the
+    // packages that are missing.
+    let mut formulas_to_restore: Vec<String> = Vec::new();
     for f in &snapshot.formulas {
-        if !installed.is_installed(&f.name) {
-            missing_formulas.push(&f.name);
+        if args.force || !installed.is_installed(&f.name) {
+            formulas_to_restore.push(f.name.clone());
         }
     }
 
-    // Find missing casks
-    let mut missing_casks = Vec::new();
+    let mut casks_to_restore: Vec<String> = Vec::new();
     for c in &snapshot.casks {
-        if !installed_casks.is_installed(&c.token) {
-            missing_casks.push(&c.token);
+        if args.force || !installed_casks.is_installed(&c.token) {
+            casks_to_restore.push(c.token.clone());
         }
     }
 
-    if missing_formulas.is_empty() && missing_casks.is_empty() {
+    if formulas_to_restore.is_empty() && casks_to_restore.is_empty() {
         println!(
             "{} All packages in snapshot are already installed.",
             style("✓").green()
@@ -316,16 +336,16 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
     }
 
     // Show what would be installed
-    if !missing_formulas.is_empty() {
+    if !formulas_to_restore.is_empty() {
         println!("\n{}:", style("Formulas to install").bold());
-        for name in &missing_formulas {
+        for name in &formulas_to_restore {
             println!("  {} {}", style("+").green(), name);
         }
     }
 
-    if !missing_casks.is_empty() {
+    if !casks_to_restore.is_empty() {
         println!("\n{}:", style("Casks to install").bold());
-        for token in &missing_casks {
+        for token in &casks_to_restore {
             println!("  {} {}", style("+").green(), token);
         }
     }
@@ -335,14 +355,26 @@ async fn run_restore(args: RestoreArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Actually restore
+    // Actually restore by routing through the real install path.
+    let restored_formulas = formulas_to_restore.len();
+    let restored_casks = casks_to_restore.len();
+
+    if !formulas_to_restore.is_empty() {
+        println!("\n{}...", style("Installing formulas").cyan());
+        crate::cli::install::run(install_args(formulas_to_restore, false, args.force)).await?;
+    }
+
+    if !casks_to_restore.is_empty() {
+        println!("\n{}...", style("Installing casks").cyan());
+        crate::cli::install::run(install_args(casks_to_restore, true, args.force)).await?;
+    }
+
     println!(
-        "\n{}",
-        style("To restore, run the install commands above.").dim()
-    );
-    println!(
-        "{}",
-        style("Full restore automation coming in a future update.").dim()
+        "\n{} Restored snapshot '{}' ({} formulas, {} casks)",
+        style("✓").green().bold(),
+        args.name,
+        restored_formulas,
+        restored_casks
     );
 
     Ok(())

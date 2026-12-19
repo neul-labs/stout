@@ -42,6 +42,11 @@ struct EntryOutput {
 }
 
 pub async fn run(args: Args) -> Result<()> {
+    // Pure informational output: nothing to print under `--quiet`.
+    if !args.json && crate::output::is_quiet() {
+        return Ok(());
+    }
+
     let paths = Paths::default();
     let history = PackageHistory::load(&paths)?;
 
@@ -183,7 +188,7 @@ fn print_entry(_name: &str, entry: &stout_state::HistoryEntry) {
     let from_str = if let Some(from) = &entry.from_version {
         let from_rev = entry.from_revision.unwrap_or(0);
         if from_rev > 0 {
-            format!(" (from {}_{}", from, from_rev)
+            format!(" (from {}_{})", from, from_rev)
         } else {
             format!(" (from {})", from)
         }

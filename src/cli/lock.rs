@@ -1,10 +1,31 @@
 //! Lock command for managing lockfiles
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use std::path::PathBuf;
-use stout_state::{InstalledPackages, LockedPackage, Lockfile, Paths};
+use stout_index::{Database, IndexSync};
+use stout_state::{Config, InstalledPackages, LockedPackage, Lockfile, Paths};
+
+/// Build CLI args to route an install through the real install path.
+fn install_args(packages: Vec<String>) -> crate::cli::install::Args {
+    crate::cli::install::Args {
+        formulas: packages,
+        ignore_dependencies: false,
+        dry_run: false,
+        build_from_source: false,
+        head: false,
+        keep_bottles: false,
+        jobs: None,
+        cc: None,
+        cxx: None,
+        force: false,
+        cask: false,
+        formula: true,
+        no_verify: false,
+        appdir: None,
+    }
+}
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -47,7 +68,18 @@ pub async fn run(args: Args) -> Result<()> {
 
 async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
     let paths = Paths::default();
+    paths.ensure_dirs()?;
     let installed = InstalledPackages::load(&paths)?;
+
+    let config = Config::load(&paths)?;
+    let db = Database::open(paths.index_db())
+        .context("Failed to open index. Run 'stout update' first.")?;
+    let sync = IndexSync::with_security_policy(
+        Some(&config.index.base_url),
+        &paths.stout_dir,
+        config.security.to_security_policy(),
+    )?;
+    let platform = crate::cli::detect_platform();
 
     let mut lockfile = Lockfile::new();
 
@@ -58,17 +90,71 @@ async fn generate_lockfile(output: Option<PathBuf>) -> Result<()> {
             .get(name)
             .with_context(|| format!("package '{}' is in installed list but not found", name))?;
 
-        // Create a basic locked package entry
-        // In a full implementation, we'd look up bottle/source info
-        let locked = LockedPackage {
-            version: pkg.version.clone(),
-            revision: pkg.revision,
-            bottle_sha256: None,
-            bottle_url: None,
-            source_sha256: None,
-            source_url: None,
-            built_from_source: false,
-            dependencies: vec![],
+        // Prefer the index metadata (version/revision) so the recorded bottle
+        // URL and checksum line up with the recorded version.
+        let info = db.get_formula(name)?;
+        let version = info
+            .as_ref()
+            .map(|i| i.version.clone())
+            .unwrap_or_else(|| pkg.version.clone());
+        let revision = info.as_ref().map(|i| i.revision).unwrap_or(pkg.revision);
+
+        let locked = match sync.fetch_formula(name).await {
+            Ok(formula) => {
+                let dependencies = formula.dependencies.runtime.clone();
+
+                if let Some(bottle) = formula.bottle_for_platform(&platform) {
+                    LockedPackage::from_bottle(
+                        &version,
+                        revision,
+                        &bottle.url,
+                        &bottle.sha256,
+                        dependencies,
+                    )
+                } else if let Some(stable) = &formula.urls.stable {
+                    LockedPackage::from_source(
+                        &version,
+                        revision,
+                        &stable.url,
+                        stable.sha256.as_deref().unwrap_or(""),
+                        dependencies,
+                    )
+                } else {
+                    eprintln!(
+                        "  {} No bottle or source URL for '{}'; recording version only",
+                        style("!").yellow(),
+                        name
+                    );
+                    LockedPackage {
+                        version,
+                        revision,
+                        bottle_sha256: None,
+                        bottle_url: None,
+                        source_sha256: None,
+                        source_url: None,
+                        built_from_source: false,
+                        dependencies,
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "  {} Could not fetch formula data for '{}': {}",
+                    style("!").yellow(),
+                    name,
+                    e
+                );
+                LockedPackage {
+                    version,
+                    revision,
+                    bottle_sha256: None,
+                    bottle_url: None,
+                    source_sha256: None,
+                    source_url: None,
+                    built_from_source: false,
+                    dependencies: Vec::new(),
+                }
+            }
         };
 
         lockfile.add_package(name, locked);
@@ -129,13 +215,48 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
         );
     }
 
-    println!(
-        "\n{}\n",
-        style("Run 'stout install <packages>' with the locked versions").dim()
-    );
+    // Exact-version installation is not supported by the install path, which
+    // always resolves the latest index version. Only proceed when the locked
+    // version matches what is actually available; otherwise fail loudly rather
+    // than silently installing a different version.
+    let paths = Paths::default();
+    paths.ensure_dirs()?;
+    let db = Database::open(paths.index_db())
+        .context("Failed to open index. Run 'stout update' first.")?;
 
-    // In a full implementation, we would actually install the packages
-    // with the exact versions from the lockfile
+    let mut to_install: Vec<String> = Vec::new();
+    for (name, pkg) in &lockfile.packages {
+        match db.get_formula(name)? {
+            Some(info) if info.version == pkg.version => {
+                to_install.push(name.clone());
+            }
+            Some(info) => {
+                bail!(
+                    "Locked version {} of '{}' is not available in the index (current: {}). \
+                     Exact-version installation is not supported; run 'stout update' and \
+                     regenerate the lockfile, or install with the version you need.",
+                    pkg.version,
+                    name,
+                    info.version
+                );
+            }
+            None => {
+                bail!(
+                    "Locked formula '{}' was not found in the index. \
+                     Run 'stout update' and regenerate the lockfile.",
+                    name
+                );
+            }
+        }
+    }
+
+    if to_install.is_empty() {
+        println!("\n{}", style("Lockfile contains no packages.").yellow());
+        return Ok(());
+    }
+
+    println!("\n{}...", style("Installing locked packages").cyan());
+    crate::cli::install::run(install_args(to_install)).await?;
 
     Ok(())
 }
@@ -181,4 +302,44 @@ async fn show_lockfile(file: Option<PathBuf>) -> Result<()> {
 
     println!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lockfile_round_trips_bottle_url_sha_and_deps() {
+        let dir = std::env::temp_dir().join(format!("stout-lock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stout.lock");
+
+        let mut lockfile = Lockfile::new();
+        lockfile.add_package(
+            "jq",
+            LockedPackage::from_bottle(
+                "1.7.1",
+                0,
+                "https://example.com/jq-1.7.1.bottle.tar.gz",
+                "deadbeef",
+                vec!["oniguruma".to_string()],
+            ),
+        );
+        lockfile.save(&path).unwrap();
+
+        let loaded = Lockfile::load(&path).unwrap();
+        let pkg = loaded.get_package("jq").expect("jq should be locked");
+        assert_eq!(pkg.version, "1.7.1");
+        assert_eq!(
+            pkg.bottle_url.as_deref(),
+            Some("https://example.com/jq-1.7.1.bottle.tar.gz")
+        );
+        assert_eq!(pkg.bottle_sha256.as_deref(), Some("deadbeef"));
+        assert_eq!(pkg.dependencies, vec!["oniguruma".to_string()]);
+        assert!(!pkg.built_from_source);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock.lock"));
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

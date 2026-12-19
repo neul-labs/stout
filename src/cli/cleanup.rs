@@ -9,7 +9,10 @@ use console::style;
 use std::path::Path;
 use stout_cask::InstalledCasks;
 use stout_fetch::DownloadCache;
+use stout_install::cellar::scan_cellar_package;
 use stout_state::{InstalledPackages, Paths};
+
+use crate::cli::upgrade::version_string;
 
 /// Default cleanup age in days (same as Homebrew's HOMEBREW_CLEANUP_MAX_AGE_DAYS)
 const DEFAULT_CLEANUP_DAYS: u64 = 120;
@@ -425,8 +428,14 @@ fn clean_json_cache(paths: &Paths, dry_run: bool) -> Result<(u64, usize)> {
     Ok((total_size, count))
 }
 
-/// Scrub old versions from Cellar (keep only latest)
-/// If formulas is non-empty, only clean those specific packages
+/// Scrub old versions from Cellar (keep only the current/linked one).
+///
+/// Safety: an untracked package (no state entry) is only touched when the user
+/// named it explicitly, and the version to keep is unioned from the state file,
+/// the active `opt/<name>` link, and `scan_cellar`. If no keep version can be
+/// determined, nothing is removed. This prevents a missing state entry from
+/// causing every version of a package to be deleted.
+/// If formulas is non-empty, only clean those specific packages.
 fn scrub_old_versions(paths: &Paths, formulas: &[String], dry_run: bool) -> Result<(u64, usize)> {
     let installed = InstalledPackages::load(paths)?;
     let mut total_size = 0u64;
@@ -445,12 +454,36 @@ fn scrub_old_versions(paths: &Paths, formulas: &[String], dry_run: bool) -> Resu
         let pkg_name = entry.file_name().to_string_lossy().to_string();
 
         // If specific formulas requested, skip others
-        if !formulas.is_empty() && !formulas.contains(&pkg_name) {
+        let explicitly_named = formulas.iter().any(|f| f == &pkg_name);
+        if !formulas.is_empty() && !explicitly_named {
             continue;
         }
 
-        // Get the current installed version
-        let current_version = installed.get(&pkg_name).map(|p| p.version.clone());
+        // Never guess for an untracked package: with no state entry the current
+        // version is unknown, and deleting "everything that isn't current" would
+        // wipe the whole package. Only proceed when stout tracks it, or when the
+        // user explicitly named it.
+        if installed.get(&pkg_name).is_none() && !explicitly_named {
+            continue;
+        }
+
+        // Union every source of truth so a state/Cellar string mismatch can
+        // never cause the active (linked) keg to be removed.
+        let mut keep: Vec<String> = Vec::new();
+        if let Some(pkg) = installed.get(&pkg_name) {
+            keep.push(version_string(&pkg.version, pkg.revision));
+        }
+        if let Some(linked) = linked_version(paths, &pkg_name) {
+            keep.push(linked);
+        }
+        if let Ok(Some(scanned)) = scan_cellar_package(&paths.cellar, &pkg_name) {
+            keep.push(scanned.version);
+        }
+
+        // Current version unknown -> delete nothing for this package.
+        if keep.is_empty() {
+            continue;
+        }
 
         // List all versions in cellar
         let pkg_dir = entry.path();
@@ -462,8 +495,8 @@ fn scrub_old_versions(paths: &Paths, formulas: &[String], dry_run: bool) -> Resu
 
             let version = version_entry.file_name().to_string_lossy().to_string();
 
-            // Skip current version
-            if current_version.as_ref() == Some(&version) {
+            // Skip current / linked / latest versions
+            if keep.iter().any(|k| k == &version) {
                 continue;
             }
 
@@ -494,11 +527,20 @@ fn scrub_old_versions(paths: &Paths, formulas: &[String], dry_run: bool) -> Resu
 
         // Remove package directory if empty (no versions left)
         if !dry_run && pkg_dir.read_dir()?.next().is_none() {
-            std::fs::remove_dir(&pkg_dir)?;
+            let _ = std::fs::remove_dir(&pkg_dir);
         }
     }
 
     Ok((total_size, count))
+}
+
+/// Resolve the version directory that the active `opt/<name>` link points to.
+fn linked_version(paths: &Paths, name: &str) -> Option<String> {
+    let opt_link = paths.prefix.join("opt").join(name);
+    let target = std::fs::read_link(&opt_link).ok()?;
+    target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
 }
 
 /// Prune only symlinks and directories from prefix
@@ -634,5 +676,138 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.2} KB", bytes as f64 / KB as f64)
     } else {
         format!("{} bytes", bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A temp prefix + state dir, removed on drop.
+    struct TempPaths {
+        dir: std::path::PathBuf,
+        paths: Paths,
+    }
+
+    impl Drop for TempPaths {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn temp_paths(tag: &str) -> TempPaths {
+        let dir = std::env::temp_dir().join(format!(
+            "stout-cleanup-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prefix = dir.join("prefix");
+        let stout = dir.join("stout");
+        std::fs::create_dir_all(prefix.join("Cellar")).unwrap();
+        std::fs::create_dir_all(&stout).unwrap();
+        TempPaths {
+            dir,
+            paths: Paths::new(stout, prefix),
+        }
+    }
+
+    /// CRITICAL regression: with no state entry the previous code deleted every
+    /// version directory of the package. Cleanup must leave it untouched.
+    #[test]
+    fn cleanup_skips_untracked_cellar_packages() {
+        let tp = temp_paths("untracked");
+        let paths = &tp.paths;
+        let pkg = paths.cellar.join("foo");
+        std::fs::create_dir_all(pkg.join("1.0")).unwrap();
+        std::fs::create_dir_all(pkg.join("2.0")).unwrap();
+
+        let (freed, count) = scrub_old_versions(paths, &[], false).unwrap();
+
+        assert_eq!(count, 0);
+        assert_eq!(freed, 0);
+        assert!(pkg.join("1.0").exists());
+        assert!(pkg.join("2.0").exists());
+    }
+
+    #[test]
+    fn cleanup_removes_old_versions_when_tracked() {
+        let tp = temp_paths("tracked");
+        let paths = &tp.paths;
+        let pkg = paths.cellar.join("foo");
+        std::fs::create_dir_all(pkg.join("1.0")).unwrap();
+        std::fs::create_dir_all(pkg.join("2.0")).unwrap();
+
+        let mut installed = InstalledPackages::default();
+        installed.add("foo", "2.0", 0, true);
+        installed.save(paths).unwrap();
+
+        let (_freed, count) = scrub_old_versions(paths, &[], false).unwrap();
+
+        assert_eq!(count, 1);
+        assert!(!pkg.join("1.0").exists());
+        assert!(pkg.join("2.0").exists());
+    }
+
+    /// Even when the state file and the on-disk Cellar disagree, the version the
+    /// active `opt` link resolves to must never be deleted.
+    #[test]
+    fn cleanup_keeps_linked_keg_on_state_mismatch() {
+        let tp = temp_paths("linked-mismatch");
+        let paths = &tp.paths;
+        let pkg = paths.cellar.join("foo");
+        std::fs::create_dir_all(pkg.join("1.0")).unwrap();
+        std::fs::create_dir_all(pkg.join("0.9")).unwrap();
+
+        std::fs::create_dir_all(paths.prefix.join("opt")).unwrap();
+        std::os::unix::fs::symlink("../Cellar/foo/0.9", paths.prefix.join("opt").join("foo"))
+            .unwrap();
+
+        let mut installed = InstalledPackages::default();
+        installed.add("foo", "1.0", 0, true);
+        installed.save(paths).unwrap();
+
+        let (_freed, count) = scrub_old_versions(paths, &[], false).unwrap();
+
+        assert_eq!(count, 0);
+        assert!(pkg.join("1.0").exists());
+        assert!(pkg.join("0.9").exists());
+    }
+
+    /// An untracked package the user named explicitly may be cleaned, keeping
+    /// the Cellar's latest version.
+    #[test]
+    fn cleanup_named_untracked_package_keeps_latest() {
+        let tp = temp_paths("named");
+        let paths = &tp.paths;
+        let pkg = paths.cellar.join("foo");
+        std::fs::create_dir_all(pkg.join("1.0")).unwrap();
+        std::fs::create_dir_all(pkg.join("2.0")).unwrap();
+
+        let (_freed, count) = scrub_old_versions(paths, &["foo".to_string()], false).unwrap();
+
+        assert_eq!(count, 1);
+        assert!(!pkg.join("1.0").exists());
+        assert!(pkg.join("2.0").exists());
+    }
+
+    /// Dry-run must report what would be removed without deleting anything.
+    #[test]
+    fn cleanup_dry_run_reports_without_deleting() {
+        let tp = temp_paths("dry-run");
+        let paths = &tp.paths;
+        let pkg = paths.cellar.join("foo");
+        std::fs::create_dir_all(pkg.join("1.0")).unwrap();
+        std::fs::create_dir_all(pkg.join("2.0")).unwrap();
+
+        let mut installed = InstalledPackages::default();
+        installed.add("foo", "2.0", 0, true);
+        installed.save(paths).unwrap();
+
+        let (_freed, count) = scrub_old_versions(paths, &[], true).unwrap();
+
+        assert_eq!(count, 1);
+        assert!(pkg.join("1.0").exists());
+        assert!(pkg.join("2.0").exists());
     }
 }
