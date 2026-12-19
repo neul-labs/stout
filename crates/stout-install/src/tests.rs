@@ -534,6 +534,35 @@ fn test_extract_allows_internal_symlink() {
 }
 
 #[test]
+fn test_extract_allows_prefix_symlink() {
+    // Homebrew formulas such as `llvm` install "prefix symlinks": a keg symlink
+    // that leaves the Cellar but stays inside the Homebrew prefix, e.g.
+    // `etc/clang -> ../../../../etc/clang`. This must not be rejected.
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let bottle = tmp.path().join("prefix.tar.gz");
+
+    let link = raw_header(
+        b"llvm/1.0.0/etc/clang",
+        Some(b"../../../../etc/clang"),
+        tar::EntryType::Symlink,
+        0,
+    );
+
+    write_bottle(
+        &bottle,
+        &[file_header(b"llvm/1.0.0/bin/clang", b"x"), (link, b"")],
+    );
+
+    let install_path = extract_bottle(&bottle, &cellar).unwrap();
+    let link_path = install_path.join("etc/clang");
+    assert_eq!(
+        std::fs::read_link(&link_path).unwrap(),
+        Path::new("../../../../etc/clang")
+    );
+}
+
+#[test]
 fn test_extract_rejects_hardlink_escape() {
     let tmp = tempdir().unwrap();
     let cellar = tmp.path().join("Cellar");

@@ -66,24 +66,43 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Ensure a symlink target does not escape `cellar`.
+/// The directory a bottle symlink is allowed to resolve within.
+///
+/// Homebrew bottles legitimately contain symlinks that leave the Cellar but stay
+/// inside the Homebrew prefix — for example the `llvm` formula runs
+/// `(prefix/"etc").install_symlink etc/"clang"`, producing a keg symlink
+/// `etc/clang -> ../../../../etc/clang` that resolves to `<prefix>/etc/clang`.
+/// Homebrew itself accepts these "prefix symlinks", so a bottle must not be
+/// rejected just because the target is not under the Cellar.
+///
+/// The Cellar is always `<prefix>/Cellar`, so the prefix is its parent. Fall
+/// back to the Cellar when there is no usable parent (e.g. a relative path), so
+/// the check stays strict rather than silently widening.
+fn allowed_symlink_root(cellar: &Path) -> PathBuf {
+    match cellar.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => cellar.to_path_buf(),
+    }
+}
+
+/// Ensure a symlink target does not escape `allowed_root`.
 ///
 /// `dest` is the symlink's own path; relative targets are resolved against its
 /// parent directory exactly as the OS would at link-follow time.
-fn validate_symlink_target(cellar: &Path, dest: &Path, link_name: &Path) -> Result<()> {
+fn validate_symlink_target(allowed_root: &Path, dest: &Path, link_name: &Path) -> Result<()> {
     if link_name.as_os_str().is_empty() {
         return Err(Error::InvalidBottle("empty symlink target".to_string()));
     }
     let resolved = if link_name.is_absolute() {
         normalize_lexical(link_name)
     } else {
-        let parent = dest.parent().unwrap_or(cellar);
+        let parent = dest.parent().unwrap_or(allowed_root);
         normalize_lexical(&parent.join(link_name))
     };
-    let cellar_norm = normalize_lexical(cellar);
-    if !resolved.starts_with(&cellar_norm) {
+    let root_norm = normalize_lexical(allowed_root);
+    if !resolved.starts_with(&root_norm) {
         return Err(Error::InvalidBottle(format!(
-            "symlink target '{}' escapes cellar (resolves to {})",
+            "symlink target '{}' escapes the Homebrew prefix (resolves to {})",
             link_name.display(),
             resolved.display()
         )));
@@ -165,6 +184,9 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
     // Create cellar if it doesn't exist
     create_dir_all_force(cellar)?;
 
+    // Symlinks may point outside the Cellar but must stay within the prefix.
+    let symlink_root = allowed_symlink_root(cellar);
+
     let mut install_path: Option<PathBuf> = None;
     let mut hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut entry_count: usize = 0;
@@ -240,7 +262,7 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
             }
             EntryType::Symlink => {
                 let link_target = entry.link_name()?.unwrap_or_default().into_owned();
-                validate_symlink_target(cellar, &dest, &link_target)?;
+                validate_symlink_target(&symlink_root, &dest, &link_target)?;
                 if let Some(parent) = dest.parent() {
                     create_dir_all_force(parent)?;
                 }
