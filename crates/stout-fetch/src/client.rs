@@ -3,17 +3,38 @@
 use crate::cache::DownloadCache;
 use crate::error::{Error, Result};
 use crate::progress::ProgressReporter;
-use crate::verify::sha256_bytes;
 use futures::future::join_all;
+use futures::StreamExt;
 use reqwest::Client;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{RwLock, Semaphore};
+use tokio::time::{sleep, Duration};
 use tracing::{debug, info, warn};
 
 /// GitHub Container Registry API v2 URL prefix for Homebrew bottles
 const GHCR_V2_URL_PREFIX: &str = "https://ghcr.io/v2/";
+
+/// Hard cap on a single download to avoid unbounded memory/disk use.
+const MAX_DOWNLOAD_SIZE: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+/// Number of attempts (including the first) for transient network failures.
+const MAX_DOWNLOAD_ATTEMPTS: u32 = 3;
+
+/// Whether an error is worth retrying.
+fn is_transient_error(error: &Error) -> bool {
+    match error {
+        Error::Http(e) => e.is_timeout() || e.is_connect() || e.is_request() || e.is_body(),
+        Error::Io(_) => true,
+        Error::DownloadFailed(msg) => {
+            msg.contains("HTTP 5") || msg.contains("timed out") || msg.contains("connection")
+        }
+        _ => false,
+    }
+}
 
 /// Download client for bottles
 #[derive(Clone)]
@@ -131,12 +152,20 @@ impl DownloadClient {
         expected_sha256: &str,
         progress: Option<&ProgressReporter>,
     ) -> Result<PathBuf> {
+        // Revision is not part of the current public API; default to 0. A stale
+        // same-version bottle is still caught by checksum verification below.
+        let revision = 0u32;
+
         // Check cache first
-        if let Some(path) = self.cache.get_bottle(name, version, platform)? {
+        if let Some(path) = self.cache.get_bottle(name, version, platform, revision)? {
             // When no checksum is available (e.g. tap formulas without an
-            // indexed sha256), trust the cached file rather than refetching.
+            // indexed sha256) we cannot verify the cached file. Do not trust
+            // it silently — warn, then use it rather than refetching.
             if expected_sha256.is_empty() {
-                debug!("Using cached bottle for {} (no checksum to verify)", name);
+                warn!(
+                    "Using cached bottle for {} without checksum verification (no expected sha256)",
+                    name
+                );
                 return Ok(path);
             }
             // Verify cached file
@@ -145,9 +174,72 @@ impl DownloadClient {
                 return Ok(path);
             }
             // Cache corrupted, remove it
-            self.cache.remove_bottle(name, version, platform)?;
+            self.cache.remove_bottle(name, version, platform, revision)?;
         }
 
+        let mut last_error: Option<Error> = None;
+        for attempt in 1..=MAX_DOWNLOAD_ATTEMPTS {
+            if attempt > 1 {
+                // Exponential-ish backoff: 500ms, 1000ms, ...
+                let backoff = Duration::from_millis(500 * (1 << (attempt - 2)));
+                warn!(
+                    "Retrying download of {} (attempt {}/{}) after {}ms",
+                    name,
+                    attempt,
+                    MAX_DOWNLOAD_ATTEMPTS,
+                    backoff.as_millis()
+                );
+                sleep(backoff).await;
+            }
+
+            match self
+                .download_once(
+                    name,
+                    version,
+                    platform,
+                    revision,
+                    url,
+                    expected_sha256,
+                    progress,
+                )
+                .await
+            {
+                Ok(path) => {
+                    info!("Downloaded {}-{}", name, version);
+                    return Ok(path);
+                }
+                Err(e) => {
+                    if is_transient_error(&e) && attempt < MAX_DOWNLOAD_ATTEMPTS {
+                        warn!("Transient error downloading {}: {}", name, e);
+                        last_error = Some(e);
+                    } else {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            Error::DownloadFailed(format!("failed to download {} after retries", name))
+        }))
+    }
+
+    /// Perform a single download attempt, streaming to a temp file.
+    ///
+    /// The body is streamed in chunks (never buffered whole), the size is
+    /// capped, the SHA256 is computed incrementally, and the temp file is only
+    /// moved into the cache after checksum verification succeeds.
+    #[allow(clippy::too_many_arguments)]
+    async fn download_once(
+        &self,
+        name: &str,
+        version: &str,
+        platform: &str,
+        revision: u32,
+        url: &str,
+        expected_sha256: &str,
+        progress: Option<&ProgressReporter>,
+    ) -> Result<PathBuf> {
         // Download with authentication if needed
         debug!("Downloading {} from {}", name, url);
 
@@ -173,21 +265,49 @@ impl DownloadClient {
         }
 
         let total_size = response.content_length().unwrap_or(0);
+        if total_size > MAX_DOWNLOAD_SIZE {
+            return Err(Error::DownloadFailed(format!(
+                "{} is {} bytes, exceeding the {} byte download limit",
+                url, total_size, MAX_DOWNLOAD_SIZE
+            )));
+        }
+
         let pb = progress.map(|p| p.new_download(name, total_size));
 
-        // Stream to memory (bottles are typically small, 1-50MB)
-        let bytes = response.bytes().await?;
+        // Stream into a unique temp file in the cache directory.
+        let downloads_dir = self.cache.downloads_dir();
+        std::fs::create_dir_all(&downloads_dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&downloads_dir).map_err(Error::Io)?;
 
-        if let Some(ref pb) = pb {
-            pb.set_position(bytes.len() as u64);
+        let mut stream = response.bytes_stream();
+        let mut hasher = Sha256::new();
+        let mut downloaded: u64 = 0;
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            downloaded += chunk.len() as u64;
+            if downloaded > MAX_DOWNLOAD_SIZE {
+                return Err(Error::DownloadFailed(format!(
+                    "download of {} exceeded the {} byte limit",
+                    url, MAX_DOWNLOAD_SIZE
+                )));
+            }
+            hasher.update(&chunk);
+            tmp.write_all(&chunk).map_err(Error::Io)?;
+            if let Some(ref pb) = pb {
+                pb.set_position(downloaded);
+            }
         }
+
+        tmp.as_file().sync_all().map_err(Error::Io)?;
+
+        let actual_sha256 = hex::encode(hasher.finalize());
 
         // Verify checksum when one is available. Some sources (e.g. tap
         // formulas indexed without a sha256) provide an empty expected hash;
         // in that case we record the actual hash for traceability and accept
         // the download rather than failing with a meaningless "expected ,
         // got ..." error.
-        let actual_sha256 = sha256_bytes(&bytes);
         if expected_sha256.is_empty() {
             warn!(
                 "No checksum available for {} ({}); accepting download with sha256 {}",
@@ -201,14 +321,15 @@ impl DownloadClient {
             });
         }
 
-        // Cache the bottle
-        let path = self.cache.store_bottle(name, version, platform, &bytes)?;
+        // Atomically move the verified temp file into the cache.
+        let path = self
+            .cache
+            .commit_bottle(name, version, platform, revision, tmp)?;
 
         if let Some(pb) = pb {
             pb.finish();
         }
 
-        info!("Downloaded {}-{}", name, version);
         Ok(path)
     }
 
@@ -289,6 +410,7 @@ pub struct BottleSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verify::sha256_bytes;
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -308,13 +430,15 @@ mod tests {
         let data = b"test bottle content";
         let _hash = sha256_bytes(data);
         cache
-            .store_bottle("test", "1.0.0", "x86_64_linux", data)
+            .store_bottle("test", "1.0.0", "x86_64_linux", 0, data)
             .unwrap();
 
         let client = DownloadClient::new(cache, 4).unwrap();
 
         // Should find it in cache
-        assert!(client.cache().has_bottle("test", "1.0.0", "x86_64_linux"));
+        assert!(client
+            .cache()
+            .has_bottle("test", "1.0.0", "x86_64_linux", 0));
     }
 
     // ========================================================================

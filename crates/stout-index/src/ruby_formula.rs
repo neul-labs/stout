@@ -135,8 +135,11 @@ pub(crate) fn strip_block_bodies(content: &str) -> String {
             continue;
         }
 
-        result.push(bytes[i] as char);
-        i += 1;
+        // Copy the full UTF-8 character, not a single byte reinterpreted as
+        // Latin-1, so non-ASCII desc/homepage/license text survives.
+        let ch = content[i..].chars().next().unwrap_or('\u{fffd}');
+        result.push(ch);
+        i += ch.len_utf8();
     }
 
     result
@@ -480,8 +483,10 @@ fn remove_bottle_block(content: &str) -> String {
                 }
                 continue;
             }
-            result.push(bytes[i] as char);
-            i += 1;
+            // Copy the full UTF-8 character (see `strip_block_bodies`).
+            let ch = content[i..].chars().next().unwrap_or('\u{fffd}');
+            result.push(ch);
+            i += ch.len_utf8();
         } else {
             // Track depth inside bottle block
             let looking_at = &content[i..];
@@ -508,7 +513,10 @@ fn remove_bottle_block(content: &str) -> String {
                     continue;
                 }
             }
-            i += 1;
+            // Advance past a whole UTF-8 character so byte slicing stays on a
+            // char boundary.
+            let ch = content[i..].chars().next().unwrap_or('\u{fffd}');
+            i += ch.len_utf8();
         }
     }
 

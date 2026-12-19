@@ -327,12 +327,12 @@ fn test_install_plan_preserves_version() {
 }
 
 #[test]
-fn test_install_plan_missing_info_skipped() {
+fn test_install_plan_missing_info_errors() {
     let mut graph = DependencyGraph::new();
     graph.add_node("wget");
     graph.add_node("unknown");
 
-    let plan = InstallPlan::from_graph(
+    let result = InstallPlan::from_graph(
         &graph,
         &["wget", "unknown"],
         |name| {
@@ -343,12 +343,10 @@ fn test_install_plan_missing_info_skipped() {
             }
         },
         |_| false,
-    )
-    .unwrap();
+    );
 
-    // Only wget should be in steps
-    assert_eq!(plan.total_packages(), 1);
-    assert_eq!(plan.steps[0].name, "wget");
+    // Unresolvable packages must surface an error rather than being dropped.
+    assert!(matches!(result, Err(Error::UnresolvedDependency(ref n, _)) if n == "unknown"));
 }
 
 #[test]

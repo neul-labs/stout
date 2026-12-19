@@ -34,6 +34,7 @@ pub fn verify_sha256(path: impl AsRef<Path>, expected: &str) -> Result<()> {
 }
 
 /// Calculate SHA256 of bytes
+#[allow(dead_code)] // used by tests and external callers
 pub fn sha256_bytes(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);

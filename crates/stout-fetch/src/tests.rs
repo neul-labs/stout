@@ -23,10 +23,12 @@ fn test_cache_bottle_path() {
     let tmp = tempdir().unwrap();
     let cache = DownloadCache::new(tmp.path());
 
-    let path = cache.bottle_path("wget", "1.24.5", "x86_64_linux").unwrap();
+    let path = cache
+        .bottle_path("wget", "1.24.5", "x86_64_linux", 0)
+        .unwrap();
     assert!(path
         .to_string_lossy()
-        .contains("wget-1.24.5-x86_64_linux.tar.gz"));
+        .contains("wget-1.24.5-x86_64_linux.r0.tar.gz"));
     assert!(path.to_string_lossy().contains("downloads"));
 }
 
@@ -35,7 +37,7 @@ fn test_cache_has_bottle_empty() {
     let tmp = tempdir().unwrap();
     let cache = DownloadCache::new(tmp.path());
 
-    assert!(!cache.has_bottle("wget", "1.0.0", "x86_64_linux"));
+    assert!(!cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0));
 }
 
 #[test]
@@ -46,14 +48,16 @@ fn test_cache_store_and_get() {
     // Store a bottle
     let data = b"test bottle content";
     let path = cache
-        .store_bottle("wget", "1.0.0", "x86_64_linux", data)
+        .store_bottle("wget", "1.0.0", "x86_64_linux", 0, data)
         .unwrap();
 
     assert!(path.exists());
-    assert!(cache.has_bottle("wget", "1.0.0", "x86_64_linux"));
+    assert!(cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0));
 
     // Get it back
-    let got = cache.get_bottle("wget", "1.0.0", "x86_64_linux").unwrap();
+    let got = cache
+        .get_bottle("wget", "1.0.0", "x86_64_linux", 0)
+        .unwrap();
     assert!(got.is_some());
     assert_eq!(got.unwrap(), path);
 
@@ -68,7 +72,7 @@ fn test_cache_get_missing() {
     let cache = DownloadCache::new(tmp.path());
 
     let got = cache
-        .get_bottle("nonexistent", "1.0.0", "x86_64_linux")
+        .get_bottle("nonexistent", "1.0.0", "x86_64_linux", 0)
         .unwrap();
     assert!(got.is_none());
 }
@@ -80,14 +84,14 @@ fn test_cache_remove_bottle() {
 
     // Store then remove
     cache
-        .store_bottle("wget", "1.0.0", "x86_64_linux", b"test")
+        .store_bottle("wget", "1.0.0", "x86_64_linux", 0, b"test")
         .unwrap();
-    assert!(cache.has_bottle("wget", "1.0.0", "x86_64_linux"));
+    assert!(cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0));
 
     cache
-        .remove_bottle("wget", "1.0.0", "x86_64_linux")
+        .remove_bottle("wget", "1.0.0", "x86_64_linux", 0)
         .unwrap();
-    assert!(!cache.has_bottle("wget", "1.0.0", "x86_64_linux"));
+    assert!(!cache.has_bottle("wget", "1.0.0", "x86_64_linux", 0));
 }
 
 #[test]
@@ -96,8 +100,74 @@ fn test_cache_remove_nonexistent() {
     let cache = DownloadCache::new(tmp.path());
 
     // Should not fail when removing non-existent bottle
-    let result = cache.remove_bottle("nonexistent", "1.0.0", "x86_64_linux");
+    let result = cache.remove_bottle("nonexistent", "1.0.0", "x86_64_linux", 0);
     assert!(result.is_ok());
+}
+
+#[test]
+fn test_cache_revision_separates_entries() {
+    let tmp = tempdir().unwrap();
+    let cache = DownloadCache::new(tmp.path());
+
+    let r0 = cache
+        .store_bottle("wget", "1.0.0", "linux", 0, b"rev0")
+        .unwrap();
+    let r1 = cache
+        .store_bottle("wget", "1.0.0", "linux", 1, b"rev1")
+        .unwrap();
+
+    // Same version but different revisions must not collide.
+    assert_ne!(r0, r1);
+    assert!(r0.exists() && r1.exists());
+    assert_eq!(std::fs::read(&r0).unwrap(), b"rev0");
+    assert_eq!(std::fs::read(&r1).unwrap(), b"rev1");
+
+    // Removing one revision leaves the other intact.
+    cache.remove_bottle("wget", "1.0.0", "linux", 0).unwrap();
+    assert!(!r0.exists());
+    assert!(r1.exists());
+}
+
+#[test]
+fn test_cache_store_is_atomic() {
+    let tmp = tempdir().unwrap();
+    let cache = DownloadCache::new(tmp.path());
+
+    cache
+        .store_bottle("wget", "1.0.0", "linux", 0, b"first")
+        .unwrap();
+    // Overwrite atomically; content must be fully replaced.
+    let path = cache
+        .store_bottle("wget", "1.0.0", "linux", 0, b"second-longer")
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"second-longer");
+
+    // No stray temp files should be left behind in the downloads dir.
+    let leftovers: Vec<_> = std::fs::read_dir(cache.downloads_dir())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {:?}", leftovers);
+}
+
+#[test]
+fn test_commit_bottle_moves_temp_into_place() {
+    let tmp = tempdir().unwrap();
+    let cache = DownloadCache::new(tmp.path());
+    std::fs::create_dir_all(cache.downloads_dir()).unwrap();
+
+    let mut tmpfile = tempfile::NamedTempFile::new_in(cache.downloads_dir()).unwrap();
+    use std::io::Write;
+    tmpfile.write_all(b"streamed").unwrap();
+
+    let path = cache
+        .commit_bottle("curl", "8.0.0", "linux", 3, tmpfile)
+        .unwrap();
+    assert!(path.exists());
+    assert_eq!(std::fs::read(&path).unwrap(), b"streamed");
+    assert!(path.to_string_lossy().contains(".r3.tar.gz"));
 }
 
 #[test]
@@ -117,8 +187,12 @@ fn test_cache_size_with_files() {
     let data1 = b"test content 1";
     let data2 = b"test content 2 longer";
 
-    cache.store_bottle("pkg1", "1.0.0", "linux", data1).unwrap();
-    cache.store_bottle("pkg2", "1.0.0", "linux", data2).unwrap();
+    cache
+        .store_bottle("pkg1", "1.0.0", "linux", 0, data1)
+        .unwrap();
+    cache
+        .store_bottle("pkg2", "1.0.0", "linux", 0, data2)
+        .unwrap();
 
     let size = cache.cache_size().unwrap();
     assert_eq!(size, (data1.len() + data2.len()) as u64);

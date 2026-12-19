@@ -1,6 +1,6 @@
 //! Installation plan generation
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::graph::DependencyGraph;
 use std::collections::HashSet;
 use stout_index::FormulaInfo;
@@ -61,12 +61,20 @@ impl InstallPlan {
                 plan.dependencies.insert(name.clone());
             }
 
-            if let Some(info) = get_info(&name) {
-                plan.steps.push(InstallStep {
+            match get_info(&name) {
+                Some(info) => plan.steps.push(InstallStep {
                     name: name.clone(),
                     version: info.version,
                     is_dependency: is_dep,
-                });
+                }),
+                None => {
+                    // Never silently drop a package: without formula info we
+                    // cannot produce a valid install step, so fail loudly.
+                    return Err(Error::UnresolvedDependency(
+                        name.clone(),
+                        "formula definition".to_string(),
+                    ));
+                }
             }
         }
 

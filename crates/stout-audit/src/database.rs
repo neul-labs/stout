@@ -5,8 +5,82 @@ use crate::report::{AuditReport, Finding, Severity};
 use crate::version::version_affected;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
+
+/// SQLite database file magic header.
+const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+
+/// Compute the hex-encoded SHA-256 of a byte slice.
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+/// Reject data that is not a SQLite database, so we fail with a clear error
+/// instead of handing corrupt bytes to rusqlite.
+fn verify_sqlite_bytes(data: &[u8]) -> Result<()> {
+    if data.len() < SQLITE_MAGIC.len() || &data[..SQLITE_MAGIC.len()] != SQLITE_MAGIC {
+        return Err(Error::CorruptDatabase);
+    }
+    Ok(())
+}
+
+/// Write `data` to `path` atomically (temp file in the same directory then
+/// rename) so a crash or interruption never leaves a half-written database.
+fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(data)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| Error::Io(e.error))?;
+    Ok(())
+}
+
+/// Download the published SHA-256 for a database URL, if available.
+///
+/// The DB publisher is expected to ship `<db>.sha256` (and/or the
+/// uncompressed `<db>.sha256`). Returns `None` when nothing is published.
+async fn fetch_expected_sha256(client: &reqwest::Client, db_url: &str) -> Option<String> {
+    let candidates = [
+        format!("{}.sha256", db_url),
+        db_url
+            .strip_suffix(".zst")
+            .map(|base| format!("{}.sha256", base))
+            .unwrap_or_default(),
+    ];
+
+    for url in candidates {
+        if url.is_empty() {
+            continue;
+        }
+        let resp = match client.get(&url).send().await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let text = match resp.text().await {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        // Accept both "<hash>" and "<hash>  <filename>" formats.
+        if let Some(token) = text.split_whitespace().next() {
+            let token = token.trim().to_ascii_lowercase();
+            if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
 
 /// Configuration for the vulnerability database
 #[derive(Debug, Clone)]
@@ -112,8 +186,9 @@ impl VulnDatabase {
         let compressed = std::fs::read(compressed_path)?;
         let decompressed = zstd::decode_all(compressed.as_slice())
             .map_err(|e| Error::Decompress(e.to_string()))?;
+        verify_sqlite_bytes(&decompressed)?;
 
-        std::fs::write(&db_path, decompressed)?;
+        atomic_write(&db_path, &decompressed)?;
 
         Self::open_path(&db_path, config)
     }
@@ -131,13 +206,40 @@ impl VulnDatabase {
         // Download compressed database
         let client = reqwest::Client::new();
         let response = client.get(&db_url).send().await?;
+        if !response.status().is_success() {
+            return Err(Error::Network(
+                response.error_for_status().unwrap_err(),
+            ));
+        }
         let compressed = response.bytes().await?;
+
+        // Verify integrity/authenticity against the published SHA-256 before
+        // using the data. If no checksum is published we cannot prove
+        // integrity, so we warn loudly but still allow the (TLS-protected)
+        // download for backwards compatibility.
+        match fetch_expected_sha256(&client, &db_url).await {
+            Some(expected) => {
+                let actual = sha256_hex(compressed.as_ref());
+                if actual != expected {
+                    return Err(Error::ChecksumMismatch { expected, actual });
+                }
+                debug!("Vulnerability database checksum verified: {}", actual);
+            }
+            None => {
+                warn!(
+                    "No published SHA-256 checksum for {} - database integrity cannot be verified",
+                    db_url
+                );
+            }
+        }
 
         // Decompress
         let decompressed =
             zstd::decode_all(compressed.as_ref()).map_err(|e| Error::Decompress(e.to_string()))?;
+        verify_sqlite_bytes(&decompressed)?;
 
-        std::fs::write(&db_path, decompressed)?;
+        // Write the database atomically so a crash never leaves a partial file.
+        atomic_write(&db_path, &decompressed)?;
 
         Self::open_path(&db_path, config)
     }
@@ -315,4 +417,45 @@ pub struct DatabaseStats {
     pub vulnerability_count: usize,
     pub affected_mapping_count: usize,
     pub formula_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_hex_matches_known_vector() {
+        // SHA-256 of the empty string.
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn verify_sqlite_rejects_non_sqlite() {
+        assert!(verify_sqlite_bytes(b"SQLite format 3\0rest").is_ok());
+        assert!(verify_sqlite_bytes(b"not a database").is_err());
+        assert!(verify_sqlite_bytes(b"short").is_err());
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_stays_in_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("vulnerabilities.db");
+
+        atomic_write(&target, b"SQLite format 3\0v1").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"SQLite format 3\0v1");
+
+        // Overwrite atomically and ensure no stray temp files remain.
+        atomic_write(&target, b"SQLite format 3\0v2").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"SQLite format 3\0v2");
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name() != "vulnerabilities.db")
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected temp files: {:?}", leftovers);
+    }
 }

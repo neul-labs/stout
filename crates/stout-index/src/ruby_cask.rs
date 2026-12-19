@@ -4,9 +4,9 @@
 //! Homebrew's Ruby DSL without fully evaluating it.
 
 use crate::cask::{Cask, CaskArtifact, CaskDependsOn, CaskSha256, UrlSpec};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::ruby_formula::{extract_quoted, find_matching_end, strip_block_bodies};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Parse a Homebrew Ruby cask file and extract key fields into a `Cask`.
 ///
@@ -48,7 +48,7 @@ pub fn parse_ruby_cask(content: &str, tap: &str, token: &str) -> Result<Cask> {
     let url = extract_cask_url(&eff, &version, &arch_value, token);
     let sha256 = extract_cask_sha256(&eff, current_arch);
 
-    let artifacts = extract_artifacts(&eff);
+    let artifacts = extract_artifacts(&eff)?;
     let depends_on = extract_depends_on(&eff);
 
     Ok(Cask {
@@ -155,13 +155,38 @@ fn is_statement_start(trimmed: &str) -> bool {
         "preflight",
         "postflight",
     ];
-    if trimmed.starts_with('#')
-        || trimmed.starts_with("end")
-        || trimmed.starts_with("cask ")
-    {
+    if trimmed.starts_with('#') || trimmed.starts_with("end") || trimmed.starts_with("cask ") {
+        return true;
+    }
+    // Local variable assignments (e.g. `install_dir = "..."`) begin their own
+    // statement so they aren't merged into the preceding declaration.
+    if looks_like_assignment(trimmed) {
         return true;
     }
     KEYWORDS.iter().any(|k| trimmed.starts_with(k))
+}
+
+/// Whether a line looks like `<identifier> = "value"` / `<identifier>='value'`.
+fn looks_like_assignment(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'=') {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+    }
+    matches!(bytes.get(i), Some(&b'"') | Some(&b'\''))
 }
 
 /// Join Ruby continuation lines (indented value continuations) so statements
@@ -295,7 +320,7 @@ fn extract_names(content: &str) -> Vec<String> {
 }
 
 /// Extract installable artifacts: `app`, `binary`, `pkg`, `artifact`, etc.
-fn extract_artifacts(content: &str) -> Vec<CaskArtifact> {
+fn extract_artifacts(content: &str) -> Result<Vec<CaskArtifact>> {
     let mut artifacts = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -336,7 +361,7 @@ fn extract_artifacts(content: &str) -> Vec<CaskArtifact> {
             }
         } else if trimmed.starts_with("artifact ") {
             if let Some(source) = extract_quoted(trimmed, "artifact") {
-                let target = extract_artifact_target(trimmed, content);
+                let target = extract_artifact_target(trimmed, content)?;
                 let stanza = target.map(|t| {
                     vec![serde_json::json!({"target": t})]
                 });
@@ -348,7 +373,7 @@ fn extract_artifacts(content: &str) -> Vec<CaskArtifact> {
             }
         } else if trimmed.starts_with("suite ") {
             if let Some(source) = extract_quoted(trimmed, "suite") {
-                let target = extract_artifact_target(trimmed, content);
+                let target = extract_artifact_target(trimmed, content)?;
                 let stanza = target.map(|t| vec![serde_json::json!({"target": t})]);
                 artifacts.push(CaskArtifact {
                     artifact_type: "suite".to_string(),
@@ -395,16 +420,16 @@ fn extract_artifacts(content: &str) -> Vec<CaskArtifact> {
             }
         }
     }
-    artifacts
+    Ok(artifacts)
 }
 
 /// Extract `target:` value from an artifact line. Handles quoted strings and
 /// simple variable references like `target: android_clt_dir` that are assigned
 /// elsewhere in the cask (e.g. `android_clt_dir = "#{HOMEBREW_PREFIX}/share/…"`).
-fn extract_artifact_target(line: &str, content: &str) -> Option<String> {
+fn extract_artifact_target(line: &str, content: &str) -> Result<Option<String>> {
     // Try quoted target first: target: "/path" or target: "#{HOMEBREW_PREFIX}/..."
     if let Some(quoted) = extract_quoted(line, "target") {
-        return Some(quoted);
+        return Ok(Some(quoted));
     }
     // Try variable reference: target: some_var
     if let Some(pos) = line.find("target:") {
@@ -417,82 +442,140 @@ fn extract_artifact_target(line: &str, content: &str) -> Option<String> {
             .trim()
             .trim_start_matches(':');
         if !var.is_empty() && !var.starts_with('"') && !var.starts_with('\'') {
-            if let Some(resolved) = resolve_cask_variable(content, var) {
-                return Some(resolved);
+            if let Some(resolved) = resolve_cask_variable(content, var)? {
+                return Ok(Some(resolved));
             }
         }
     }
-    None
+    Ok(None)
+}
+
+/// Maximum recursion depth when expanding cask variables. Untrusted cask files
+/// must not be able to trigger unbounded recursion.
+const MAX_CASK_VAR_DEPTH: usize = 32;
+
+/// Extract the quoted value from a `var = "value"` / `var = 'value'`
+/// assignment line.
+fn extract_assignment_value(line: &str, var: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix(var)?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &rest[quote.len_utf8()..];
+    let end = rest.find(quote)?;
+    Some(rest[..end].to_string())
 }
 
 /// Resolve a simple cask variable assignment like `var = "value"` or
-/// `var = "#{other}/suffix"`. Recursively resolves nested `#{var}` references.
-fn resolve_cask_variable(content: &str, var: &str) -> Option<String> {
-    for line in content.lines() {
-        let trimmed = line.trim();
-        // Look for `var = "…"` or `var = '…'`
-        let prefix = format!("{} =", var);
-        if trimmed.starts_with(&prefix) || trimmed.starts_with(&format!("{}=", var)) {
-            if let Some(q) = extract_quoted(trimmed, var) {
-                // Recursively expand #{var} references inside
-                let mut result = q;
-                for _ in 0..5 {
-                    let mut changed = false;
-                    for inner in ["HOMEBREW_PREFIX", "appdir", "staged_path"] {
-                        let placeholder = format!("#{{{}}}", inner);
-                        if result.contains(&placeholder) {
-                            let replacement = match inner {
-                                "HOMEBREW_PREFIX" => "$HOMEBREW_PREFIX",
-                                "appdir" => "/Applications",
-                                "staged_path" => "",
-                                _ => "",
-                            };
-                            result = result.replace(&placeholder, replacement);
-                            changed = true;
+/// `var = "#{other}/suffix"`. Recursively resolves nested `#{var}` references
+/// with cycle detection and a depth cap.
+fn resolve_cask_variable(content: &str, var: &str) -> Result<Option<String>> {
+    let mut visiting = HashSet::new();
+    resolve_cask_variable_inner(content, var, &mut visiting, 0)
+}
+
+fn resolve_cask_variable_inner(
+    content: &str,
+    var: &str,
+    visiting: &mut HashSet<String>,
+    depth: usize,
+) -> Result<Option<String>> {
+    if depth > MAX_CASK_VAR_DEPTH {
+        return Err(Error::InvalidInput(format!(
+            "cask variable '{}' expansion exceeded maximum depth of {}",
+            var, MAX_CASK_VAR_DEPTH
+        )));
+    }
+
+    // `visiting` holds the chain of variables currently being expanded. If we
+    // re-enter one, the cask contains a cyclic reference (e.g. a -> b -> a).
+    if !visiting.insert(var.to_string()) {
+        return Err(Error::InvalidInput(format!(
+            "cyclic cask variable reference detected involving '{}'",
+            var
+        )));
+    }
+
+    // Run the expansion inside a closure so `visiting` is always cleaned up on
+    // both success and early `?` returns.
+    let outcome = (|| -> Result<Option<String>> {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            // Look for `var = "…"` or `var = '…'`
+            let prefix = format!("{} =", var);
+            if trimmed.starts_with(&prefix) || trimmed.starts_with(&format!("{}=", var)) {
+                if let Some(q) = extract_assignment_value(trimmed, var) {
+                    // Recursively expand #{var} references inside
+                    let mut result = q;
+                    for _ in 0..5 {
+                        let mut changed = false;
+                        for inner in ["HOMEBREW_PREFIX", "appdir", "staged_path"] {
+                            let placeholder = format!("#{{{}}}", inner);
+                            if result.contains(&placeholder) {
+                                let replacement = match inner {
+                                    "HOMEBREW_PREFIX" => "$HOMEBREW_PREFIX",
+                                    "appdir" => "/Applications",
+                                    "staged_path" => "",
+                                    _ => "",
+                                };
+                                result = result.replace(&placeholder, replacement);
+                                changed = true;
+                            }
                         }
-                    }
-                    // Resolve #{other_var} where other_var is a cask-local variable
-                    let mut new_result = result.clone();
-                    for l in content.lines() {
-                        let t = l.trim();
-                        if t.contains("#{") && t.contains('}') {
-                            // Extract inner variable names
-                            let mut rest = t;
-                            while let Some(start) = rest.find("#{") {
-                                if let Some(end) = rest[start..].find('}') {
-                                    let inner_var = &rest[start + 2..start + end];
-                                    // Avoid self-reference and known prefixes
-                                    if inner_var != var
-                                        && !["HOMEBREW_PREFIX", "appdir", "staged_path"]
-                                            .contains(&inner_var)
-                                    {
-                                        if let Some(inner_val) = resolve_cask_variable(content, inner_var) {
-                                            let ph = format!("#{{{}}}", inner_var);
-                                            if new_result.contains(&ph) {
-                                                new_result = new_result.replace(&ph, &inner_val);
-                                                changed = true;
+                        // Resolve #{other_var} where other_var is a cask-local variable
+                        let mut new_result = result.clone();
+                        for l in content.lines() {
+                            let t = l.trim();
+                            if t.contains("#{") && t.contains('}') {
+                                // Extract inner variable names
+                                let mut rest = t;
+                                while let Some(start) = rest.find("#{") {
+                                    if let Some(end) = rest[start..].find('}') {
+                                        let inner_var = &rest[start + 2..start + end];
+                                        // Avoid self-reference and known prefixes
+                                        if inner_var != var
+                                            && !["HOMEBREW_PREFIX", "appdir", "staged_path"]
+                                                .contains(&inner_var)
+                                        {
+                                            if let Some(inner_val) = resolve_cask_variable_inner(
+                                                content,
+                                                inner_var,
+                                                visiting,
+                                                depth + 1,
+                                            )? {
+                                                let ph = format!("#{{{}}}", inner_var);
+                                                if new_result.contains(&ph) {
+                                                    new_result =
+                                                        new_result.replace(&ph, &inner_val);
+                                                    changed = true;
+                                                }
                                             }
                                         }
+                                        rest = &rest[start + end + 1..];
+                                    } else {
+                                        break;
                                     }
-                                    rest = &rest[start + end + 1..];
-                                } else {
-                                    break;
                                 }
                             }
                         }
+                        result = new_result;
+                        if !changed {
+                            break;
+                        }
                     }
-                    result = new_result;
-                    if !changed {
-                        break;
-                    }
+                    // Clean up double slashes that can appear after staged_path expansion
+                    result = result.replace("//", "/");
+                    return Ok(Some(result));
                 }
-                // Clean up double slashes that can appear after staged_path expansion
-                result = result.replace("//", "/");
-                return Some(result);
             }
         }
-    }
-    None
+        Ok(None)
+    })();
+
+    visiting.remove(var);
+    outcome
 }
 
 /// Extract `depends_on formula:` / `depends_on cask:` dependencies.

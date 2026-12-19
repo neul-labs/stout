@@ -1,6 +1,7 @@
 //! Download cache management
 
 use crate::error::{Error, Result};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use tracing::debug;
 
@@ -35,27 +36,47 @@ impl DownloadCache {
         &self.cache_dir
     }
 
-    /// Get the path for a cached bottle
-    pub fn bottle_path(&self, name: &str, version: &str, platform: &str) -> Result<PathBuf> {
+    /// Directory holding downloaded bottles.
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.cache_dir.join("downloads")
+    }
+
+    /// Get the path for a cached bottle.
+    ///
+    /// The key includes the formula `revision` so that a rebuilt bottle with
+    /// the same version but a different revision (different contents) does not
+    /// collide with a previously cached one.
+    pub fn bottle_path(
+        &self,
+        name: &str,
+        version: &str,
+        platform: &str,
+        revision: u32,
+    ) -> Result<PathBuf> {
         validate_name(name)?;
         validate_name(version)?;
         validate_name(platform)?;
 
         Ok(self
-            .cache_dir
-            .join("downloads")
-            .join(format!("{}-{}-{}.tar.gz", name, version, platform)))
+            .downloads_dir()
+            .join(format!("{}-{}-{}.r{}.tar.gz", name, version, platform, revision)))
     }
 
     /// Check if a bottle is cached
-    pub fn has_bottle(&self, name: &str, version: &str, platform: &str) -> bool {
-        self.bottle_path(name, version, platform)
+    pub fn has_bottle(&self, name: &str, version: &str, platform: &str, revision: u32) -> bool {
+        self.bottle_path(name, version, platform, revision)
             .is_ok_and(|p| p.exists())
     }
 
     /// Get a cached bottle path if it exists
-    pub fn get_bottle(&self, name: &str, version: &str, platform: &str) -> Result<Option<PathBuf>> {
-        let path = self.bottle_path(name, version, platform)?;
+    pub fn get_bottle(
+        &self,
+        name: &str,
+        version: &str,
+        platform: &str,
+        revision: u32,
+    ) -> Result<Option<PathBuf>> {
+        let path = self.bottle_path(name, version, platform, revision)?;
         if path.exists() {
             Ok(Some(path))
         } else {
@@ -63,29 +84,61 @@ impl DownloadCache {
         }
     }
 
-    /// Store a bottle in the cache
+    /// Store a bottle in the cache atomically.
+    ///
+    /// Data is written to a unique temp file in the cache directory and then
+    /// renamed into place, so readers never observe a partially written file
+    /// and concurrent writers cannot corrupt each other's output.
     pub fn store_bottle(
         &self,
         name: &str,
         version: &str,
         platform: &str,
+        revision: u32,
         data: &[u8],
     ) -> Result<PathBuf> {
-        let path = self.bottle_path(name, version, platform)?;
+        let path = self.bottle_path(name, version, platform, revision)?;
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        std::fs::write(&path, data)?;
-        debug!("Cached bottle at {}", path.display());
+        let mut tmp = tempfile::NamedTempFile::new_in(self.downloads_dir()).map_err(Error::Io)?;
+        tmp.write_all(data).map_err(Error::Io)?;
+        tmp.as_file().sync_all().map_err(Error::Io)?;
+        tmp.persist(&path).map_err(|e| Error::Io(e.error))?;
 
+        debug!("Cached bottle at {}", path.display());
+        Ok(path)
+    }
+
+    /// Atomically move an already-written temp file into the cache.
+    pub fn commit_bottle(
+        &self,
+        name: &str,
+        version: &str,
+        platform: &str,
+        revision: u32,
+        temp: tempfile::NamedTempFile,
+    ) -> Result<PathBuf> {
+        let path = self.bottle_path(name, version, platform, revision)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        temp.persist(&path).map_err(|e| Error::Io(e.error))?;
+        debug!("Cached bottle at {}", path.display());
         Ok(path)
     }
 
     /// Remove a bottle from the cache
-    pub fn remove_bottle(&self, name: &str, version: &str, platform: &str) -> Result<()> {
-        let path = self.bottle_path(name, version, platform)?;
+    pub fn remove_bottle(
+        &self,
+        name: &str,
+        version: &str,
+        platform: &str,
+        revision: u32,
+    ) -> Result<()> {
+        let path = self.bottle_path(name, version, platform, revision)?;
         if path.exists() {
             std::fs::remove_file(&path)?;
         }

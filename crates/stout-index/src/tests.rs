@@ -1,9 +1,30 @@
 //! Tests for stout-index
 
+use crate::cask::CaskInfo;
 use crate::db::Database;
+use crate::error::Error;
 use crate::formula::{DependencyType, FormulaInfo};
 use crate::query::Query;
+use crate::ruby_cask::parse_ruby_cask;
+use crate::ruby_formula::parse_ruby_formula;
 use tempfile::tempdir;
+
+/// Build a minimal [`FormulaInfo`] for tests.
+fn formula(name: &str, desc: Option<&str>) -> FormulaInfo {
+    FormulaInfo {
+        name: name.to_string(),
+        version: "1.0.0".to_string(),
+        revision: 0,
+        desc: desc.map(|d| d.to_string()),
+        homepage: None,
+        license: None,
+        tap: "homebrew/core".to_string(),
+        deprecated: false,
+        disabled: false,
+        has_bottle: true,
+        json_hash: None,
+    }
+}
 
 #[test]
 fn test_database_creation() {
@@ -112,7 +133,7 @@ fn test_database_search() {
     }
 
     // Search for JSON-related
-    let results = db.search("json*", 10).unwrap();
+    let results = db.search("json", 10).unwrap();
     assert!(results.len() >= 1);
     assert!(results
         .iter()
@@ -350,4 +371,161 @@ fn test_get_dependents() {
     // Test: no dependents
     let no_deps = db.get_dependents("nonexistent", &[]).unwrap();
     assert!(no_deps.is_empty());
+}
+
+#[test]
+fn test_fts_stays_in_sync_on_upsert() {
+    let mut db = Database::open_memory().unwrap();
+
+    // Fresh row.
+    {
+        let tx = db.transaction().unwrap();
+        tx.upsert_formula(&formula("foo", Some("original zebra term")))
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    // Upsert the same formula with a different description. A naive
+    // INSERT OR REPLACE deletes the conflicting row without firing the AFTER
+    // DELETE trigger (recursive_triggers is off by default), leaving stale
+    // tokens in the external-content FTS index. ON CONFLICT DO UPDATE fires
+    // the AFTER UPDATE trigger instead.
+    {
+        let tx = db.transaction().unwrap();
+        tx.upsert_formula(&formula("foo", Some("replacement marmot term")))
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    {
+        let query = Query::new(&db);
+        assert_eq!(query.search("zebra", 10).unwrap().len(), 0);
+        assert_eq!(query.search("marmot", 10).unwrap().len(), 1);
+    }
+
+    // Delete the row, then reuse the freed rowid for a different formula.
+    // Stale tokens left behind by REPLACE would match the new row here.
+    {
+        let tx = db.transaction().unwrap();
+        tx.clear_all().unwrap();
+        tx.upsert_formula(&formula("bar", Some("gamma delta")))
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let query = Query::new(&db);
+    assert_eq!(
+        query.search("zebra", 10).unwrap().len(),
+        0,
+        "stale 'zebra' token leaked into the FTS index"
+    );
+    assert_eq!(query.search("marmot", 10).unwrap().len(), 0);
+    assert_eq!(query.search("gamma", 10).unwrap().len(), 1);
+    assert_eq!(query.count().unwrap(), 1);
+}
+
+#[test]
+fn test_import_casks_imports_dependencies() {
+    let mut source = Database::open_memory().unwrap();
+    {
+        let tx = source.transaction().unwrap();
+        tx.upsert_cask(&CaskInfo {
+            token: "docker".to_string(),
+            name: Some("Docker".to_string()),
+            version: "1.0.0".to_string(),
+            desc: Some("Container platform".to_string()),
+            homepage: None,
+            tap: "homebrew/cask".to_string(),
+            deprecated: false,
+            disabled: false,
+            artifact_type: Some("app".to_string()),
+            json_hash: None,
+        })
+        .unwrap();
+        tx.insert_cask_dependency("docker", "docker-cli", "formula")
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let mut db = Database::open_memory().unwrap();
+    let imported = db.import_casks_from(&source).unwrap();
+    assert_eq!(imported, 1);
+
+    assert!(db.get_cask("docker").unwrap().is_some());
+    let dependents = db.get_cask_dependents("docker-cli").unwrap();
+    assert!(dependents.contains(&"docker".to_string()));
+}
+
+#[test]
+fn test_ruby_formula_preserves_non_ascii() {
+    let src = r#"
+class Cafe < Formula
+  desc "café — naïve ünïcode"
+  homepage "https://exämple.com/ü"
+  url "https://exämple.com/cafe-1.0.tar.gz"
+  version "1.0.0"
+  license "MIT"
+  def install
+    system "make"
+  end
+end
+"#;
+    let f = parse_ruby_formula(src, "user/tap", "cafe").unwrap();
+    assert_eq!(f.desc.as_deref(), Some("café — naïve ünïcode"));
+    assert_eq!(f.homepage.as_deref(), Some("https://exämple.com/ü"));
+    assert_eq!(f.license.as_deref(), Some("MIT"));
+}
+
+#[test]
+fn test_ruby_cask_preserves_non_ascii() {
+    let src = r##"
+cask "cafe" do
+  version "1.0.0"
+  sha256 "deadbeef"
+  url "https://exämple.com/café-#{version}.zip"
+  name "Café"
+  desc "café — naïve ünïcode"
+  homepage "https://exämple.com/ü"
+  app "Café.app"
+end
+"##;
+    let c = parse_ruby_cask(src, "user/tap", "cafe").unwrap();
+    assert_eq!(c.desc.as_deref(), Some("café — naïve ünïcode"));
+    assert_eq!(c.homepage.as_deref(), Some("https://exämple.com/ü"));
+}
+
+#[test]
+fn test_ruby_cask_rejects_cyclic_variable() {
+    let src = r##"
+cask "cycle" do
+  version "1.0.0"
+  sha256 "deadbeef"
+  url "https://example.com/cycle.zip"
+  name "Cycle"
+  homepage "https://example.com"
+  myvar = "#{other}"
+  other = "#{myvar}"
+  artifact "Cycle.app", target: myvar
+end
+"##;
+    let err = parse_ruby_cask(src, "user/tap", "cycle").unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)), "got {:?}", err);
+}
+
+#[test]
+fn test_ruby_cask_resolves_valid_variable() {
+    let src = r##"
+cask "ok" do
+  version "1.0.0"
+  sha256 "deadbeef"
+  url "https://example.com/ok.zip"
+  name "Ok"
+  homepage "https://example.com"
+  install_dir = "#{HOMEBREW_PREFIX}/share/ok"
+  artifact "Ok.app", target: install_dir
+end
+"##;
+    let c = parse_ruby_cask(src, "user/tap", "ok").unwrap();
+    let stanza = c.artifacts.iter().find_map(|a| a.stanza.as_ref()).unwrap();
+    assert_eq!(stanza[0]["target"], "$HOMEBREW_PREFIX/share/ok");
 }
