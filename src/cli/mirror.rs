@@ -85,8 +85,8 @@ pub enum MirrorCommand {
         #[arg(long, short, default_value = "8080")]
         port: u16,
 
-        /// Address to bind to
-        #[arg(long, default_value = "0.0.0.0")]
+        /// Address to bind to (defaults to loopback; opt in to wider exposure)
+        #[arg(long, default_value = "127.0.0.1")]
         bind: String,
 
         /// Enable access logging
@@ -252,15 +252,15 @@ async fn run_create(
 
     // Determine platforms
     let target_platforms = if all_platforms {
+        // Homebrew no longer ships macOS bottles for Intel (x86_64), so only
+        // Apple Silicon macOS tags plus Intel/ARM Linux tags are listed.
         vec![
+            "arm64_golden_gate".to_string(),
+            "arm64_tahoe".to_string(),
+            "arm64_sequoia".to_string(),
             "arm64_sonoma".to_string(),
-            "arm64_ventura".to_string(),
-            "arm64_monterey".to_string(),
-            "x86_64_sonoma".to_string(),
-            "x86_64_ventura".to_string(),
-            "x86_64_monterey".to_string(),
             "x86_64_linux".to_string(),
-            "aarch64_linux".to_string(),
+            "arm64_linux".to_string(),
         ]
     } else if platforms.is_empty() {
         vec![detect_platform()]
@@ -443,7 +443,7 @@ async fn run_update(
         bail!("Invalid mirror: missing manifest.json");
     }
 
-    let manifest = MirrorManifest::load(&manifest_path)?;
+    let mut manifest = MirrorManifest::load(&manifest_path)?;
 
     println!(
         "\n{} mirror at {}\n",
@@ -465,39 +465,29 @@ async fn run_update(
     }
 
     // Determine which packages to update
-    let packages_to_update: Vec<&String> = if packages.is_empty() {
-        manifest.formulas.packages.keys().collect()
+    let packages_to_update: Vec<String> = if packages.is_empty() {
+        manifest.formulas.packages.keys().cloned().collect()
     } else {
-        packages.iter().collect()
+        packages.clone()
     };
 
-    let mut updated = 0;
+    let mut changed: Vec<String> = Vec::new();
     let mut skipped = 0;
 
     for name in &packages_to_update {
-        if let Some(current_info) = manifest.formulas.packages.get(*name) {
-            // Get latest from index
-            let latest = db.get_formula(name)?;
-
-            match latest {
-                Some(latest_formula) => {
-                    if latest_formula.version != current_info.version
-                        || latest_formula.revision != current_info.revision
+        if let Some(current_info) = manifest.formulas.packages.get(name) {
+            match db.get_formula(name)? {
+                Some(latest) => {
+                    if latest.version != current_info.version
+                        || latest.revision != current_info.revision
                     {
                         println!(
                             "  {} {} -> {}",
                             style(name).white().bold(),
                             style(&current_info.version).red(),
-                            style(&latest_formula.version).green()
+                            style(&latest.version).green()
                         );
-
-                        if !dry_run {
-                            // TODO: Implement bottle download and manifest update
-                            // This requires integrating with stout-fetch for downloading
-                            // and updating the manifest.json with new checksums
-                            println!("    (update not yet implemented - run 'stout mirror create' to rebuild)");
-                        }
-                        updated += 1;
+                        changed.push(name.clone());
                     } else {
                         if verbose_output() {
                             println!("  {} is up to date", name);
@@ -515,35 +505,132 @@ async fn run_update(
                 }
             }
         } else if packages.is_empty() {
-            // Package not in manifest, skip
             continue;
         } else {
             bail!("Package {} not found in mirror", name);
         }
     }
 
-    println!();
     if dry_run {
+        println!();
         println!(
             "{} Would update {} packages, skip {}",
             style("DRY RUN:").yellow(),
-            updated,
+            changed.len(),
             skipped
         );
-    } else {
-        println!(
-            "{} {} packages updated, {} skipped",
-            style("✓").green(),
-            updated,
-            skipped
-        );
-        println!(
-            "{}",
-            style("Note: Package download not yet implemented").yellow()
-        );
+        return Ok(());
     }
 
+    if changed.is_empty() {
+        println!();
+        println!(
+            "{} {} packages updated, {} skipped (nothing to do)",
+            style("✓").green(),
+            0,
+            skipped
+        );
+        return Ok(());
+    }
+
+    // Re-download the changed packages via stout-mirror into a staging
+    // directory, then merge the new files and manifest entries into the
+    // existing mirror and persist the manifest atomically.
+    let platforms = if manifest.platforms.is_empty() {
+        vec![detect_platform()]
+    } else {
+        manifest.platforms.clone()
+    };
+
+    let staging = path.join(".stout-update-staging");
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)?;
+    }
+
+    let config = MirrorConfig {
+        output: staging.clone(),
+        packages: changed.clone(),
+        casks: Vec::new(),
+        linux_apps: Vec::new(),
+        platforms,
+        include_deps: false,
+        brewfile: None,
+    };
+
+    let staged = create_mirror(config, &db).await?;
+
+    let mut updated = 0usize;
+    for name in &changed {
+        let Some(info) = staged.formulas.packages.get(name).cloned() else {
+            eprintln!(
+                "  {} Could not stage an update for '{}'",
+                style("✗").red(),
+                name
+            );
+            continue;
+        };
+
+        // Copy the formula JSON and any bottles into the real mirror. The
+        // relative paths are deterministic and match the staged layout.
+        copy_mirror_file(&staging, &path, &info.json_path)?;
+        for bottle in info.bottles.values() {
+            copy_mirror_file(&staging, &path, &bottle.path)?;
+        }
+
+        manifest.add_formula(name, info);
+        updated += 1;
+    }
+
+    // Clean up staging regardless of merge outcome.
+    let _ = std::fs::remove_dir_all(&staging);
+
+    manifest.created_at = stout_state::now_rfc3339();
+    manifest.total_size = recompute_total_size(&manifest);
+
+    let contents = serde_json::to_string_pretty(&manifest)?;
+    let _lock = stout_state::StateLock::acquire(&manifest_path)?;
+    stout_state::write_atomic(&manifest_path, contents)?;
+
+    println!();
+    println!(
+        "{} {} packages updated, {} skipped",
+        style("✓").green(),
+        updated,
+        skipped
+    );
+
     Ok(())
+}
+
+/// Copy a file referenced by a manifest-relative path from staging into the
+/// live mirror directory, writing atomically.
+fn copy_mirror_file(staging: &Path, dest_root: &Path, rel_path: &str) -> Result<()> {
+    let src = staging.join(rel_path);
+    let bytes = std::fs::read(&src)
+        .with_context(|| format!("staged file missing: {}", src.display()))?;
+    stout_state::write_atomic(dest_root.join(rel_path), bytes)?;
+    Ok(())
+}
+
+/// Sum the sizes of all bottle and artifact files recorded in a manifest.
+fn recompute_total_size(manifest: &MirrorManifest) -> u64 {
+    let mut total = 0u64;
+    for info in manifest.formulas.packages.values() {
+        for bottle in info.bottles.values() {
+            total += bottle.size;
+        }
+    }
+    for info in manifest.casks.packages.values() {
+        if let Some(artifact) = &info.artifact {
+            total += artifact.size;
+        }
+    }
+    for info in manifest.linux_apps.packages.values() {
+        if let Some(appimage) = &info.appimage {
+            total += appimage.size;
+        }
+    }
+    total
 }
 
 /// Helper to check if verbose output is enabled
@@ -555,6 +642,21 @@ async fn run_prune(path: PathBuf, keep: usize, dry_run: bool) -> Result<()> {
     let manifest_path = path.join("manifest.json");
     if !manifest_path.exists() {
         bail!("Invalid mirror: missing manifest.json");
+    }
+
+    // The mirror manifest records a single version per package, so there is no
+    // way to retain multiple older versions. Reject other values loudly rather
+    // than silently ignoring the flag.
+    if keep == 0 {
+        bail!("--keep must be at least 1");
+    }
+    if keep > 1 {
+        bail!(
+            "--keep {} is not supported: the mirror manifest tracks only one version per package, \
+             so older versions cannot be retained. Use --keep 1 (the default) to remove all \
+             unreferenced files, or 'stout mirror create' to rebuild with a specific version.",
+            keep
+        );
     }
 
     let manifest = MirrorManifest::load(&manifest_path)?;

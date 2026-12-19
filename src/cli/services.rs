@@ -80,7 +80,7 @@ async fn list_services() -> Result<()> {
     let paths = Paths::default();
     let installed = InstalledPackages::load(&paths)?;
 
-    println!("{} Managed services:", style("==>").blue().bold());
+    crate::output::say(format!("{} Managed services:", style("==>").blue().bold()));
 
     let mut found_services = false;
 
@@ -104,18 +104,18 @@ async fn list_services() -> Result<()> {
                 style("unknown").yellow()
             };
 
-            println!(
+            crate::output::say(format!(
                 "  {} {} ({}) - {}",
                 style(if status.running { "●" } else { "○" }).dim(),
                 name,
                 pkg.version,
                 status_style
-            );
+            ));
         }
     }
 
     if !found_services {
-        println!("  {}", style("No services available").dim());
+        crate::output::say(format!("  {}", style("No services available").dim()));
     }
 
     Ok(())
@@ -136,11 +136,11 @@ async fn start_service(name: &str) -> Result<()> {
         bail!("Formula '{}' does not have a service to start", name);
     }
 
-    println!(
+    crate::output::say(format!(
         "{} Starting {}...",
         style("==>").blue().bold(),
         style(name).cyan()
-    );
+    ));
 
     #[cfg(target_os = "macos")]
     {
@@ -155,19 +155,19 @@ async fn start_service(name: &str) -> Result<()> {
                 bail!("Failed to start service: {}", stderr);
             }
         }
+
+        crate::output::say(format!("{} Successfully started {}", style("✓").green(), name));
+        return Ok(());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     {
-        // For Linux, we'd use systemctl
-        println!(
-            "{}",
-            style("Service management on Linux requires systemd setup").yellow()
+        // systemd integration is not implemented; do not claim success.
+        bail!(
+            "Cannot start '{}': service management requires systemd integration, which is not yet supported on this platform",
+            name
         );
     }
-
-    println!("{} Successfully started {}", style("✓").green(), name);
-    Ok(())
 }
 
 async fn stop_service(name: &str) -> Result<()> {
@@ -185,11 +185,11 @@ async fn stop_service(name: &str) -> Result<()> {
         bail!("Formula '{}' does not have a service to stop", name);
     }
 
-    println!(
+    crate::output::say(format!(
         "{} Stopping {}...",
         style("==>").blue().bold(),
         style(name).cyan()
-    );
+    ));
 
     #[cfg(target_os = "macos")]
     {
@@ -204,18 +204,18 @@ async fn stop_service(name: &str) -> Result<()> {
                 eprintln!("{} {}", style("Warning:").yellow(), stderr);
             }
         }
+
+        crate::output::say(format!("{} Successfully stopped {}", style("✓").green(), name));
+        return Ok(());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     {
-        println!(
-            "{}",
-            style("Service management on Linux requires systemd setup").yellow()
+        bail!(
+            "Cannot stop '{}': service management requires systemd integration, which is not yet supported on this platform",
+            name
         );
     }
-
-    println!("{} Successfully stopped {}", style("✓").green(), name);
-    Ok(())
 }
 
 async fn restart_service(name: &str) -> Result<()> {
@@ -239,11 +239,11 @@ async fn run_service(name: &str) -> Result<()> {
         bail!("Formula '{}' does not have a service", name);
     }
 
-    println!(
+    crate::output::say(format!(
         "{} Running {} in foreground (Ctrl+C to stop)...",
         style("==>").blue().bold(),
         style(name).cyan()
-    );
+    ));
 
     #[cfg(target_os = "macos")]
     {
@@ -258,9 +258,17 @@ async fn run_service(name: &str) -> Result<()> {
                 eprintln!("{} {}", style("Warning:").yellow(), stderr);
             }
         }
+
+        return Ok(());
     }
 
-    Ok(())
+    #[cfg(not(target_os = "macos"))]
+    {
+        bail!(
+            "Cannot run '{}' in the foreground: service management is not supported on this platform",
+            name
+        );
+    }
 }
 
 async fn info_service(name: &str) -> Result<()> {
@@ -274,25 +282,29 @@ async fn info_service(name: &str) -> Result<()> {
     let install_path = paths.cellar.join(name).join(&pkg.version);
     let service_files = find_service_files(&install_path);
 
-    println!(
+    crate::output::say(format!(
         "{} Service info for {}:",
         style("==>").blue().bold(),
         style(name).cyan()
-    );
+    ));
 
-    println!("  {}: {}", style("Version").dim(), pkg.version);
+    crate::output::say(format!("  {}: {}", style("Version").dim(), pkg.version));
 
     let status = get_service_status(name);
-    println!("  {}: {}", style("Running").dim(), status.running);
-    println!("  {}: {}", style("Loaded").dim(), status.loaded);
-    println!("  {}: {}", style("Schedulable").dim(), status.schedulable);
+    crate::output::say(format!("  {}: {}", style("Running").dim(), status.running));
+    crate::output::say(format!("  {}: {}", style("Loaded").dim(), status.loaded));
+    crate::output::say(format!(
+        "  {}: {}",
+        style("Schedulable").dim(),
+        status.schedulable
+    ));
 
     if service_files.is_empty() {
-        println!("  {}: none", style("Service files").dim());
+        crate::output::say(format!("  {}: none", style("Service files").dim()));
     } else {
-        println!("  {}:", style("Service files").dim());
+        crate::output::say(format!("  {}:", style("Service files").dim()));
         for file in &service_files {
-            println!("    {}", file.display());
+            crate::output::say(format!("    {}", file.display()));
         }
     }
 
@@ -300,13 +312,13 @@ async fn info_service(name: &str) -> Result<()> {
 }
 
 async fn cleanup_services() -> Result<()> {
-    println!(
+    crate::output::say(format!(
         "{} Cleaning up unused services...",
         style("==>").blue().bold()
-    );
+    ));
 
     // This would remove orphaned plist files
-    println!("{}", style("No unused services found.").dim());
+    crate::output::say(format!("{}", style("No unused services found.").dim()));
 
     Ok(())
 }
@@ -316,7 +328,6 @@ pub fn find_service_files(install_path: &std::path::Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
 
     // Check for launchd plists
-    let _homebrew_dir = install_path.join("homebrew.mxcl.*.plist");
     if let Ok(entries) = glob_simple(install_path, "*.plist") {
         files.extend(entries);
     }
@@ -428,9 +439,11 @@ fn get_service_status(name: &str) -> ServiceStatus {
                 }
             }
         }
+        // `launchctl list` succeeded but the service was absent: it is not
+        // loaded, so report that accurately instead of assuming loaded=true.
         ServiceStatus {
             running: false,
-            loaded: true,
+            loaded: false,
             schedulable: false,
         }
     }
