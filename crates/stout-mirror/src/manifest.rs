@@ -236,7 +236,11 @@ pub struct LinuxAppInfo {
     pub flatpak_id: Option<String>,
 }
 
-/// Simple timestamp without pulling in chrono
+/// Current time as a sortable RFC 3339 UTC string.
+///
+/// Delegates to the shared [`stout_state::now_rfc3339`] helper. The previous
+/// hand-rolled implementation used a 365-day year and 30-day month and
+/// produced incorrect calendar dates.
 fn chrono_lite_now() -> String {
     stout_state::timestamp::now_utc()
 }
@@ -301,5 +305,27 @@ mod tests {
         let loaded = MirrorManifest::load(&path).unwrap();
         assert_eq!(loaded.formulas.count, 1);
         assert_eq!(loaded.get_formula("jq").unwrap().version, "1.7");
+    }
+
+    #[test]
+    fn chrono_lite_now_is_a_valid_rfc3339_utc_timestamp() {
+        let ts = chrono_lite_now();
+        // Fixed width: YYYY-MM-DDTHH:MM:SSZ
+        assert_eq!(ts.len(), 20, "unexpected timestamp: {ts}");
+        assert!(ts.ends_with('Z'));
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[7..8], "-");
+        assert_eq!(&ts[10..11], "T");
+        assert_eq!(&ts[13..14], ":");
+        assert_eq!(&ts[16..17], ":");
+
+        // The old hand-rolled generator could drift years and emit bogus
+        // months/days; a real calendar date must be in range.
+        let year: i32 = ts[0..4].parse().unwrap();
+        let month: u32 = ts[5..7].parse().unwrap();
+        let day: u32 = ts[8..10].parse().unwrap();
+        assert!((2024..2100).contains(&year), "bogus year in {ts}");
+        assert!((1..=12).contains(&month), "bogus month in {ts}");
+        assert!((1..=31).contains(&day), "bogus day in {ts}");
     }
 }

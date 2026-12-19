@@ -174,13 +174,30 @@ impl Paths {
             if let (Ok(uid), Ok(gid)) = (sudo_uid.parse::<u32>(), sudo_gid.parse::<u32>()) {
                 if uid != 0 {
                     for path in &root_owned {
-                        let _ = std::process::Command::new("chown")
+                        let status = std::process::Command::new("chown")
                             .arg("-R")
                             .arg(format!("{}:{}", uid, gid))
                             .arg(path)
                             .output();
-                        if path.exists() {
-                            eprintln!("  Fixed ownership of {}", path.display());
+                        match status {
+                            Ok(out) if out.status.success() => {
+                                eprintln!("  Fixed ownership of {}", path.display());
+                            }
+                            Ok(out) => {
+                                let stderr = String::from_utf8_lossy(&out.stderr);
+                                eprintln!(
+                                    "warning: failed to fix ownership of {}: {}",
+                                    path.display(),
+                                    stderr.trim()
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: failed to run chown for {}: {}",
+                                    path.display(),
+                                    e
+                                );
+                            }
                         }
                     }
                     return;

@@ -48,6 +48,9 @@ pub enum Error {
 
     #[error("Unsupported mirror feature: {0}")]
     Unsupported(String),
+
+    #[error("State error: {0}")]
+    State(#[from] stout_state::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

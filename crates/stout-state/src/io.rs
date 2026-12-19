@@ -47,7 +47,21 @@ pub fn write_atomic(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> Resul
     tmp.as_file_mut().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
 
+    // Persist the rename itself: fsync the containing directory so the new
+    // directory entry survives a power loss.
+    sync_dir(&parent);
+
     Ok(())
+}
+
+/// Best-effort `fsync` of a directory so a preceding rename is durable.
+///
+/// Directory fsync is not supported on every platform/filesystem, so failures
+/// are ignored rather than turned into hard errors.
+fn sync_dir(dir: &Path) {
+    if let Ok(file) = std::fs::File::open(dir) {
+        let _ = file.sync_all();
+    }
 }
 
 /// An advisory, exclusive lock guarding a single state file.

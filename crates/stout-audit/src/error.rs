@@ -33,6 +33,9 @@ pub enum Error {
 
     #[error("No vulnerability data available for formula: {0}")]
     NoVulnData(String),
+
+    #[error("State error: {0}")]
+    State(#[from] stout_state::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

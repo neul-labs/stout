@@ -6,9 +6,9 @@ use console::style;
 use std::cmp::Ordering;
 use stout_audit::compare_versions;
 use stout_index::{Database, IndexSync};
-use stout_state::{Config, InstalledPackages, Paths};
+use stout_state::{version_string, Config, InstalledPackages, Paths};
 
-use crate::cli::upgrade::version_string;
+use crate::cli::util::get_remote_head_sha;
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -305,26 +305,4 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     Ok(())
-}
-
-/// Get remote HEAD SHA without cloning (uses git ls-remote)
-fn get_remote_head_sha(url: &str, branch: &Option<String>) -> Result<String> {
-    let branch = branch.as_deref().unwrap_or("HEAD");
-
-    let output = std::process::Command::new("git")
-        .args(["ls-remote", url, branch])
-        .output()
-        .context("git ls-remote failed")?;
-
-    if !output.status.success() {
-        anyhow::bail!("git ls-remote returned non-zero exit code");
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let sha = stdout
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("No SHA in git ls-remote output"))?;
-
-    Ok(sha.to_string())
 }
