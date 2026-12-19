@@ -52,7 +52,7 @@ pub async fn run(args: Args) -> Result<()> {
         "https://brew.sh".to_string()
     };
 
-    println!(
+    crate::outln!(
         "{} Opening {}",
         style("==>").blue().bold(),
         style(&url).cyan().underlined()

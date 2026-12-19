@@ -24,7 +24,7 @@ pub use error::{Error, Result};
 pub use install::{
     install_artifact_only, install_artifact_sync, install_cask, uninstall_cask, CaskInstallOptions,
 };
-pub use state::{now_timestamp, InstalledCask, InstalledCasks};
+pub use state::{now_timestamp, InstalledCask, InstalledCasks, UNKNOWN_CASK_VERSION};
 use std::path::{Component, Path, PathBuf};
 use stout_index::Cask;
 use tracing::warn;
@@ -464,6 +464,10 @@ pub fn detect_artifact_type(url: &str) -> ArtifactType {
         return ArtifactType::TarBz2;
     } else if path_lower.ends_with(".tar.xz") || path_lower.ends_with(".txz") {
         return ArtifactType::TarXz;
+    } else if path_lower.ends_with(".tar") {
+        // Plain (uncompressed) tar is not supported by the archive extractor;
+        // fail loudly instead of mislabelling it as a zip/tar.gz.
+        return ArtifactType::Unsupported;
     } else if path_lower.ends_with(".appimage") {
         return ArtifactType::AppImage;
     }
@@ -482,6 +486,8 @@ pub fn detect_artifact_type(url: &str) -> ArtifactType {
         ArtifactType::TarBz2
     } else if url_lower.contains(".tar.xz") || url_lower.contains(".txz") {
         ArtifactType::TarXz
+    } else if url_lower.contains(".tar") {
+        ArtifactType::Unsupported
     } else if url_lower.contains(".appimage") {
         ArtifactType::AppImage
     } else {
@@ -500,7 +506,8 @@ pub fn detect_artifact_type_from_cask(cask: &Cask, url: &str) -> ArtifactType {
                 "dmg" => return ArtifactType::Dmg,
                 "pkg" => return ArtifactType::Pkg,
                 "zip" => return ArtifactType::Zip,
-                "tar" | "tar_gz" | "tgz" => return ArtifactType::TarGz,
+                "tar" => return ArtifactType::Unsupported,
+                "tar_gz" | "tgz" => return ArtifactType::TarGz,
                 "tar_bz2" | "tbz2" => return ArtifactType::TarBz2,
                 "bz2" | "bzip2" => return ArtifactType::TarBz2,
                 "tar_xz" | "txz" | "xz" => return ArtifactType::TarXz,
@@ -527,51 +534,6 @@ pub fn detect_artifact_type_from_cask(cask: &Cask, url: &str) -> ArtifactType {
 
     // Fallback to URL-based detection
     detect_artifact_type(url)
-}
-
-/// Get the file extension to use when downloading based on container type
-pub fn get_download_extension(cask: &Cask, url: &str) -> &'static str {
-    // Check cask container type first
-    if let Some(ref container) = cask.container {
-        if let Some(ref container_type) = container.container_type {
-            match container_type.to_lowercase().as_str() {
-                "dmg" => return "dmg",
-                "pkg" => return "pkg",
-                "zip" => return "zip",
-                "tar" | "tar_gz" | "tgz" => return "tar.gz",
-                "tar_bz2" | "tbz2" | "bz2" | "bzip2" => return "tar.bz2",
-                "tar_xz" | "txz" | "xz" => return "tar.xz",
-                "7z" | "seven_zip" => return "7z",
-                "naked" => {
-                    // For naked containers, extract from URL
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Check primary artifact type
-    if cask.primary_artifact_type() == "pkg" {
-        return "pkg";
-    }
-
-    // Fallback to URL extension
-    let url_lower = url.to_lowercase();
-    if url_lower.ends_with(".dmg") {
-        "dmg"
-    } else if url_lower.ends_with(".pkg") {
-        "pkg"
-    } else if url_lower.ends_with(".zip") {
-        "zip"
-    } else if url_lower.ends_with(".tar.gz") || url_lower.ends_with(".tgz") {
-        "tar.gz"
-    } else if url_lower.ends_with(".tar.bz2") || url_lower.ends_with(".tbz2") {
-        "tar.bz2"
-    } else if url_lower.ends_with(".tar.xz") || url_lower.ends_with(".txz") {
-        "tar.xz"
-    } else {
-        "tar.gz" // Default: prefer a format our archive extractor always supports
-    }
 }
 
 #[cfg(test)]

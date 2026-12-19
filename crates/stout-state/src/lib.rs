@@ -54,7 +54,7 @@ pub use history::{HistoryAction, HistoryEntry, PackageHistory};
 pub use installed::{InstalledPackage, InstalledPackages};
 pub use io::{write_atomic, StateLock, DEFAULT_LOCK_TIMEOUT, STALE_LOCK_AGE};
 pub use lockfile::{LockedPackage, Lockfile};
-pub use paths::{is_safe_component, Paths};
+pub use paths::{detect_homebrew_prefix, is_safe_component, Paths};
 pub use tap::{Tap, TapManager};
 pub use time::{now_rfc3339, now_timestamp, now_unix_secs, rfc3339_from_unix};
 pub use version::{bare_version, compare_versions, split_version_revision, version_string};

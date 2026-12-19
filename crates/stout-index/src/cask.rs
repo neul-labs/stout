@@ -142,11 +142,7 @@ impl Cask {
     /// Architecture key used by [`url_specs`](Self::url_specs) and
     /// [`download_url`](Self::download_url).
     fn current_arch() -> &'static str {
-        if cfg!(target_arch = "aarch64") {
-            "arm64"
-        } else {
-            "intel"
-        }
+        stout_util::Arch::current().as_index()
     }
 
     /// Get the display name (first name or token)

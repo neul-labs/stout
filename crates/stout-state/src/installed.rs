@@ -352,6 +352,32 @@ impl InstalledPackages {
         );
     }
 
+    /// Re-add an installed package at a new version, preserving the previous
+    /// entry's provenance and dependency list.
+    ///
+    /// Used by upgrade, switch, and rollback. If the package was not tracked,
+    /// this falls back to a fresh `stout` entry (matching `add`).
+    pub fn set_installed_version(
+        &mut self,
+        name: &str,
+        version: &str,
+        revision: u32,
+        requested: bool,
+    ) {
+        match self.get(name).cloned() {
+            Some(existing) => self.add_imported(
+                name,
+                version,
+                revision,
+                requested,
+                &existing.installed_by,
+                &existing.installed_at,
+                existing.dependencies.clone(),
+            ),
+            None => self.add(name, version, revision, requested),
+        }
+    }
+
     /// Add or update a package with full metadata (used by import/sync)
     #[allow(clippy::too_many_arguments)]
     pub fn add_imported(

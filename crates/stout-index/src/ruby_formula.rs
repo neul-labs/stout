@@ -305,10 +305,7 @@ fn extract_dependencies(content: &str) -> Dependencies {
 
 /// Extract depends_on name from a line like `depends_on "name" => :build`.
 fn extract_dep_name(line: &str) -> Option<String> {
-    let start = line.find('"')?;
-    let rest = &line[start + 1..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    first_quoted(line)
 }
 
 /// Extract bottle SHA256 hashes from bottle blocks.

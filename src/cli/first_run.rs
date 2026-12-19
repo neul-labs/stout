@@ -79,7 +79,7 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
         )
     };
 
-    println!("\n{}", msg);
+    crate::outln!("\n{}", msg);
 
     // Prompt user
     eprint!("{} ", style("Import them? [Y/n]").bold());
@@ -94,12 +94,12 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
         // loaded before the prompt, and a concurrent run may have recorded
         // packages in the meantime.
         *installed = InstalledPackages::update(paths, |_state| {})?;
-        println!("{}", style("Skipped import.").dim());
+        crate::outln!("{}", style("Skipped import.").dim());
         return Ok(false);
     }
 
     // Run import
-    println!("\n{}...", style("Importing from Homebrew").cyan());
+    crate::outln!("\n{}...", style("Importing from Homebrew").cyan());
 
     // Import only untracked packages. Relocation is filesystem-bound and runs
     // outside the state lock; the state itself is then written in one locked
@@ -120,23 +120,18 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
     if !untracked_casks.is_empty() {
         InstalledCasks::update(paths, |cask_state| {
             for cask in &untracked_casks {
-                let timestamp = now_rfc3339();
-                let imported_cask = stout_cask::InstalledCask {
-                    version: cask
-                        .version
-                        .clone()
-                        .unwrap_or_else(|| "unknown".to_string()),
-                    installed_at: timestamp,
-                    artifact_path: std::path::PathBuf::from(""),
-                    auto_updates: false,
-                    artifacts: Vec::new(),
-                };
-                cask_state.add(&cask.token, imported_cask);
+                cask_state.add(
+                    &cask.token,
+                    stout_cask::InstalledCask::imported(
+                        cask.version.clone(),
+                        now_rfc3339(),
+                    ),
+                );
             }
         })?;
     }
 
-    println!(
+    crate::outln!(
         "  {} Imported {} items\n",
         style("✓").green(),
         total_untracked

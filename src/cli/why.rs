@@ -55,7 +55,7 @@ pub async fn run(args: Args) -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&output)?);
         } else {
-            println!("{} is not installed", style(&args.formula).cyan());
+            crate::outln!("{} is not installed", style(&args.formula).cyan());
         }
         return Ok(());
     }
@@ -77,7 +77,7 @@ pub async fn run(args: Args) -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&output)?);
         } else {
-            println!(
+            crate::outln!(
                 "{} was explicitly installed (requested)",
                 style(&args.formula).cyan().bold()
             );
@@ -97,24 +97,24 @@ pub async fn run(args: Args) -> Result<()> {
         };
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else if dep_paths.is_empty() {
-        println!(
+        crate::outln!(
             "{} is installed but no dependency path found (orphan)",
             style(&args.formula).cyan()
         );
-        println!(
+        crate::outln!(
             "  {} Consider running 'stout autoremove' to clean up",
             style("Hint:").yellow()
         );
     } else {
-        println!(
+        crate::outln!(
             "{} is installed because:",
             style(&args.formula).cyan().bold()
         );
-        println!();
+        crate::outln!();
 
         for (i, path) in dep_paths.iter().enumerate() {
             if i > 0 {
-                println!();
+                crate::outln!();
             }
             print_dependency_path(path);
         }
@@ -250,6 +250,6 @@ fn print_dependency_path(path: &[String]) {
             style(" depends on").dim().to_string()
         };
 
-        println!("{}{} {}{}", indent, prefix, pkg_style, suffix);
+        crate::outln!("{}{} {}{}", indent, prefix, pkg_style, suffix);
     }
 }

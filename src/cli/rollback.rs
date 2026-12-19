@@ -99,14 +99,16 @@ pub async fn run(args: Args) -> Result<()> {
         // install/uninstall is preserved.
         let (target_bare, target_rev) = stout_state::split_version_revision(&target_version);
         InstalledPackages::update_with(&paths, |state| {
-            let pkg = state.get(&args.formula).ok_or_else(|| {
-                stout_state::Error::State(format!(
-                    "package '{}' is installed but not found in state",
-                    args.formula
-                ))
-            })?;
-            let (requested, deps) = (pkg.requested, pkg.dependencies.clone());
-            state.add_with_deps(&args.formula, &target_bare, target_rev, requested, deps);
+            let requested = state
+                .get(&args.formula)
+                .ok_or_else(|| {
+                    stout_state::Error::State(format!(
+                        "package '{}' is installed but not found in state",
+                        args.formula
+                    ))
+                })?
+                .requested;
+            state.set_installed_version(&args.formula, &target_bare, target_rev, requested);
             Ok(())
         })?;
 

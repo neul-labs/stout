@@ -97,9 +97,24 @@ pub async fn install_cask(
         None => artifact_type,
     };
 
-    // Install based on platform and artifact type
-    let (install_result, mut artifacts) =
-        install_artifact_recorded(cask, &artifact_path, artifact_type, options).await?;
+    // Install based on platform and artifact type. The actual installation is
+    // fully synchronous (hdiutil polling, multi-GB copies, interactive
+    // prompts), so run it on the blocking pool: otherwise it blocks a tokio
+    // worker for up to the DMG attach timeout and the caller's
+    // `tokio::time::timeout` can never fire.
+    let cask_owned = cask.clone();
+    let options_owned = options.clone();
+    let artifact_path_owned = artifact_path.clone();
+    let (install_result, mut artifacts) = tokio::task::spawn_blocking(move || {
+        install_artifact_sync_platform(
+            &cask_owned,
+            &artifact_path_owned,
+            artifact_type,
+            &options_owned,
+        )
+    })
+    .await
+    .map_err(|e| Error::InstallFailed(format!("cask install task failed: {}", e)))??;
 
     // Record zap paths (preferences/caches) resolved from cask metadata so that
     // `uninstall --zap` can remove them later without the cask definition.
@@ -140,6 +155,30 @@ pub async fn install_cask(
 
     debug!("Installed {} to {}", token, install_result.display());
     Ok(install_result)
+}
+
+/// Dispatch to the platform's synchronous artifact installer.
+fn install_artifact_sync_platform(
+    cask: &Cask,
+    artifact_path: &Path,
+    artifact_type: ArtifactType,
+    options: &CaskInstallOptions,
+) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::install_artifact_sync(cask, artifact_path, artifact_type, options)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::install_artifact_sync(cask, artifact_path, artifact_type, options)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (cask, artifact_path, artifact_type, options);
+        Err(Error::UnsupportedPlatform(std::env::consts::OS.to_string()))
+    }
 }
 
 /// Install an artifact based on type, returning the primary path and every

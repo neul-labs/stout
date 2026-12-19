@@ -78,12 +78,15 @@ impl DependencyGraph {
             }
         }
 
-        // Find nodes with no dependencies
-        let mut queue: VecDeque<&str> = in_degree
+        // Find nodes with no dependencies. Sort the seeds so independent
+        // packages always install in the same order between runs.
+        let mut seeds: Vec<&str> = in_degree
             .iter()
             .filter(|(_, &deg)| deg == 0)
             .map(|(&node, _)| node)
             .collect();
+        seeds.sort_unstable();
+        let mut queue: VecDeque<&str> = VecDeque::from(seeds);
 
         while let Some(node) = queue.pop_front() {
             result.push(node.to_string());
@@ -101,12 +104,13 @@ impl DependencyGraph {
         // Check for cycles
         if result.len() != self.nodes.len() {
             let visited: HashSet<&str> = result.iter().map(String::as_str).collect();
-            let remaining: Vec<_> = self
+            let mut remaining: Vec<_> = self
                 .nodes
                 .iter()
                 .filter(|n| !visited.contains(n.as_str()))
                 .cloned()
                 .collect();
+            remaining.sort();
             return Err(Error::CycleDetected(remaining.join(", ")));
         }
 

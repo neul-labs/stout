@@ -15,24 +15,6 @@ use std::path::{Component, Path, PathBuf};
 use stout_index::Cask;
 use tracing::{debug, warn};
 
-/// Detect Homebrew prefix (same logic as stout-state)
-fn homebrew_prefix() -> PathBuf {
-    for p in ["/opt/homebrew", "/usr/local", "/home/linuxbrew/.linuxbrew"] {
-        let path = Path::new(p);
-        if path.join("Caskroom").exists() || path.join("bin/brew").exists() {
-            return PathBuf::from(p);
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        PathBuf::from("/opt/homebrew")
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        PathBuf::from("/usr/local")
-    }
-}
-
 /// Roots that cask artifacts are allowed to be installed into / removed from.
 fn allowed_roots(appdir: &Path, prefix: &Path) -> Vec<PathBuf> {
     let mut roots = vec![
@@ -548,7 +530,7 @@ fn install_cask_artifacts(
         .appdir
         .clone()
         .unwrap_or_else(|| PathBuf::from("/Applications"));
-    let prefix = homebrew_prefix();
+    let prefix = stout_state::detect_homebrew_prefix();
     // Derive the bin directory from the detected prefix instead of hardcoding
     // the Apple-silicon Homebrew path (which breaks Intel/multi-prefix setups).
     let bindir = prefix.join("bin");
@@ -1310,8 +1292,17 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
     const ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
     let mut child = if has_sla {
-        // SLA-licensed DMG — attach with inherited stdio so the user can read
-        // and respond to the license prompt.
+        // SLA-licensed DMG — the attach needs a response to the license
+        // prompt. Without a terminal, fail immediately instead of inheriting
+        // stdio and blocking until the attach timeout.
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            return Err(Error::MountFailed(format!(
+                "{} contains a software license agreement; run stout \
+                 interactively to accept it",
+                dmg_path.display()
+            )));
+        }
         eprintln!(
             "  {} Interactive license agreement detected — \
              please respond to the prompt below.",

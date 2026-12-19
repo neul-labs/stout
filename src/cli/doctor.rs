@@ -186,8 +186,8 @@ fn fix_ownership(
     // Explain the password prompt before sudo emits it. Without this the
     // prompt appears mid-line with no indication of what is being authorised.
     if !running_as_root && !root_owned.is_empty() {
-        println!();
-        println!(
+        crate::outln!();
+        crate::outln!(
             "    {} {} path(s) are owned by root. Restoring ownership to {}:{} requires administrator access.",
             style("!").yellow(),
             root_owned.len(),
@@ -195,9 +195,9 @@ fn fix_ownership(
             gid
         );
         for path in root_owned {
-            println!("      {}", style(path.display().to_string()).dim());
+            crate::outln!("      {}", style(path.display().to_string()).dim());
         }
-        println!(
+        crate::outln!(
             "    {} sudo will ask for your password to run: chown -R {}:{} <path>",
             style("!").yellow(),
             uid,
@@ -260,84 +260,84 @@ fn invoking_user_ids() -> Option<(u32, u32)> {
 pub async fn run(args: Args) -> Result<()> {
     let CliContext { paths, .. } = CliContext::load()?;
 
-    println!("\n{}", style("stout doctor").cyan().bold());
-    println!("{}\n", style("Checking system health...").dim());
+    crate::outln!("\n{}", style("stout doctor").cyan().bold());
+    crate::outln!("{}\n", style("Checking system health...").dim());
 
     let mut issues = 0;
 
     // Check stout directory
-    print!("  Checking stout directory... ");
+    crate::outprint!("  Checking stout directory... ");
     if paths.stout_dir.exists() {
-        println!("{}", style("✓").green());
+        crate::outln!("{}", style("✓").green());
     } else {
-        println!(
+        crate::outln!(
             "{} (will be created on first use)",
             style("missing").yellow()
         );
     }
 
     // Check config
-    print!("  Checking configuration... ");
+    crate::outprint!("  Checking configuration... ");
     match Config::load(&paths) {
-        Ok(_) => println!("{}", style("✓").green()),
+        Ok(_) => crate::outln!("{}", style("✓").green()),
         Err(e) => {
-            println!("{}", style("✗").red());
-            println!("    {}", style(format!("Error: {}", e)).red());
+            crate::outln!("{}", style("✗").red());
+            crate::outln!("    {}", style(format!("Error: {}", e)).red());
             issues += 1;
         }
     }
 
     // Check index
-    print!("  Checking formula index... ");
+    crate::outprint!("  Checking formula index... ");
     match Database::open(paths.index_db()) {
         Ok(db) => {
             if db.is_initialized().unwrap_or(false) {
                 let count = db.formula_count().unwrap_or(0);
-                println!("{} ({} formulas)", style("✓").green(), count);
+                crate::outln!("{} ({} formulas)", style("✓").green(), count);
             } else {
-                println!("{}", style("not initialized").yellow());
-                println!("    {}", style("Run 'stout update' to initialize").dim());
+                crate::outln!("{}", style("not initialized").yellow());
+                crate::outln!("    {}", style("Run 'stout update' to initialize").dim());
             }
         }
         Err(e) => {
-            println!("{}", style("✗").red());
-            println!("    {}", style(format!("Error: {}", e)).red());
+            crate::outln!("{}", style("✗").red());
+            crate::outln!("    {}", style(format!("Error: {}", e)).red());
             issues += 1;
         }
     }
 
     // Check Homebrew prefix
-    print!("  Checking Homebrew prefix... ");
+    crate::outprint!("  Checking Homebrew prefix... ");
     if paths.prefix.exists() {
-        println!("{} ({})", style("✓").green(), paths.prefix.display());
+        crate::outln!("{} ({})", style("✓").green(), paths.prefix.display());
     } else {
-        println!("{}", style("not found").yellow());
-        println!(
+        crate::outln!("{}", style("not found").yellow());
+        crate::outln!(
             "    {}",
             style(format!("Expected at: {}", paths.prefix.display())).dim()
         );
     }
 
     // Check Cellar
-    print!("  Checking Cellar... ");
+    crate::outprint!("  Checking Cellar... ");
     if paths.cellar.exists() {
         let count = std::fs::read_dir(&paths.cellar)
             .map(|d| d.count())
             .unwrap_or(0);
-        println!("{} ({} packages)", style("✓").green(), count);
+        crate::outln!("{} ({} packages)", style("✓").green(), count);
     } else {
-        println!("{}", style("not found").yellow());
+        crate::outln!("{}", style("not found").yellow());
     }
 
     // Check installed state
-    print!("  Checking installed packages state... ");
+    crate::outprint!("  Checking installed packages state... ");
     match InstalledPackages::load(&paths) {
         Ok(installed) => {
-            println!("{} ({} tracked)", style("✓").green(), installed.count());
+            crate::outln!("{} ({} tracked)", style("✓").green(), installed.count());
         }
         Err(e) => {
-            println!("{}", style("✗").red());
-            println!("    {}", style(format!("Error: {}", e)).red());
+            crate::outln!("{}", style("✗").red());
+            crate::outln!("    {}", style(format!("Error: {}", e)).red());
             issues += 1;
         }
     }
@@ -345,22 +345,22 @@ pub async fn run(args: Args) -> Result<()> {
     // Check for root-owned managed paths (e.g. left behind by a `sudo stout` run)
     #[cfg(unix)]
     {
-        print!("  Checking file ownership... ");
+        crate::outprint!("  Checking file ownership... ");
         std::io::stdout().flush().ok();
         let root_owned = paths.root_owned_paths();
         if root_owned.is_empty() {
-            println!("{}", style("✓").green());
+            crate::outln!("{}", style("✓").green());
         } else if args.fix {
             let (fixed, failed) = fix_ownership(&root_owned);
             for path in &fixed {
-                println!(
+                crate::outln!(
                     "    {} Restored ownership of {}",
                     style("✓").green(),
                     path.display()
                 );
             }
             for path in &failed {
-                println!(
+                crate::outln!(
                     "    {} Could not fix {} (run 'sudo chown -R $(whoami) {}')",
                     style("✗").red(),
                     path.display(),
@@ -369,11 +369,11 @@ pub async fn run(args: Args) -> Result<()> {
                 issues += 1;
             }
         } else {
-            println!("{} ({} root-owned)", style("!").yellow(), root_owned.len());
+            crate::outln!("{} ({} root-owned)", style("!").yellow(), root_owned.len());
             for path in &root_owned {
-                println!("    {}", style(path.display().to_string()).dim());
+                crate::outln!("    {}", style(path.display().to_string()).dim());
             }
-            println!(
+            crate::outln!(
                 "    {}",
                 style("Run 'stout doctor --fix' to restore ownership").dim()
             );
@@ -389,7 +389,7 @@ pub async fn run(args: Args) -> Result<()> {
     };
 
     // Check for Homebrew drift (Cellar + Caskroom)
-    print!("  Checking for Homebrew drift... ");
+    crate::outprint!("  Checking for Homebrew drift... ");
     std::io::stdout().flush().ok();
     if let Some(ref cellar_packages) = cellar_packages {
         match InstalledPackages::load(&paths) {
@@ -427,47 +427,47 @@ pub async fn run(args: Args) -> Result<()> {
 
                 let total_drift = added + removed + changed;
                 if total_drift == 0 {
-                    println!("{}", style("✓").green());
+                    crate::outln!("{}", style("✓").green());
                 } else if args.fix {
-                    println!();
+                    crate::outln!();
                     match crate::cli::sync::fix_drift(&paths).await {
                         Ok(descriptions) if !descriptions.is_empty() => {
                             for desc in &descriptions {
-                                println!("    {} {}", style("✓").green(), desc);
+                                crate::outln!("    {} {}", style("✓").green(), desc);
                             }
                         }
                         Ok(_) => {
-                            println!("    {} no changes needed", style("✓").green());
+                            crate::outln!("    {} no changes needed", style("✓").green());
                         }
                         Err(e) => {
-                            println!("    {} sync failed: {}", style("✗").red(), e);
+                            crate::outln!("    {} sync failed: {}", style("✗").red(), e);
                             issues += 1;
                         }
                     }
                 } else {
-                    println!("{}", style(format!("{} drifted", total_drift)).yellow());
+                    crate::outln!("{}", style(format!("{} drifted", total_drift)).yellow());
                     if added > 0 {
-                        println!(
+                        crate::outln!(
                             "    {} {} in Homebrew but not tracked",
                             style(format!("{}", added)).yellow(),
                             if added == 1 { "package" } else { "packages" }
                         );
                     }
                     if removed > 0 {
-                        println!(
+                        crate::outln!(
                             "    {} {} tracked but not in Homebrew",
                             style(format!("{}", removed)).yellow(),
                             if removed == 1 { "package" } else { "packages" }
                         );
                     }
                     if changed > 0 {
-                        println!(
+                        crate::outln!(
                             "    {} {} with version mismatch",
                             style(format!("{}", changed)).yellow(),
                             if changed == 1 { "package" } else { "packages" }
                         );
                     }
-                    println!(
+                    crate::outln!(
                         "    {}",
                         style("Run 'stout sync' or 'stout doctor --fix' to reconcile").dim()
                     );
@@ -475,31 +475,31 @@ pub async fn run(args: Args) -> Result<()> {
                 }
             }
             _ => {
-                println!("{}", style("skipped").dim());
+                crate::outln!("{}", style("skipped").dim());
             }
         }
     } else {
-        println!("{}", style("skipped (no Cellar)").dim());
+        crate::outln!("{}", style("skipped (no Cellar)").dim());
     }
 
     // Check patchelf on Linux (required for ELF binary relocation)
     #[cfg(target_os = "linux")]
     {
-        print!("  Checking patchelf (ELF relocator)... ");
+        crate::outprint!("  Checking patchelf (ELF relocator)... ");
         if std::process::Command::new("patchelf")
             .arg("--version")
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
         {
-            println!("{}", style("✓").green());
+            crate::outln!("{}", style("✓").green());
         } else {
-            println!("{}", style("✗ not found").red());
-            println!(
+            crate::outln!("{}", style("✗ not found").red());
+            crate::outln!(
                 "    {}",
                 style("patchelf is required for Homebrew bottles to work on Linux").yellow()
             );
-            println!(
+            crate::outln!(
                 "    {}",
                 style("Install with: sudo apt install patchelf").dim()
             );
@@ -508,33 +508,33 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     // Check for unresolved placeholders and invalid signatures
-    print!("  Checking for unresolved placeholders... ");
+    crate::outprint!("  Checking for unresolved placeholders... ");
     std::io::stdout().flush().ok();
     if cellar_packages.is_none() {
-        println!("{}", style("skipped (no Cellar)").dim());
+        crate::outln!("{}", style("skipped (no Cellar)").dim());
     } else {
-        println!();
+        crate::outln!();
         // Use fix_upgrade_issues with should_fix flag to control behavior
         match fix_upgrade_issues(vec![], &paths, args.fix).await {
             Ok(results) => {
                 if args.fix {
                     // Report what was fixed
                     if results.placeholders_fixed > 0 {
-                        println!(
+                        crate::outln!(
                             "    {} Relocated {} placeholder files",
                             style("✓").green(),
                             results.placeholders_fixed
                         );
                     }
                     if results.signatures_fixed > 0 {
-                        println!(
+                        crate::outln!(
                             "    {} Re-signed {} files",
                             style("✓").green(),
                             results.signatures_fixed
                         );
                     }
                     if !results.packages_reinstalled.is_empty() {
-                        println!(
+                        crate::outln!(
                             "    {} Reinstalled {} corrupted package(s)",
                             style("✓").green(),
                             results.packages_reinstalled.len()
@@ -544,17 +544,17 @@ pub async fn run(args: Args) -> Result<()> {
                         && results.signatures_fixed == 0
                         && results.packages_reinstalled.is_empty()
                     {
-                        println!("    {} No issues found", style("✓").green());
+                        crate::outln!("    {} No issues found", style("✓").green());
                     }
                 } else {
                     // Report what needs fixing
                     if results.placeholders_fixed == 0 {
-                        println!(
+                        crate::outln!(
                             "    {} No unresolved placeholders found",
                             style("✓").green()
                         );
                     } else {
-                        println!(
+                        crate::outln!(
                             "    {} {} unresolved placeholders",
                             style("⚠").yellow(),
                             results.placeholders_fixed
@@ -566,20 +566,20 @@ pub async fn run(args: Args) -> Result<()> {
                     #[cfg(target_os = "macos")]
                     {
                         if results.packages_with_broken_sigs.is_empty() {
-                            println!("    {} No invalid signatures found", style("✓").green());
+                            crate::outln!("    {} No invalid signatures found", style("✓").green());
                         } else {
                             let total_sigs: usize = results
                                 .packages_with_broken_sigs
                                 .iter()
                                 .map(|(_, c)| c)
                                 .sum();
-                            println!(
+                            crate::outln!(
                                 "    {} {} files with invalid signatures",
                                 style("⚠").yellow(),
                                 total_sigs
                             );
                             for (name, count) in &results.packages_with_broken_sigs {
-                                println!("      {} {} ({} files)", style("•").dim(), name, count);
+                                crate::outln!("      {} {} ({} files)", style("•").dim(), name, count);
                             }
                             issues += 1;
                         }
@@ -591,7 +591,7 @@ pub async fn run(args: Args) -> Result<()> {
                     let has_broken_sigs = false;
 
                     if results.placeholders_fixed > 0 || has_broken_sigs {
-                        println!(
+                        crate::outln!(
                             "    {}",
                             style("Run 'stout doctor --fix' to fix all issues").dim()
                         );
@@ -599,7 +599,7 @@ pub async fn run(args: Args) -> Result<()> {
                 }
             }
             Err(e) => {
-                println!("    {} Failed to check issues: {}", style("✗").red(), e);
+                crate::outln!("    {} Failed to check issues: {}", style("✗").red(), e);
                 issues += 1;
             }
         }
@@ -612,7 +612,7 @@ pub async fn run(args: Args) -> Result<()> {
     {
         use rayon::prelude::*;
 
-        print!("  Checking dynamic library dependencies... ");
+        crate::outprint!("  Checking dynamic library dependencies... ");
         std::io::stdout().flush().ok();
 
         if let Some(ref cellar_packages) = cellar_packages {
@@ -637,9 +637,9 @@ pub async fn run(args: Args) -> Result<()> {
                 .collect();
 
             if affected.is_empty() {
-                println!("{}", style("✓").green());
+                crate::outln!("{}", style("✓").green());
             } else if args.fix {
-                println!();
+                crate::outln!();
                 // Derive unique missing dependency package names from the opt/Cellar paths
                 let mut seen_pkgs = std::collections::HashSet::new();
                 let mut missing_pkgs: Vec<String> = Vec::new();
@@ -653,13 +653,13 @@ pub async fn run(args: Args) -> Result<()> {
                     }
                 }
                 if missing_pkgs.is_empty() {
-                    println!(
+                    crate::outln!(
                         "    {} could not determine packages to install",
                         style("✗").red()
                     );
                     issues += 1;
                 } else {
-                    println!(
+                    crate::outln!(
                         "    {} Installing {} missing {}...",
                         style("→").cyan(),
                         missing_pkgs.len(),
@@ -670,20 +670,20 @@ pub async fn run(args: Args) -> Result<()> {
                         }
                     );
                     for pkg in &missing_pkgs {
-                        println!("      {} {}", style("•").dim(), pkg);
+                        crate::outln!("      {} {}", style("•").dim(), pkg);
                     }
                     let install_args = crate::cli::install::Args {
                         formulas: missing_pkgs,
                         ..Default::default()
                     };
                     if let Err(e) = crate::cli::install::run(install_args).await {
-                        println!("    {} Install failed: {}", style("✗").red(), e);
+                        crate::outln!("    {} Install failed: {}", style("✗").red(), e);
                         issues += 1;
                     }
                 }
             } else {
                 let total_missing: usize = affected.iter().map(|(_, m)| m.len()).sum();
-                println!(
+                crate::outln!(
                     "{}",
                     style(format!(
                         "{} missing dylib(s) across {} package(s)",
@@ -693,38 +693,38 @@ pub async fn run(args: Args) -> Result<()> {
                     .yellow()
                 );
                 for (name, missing) in &affected {
-                    println!(
+                    crate::outln!(
                         "    {} {} ({} missing dylib(s))",
                         style("⚠").yellow(),
                         name,
                         missing.len()
                     );
                     for dylib in missing {
-                        println!("      {} {}", style("•").dim(), dylib);
+                        crate::outln!("      {} {}", style("•").dim(), dylib);
                     }
                 }
-                println!(
+                crate::outln!(
                     "    {}",
                     style("Run 'stout doctor --fix' to install missing dependencies, or 'stout upgrade <package>' if the dependency soname changed").dim()
                 );
                 issues += 1;
             }
         } else {
-            println!("{}", style("skipped (no Cellar)").dim());
+            crate::outln!("{}", style("skipped (no Cellar)").dim());
         }
     }
 
     // Summary
-    println!();
+    crate::outln!();
     if issues == 0 {
-        println!("{}", style("Your system is ready to brew!").green().bold());
+        crate::outln!("{}", style("Your system is ready to brew!").green().bold());
     } else {
-        println!(
+        crate::outln!(
             "{}",
             style(format!("Found {} issue(s)", issues)).yellow().bold()
         );
     }
-    println!();
+    crate::outln!();
 
     Ok(())
 }

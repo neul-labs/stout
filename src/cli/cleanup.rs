@@ -46,7 +46,7 @@ pub async fn run(args: Args) -> Result<()> {
     let mut total_freed: u64 = 0;
     let mut items_removed: usize = 0;
 
-    println!("\n{}...", style("Cleaning up").cyan());
+    crate::outln!("\n{}...", style("Cleaning up").cyan());
 
     // Handle --prune-prefix separately
     if args.prune_prefix {
@@ -80,7 +80,7 @@ pub async fn run(args: Args) -> Result<()> {
                     .clean(max_age_secs)
                     .context("Failed to clean download cache")?;
                 if freed > 0 {
-                    println!(
+                    crate::outln!(
                         "  {} Removed stale downloads: {}",
                         style("✓").green(),
                         format_bytes(freed)
@@ -104,7 +104,7 @@ pub async fn run(args: Args) -> Result<()> {
         } else {
             let freed = clean_files(&cask_cache_dir, Some(max_age_secs), false, false)?.0;
             if freed > 0 {
-                println!(
+                crate::outln!(
                     "  {} Removed stale cask artifacts: {}",
                     style("✓").green(),
                     format_bytes(freed)
@@ -129,23 +129,23 @@ pub async fn run(args: Args) -> Result<()> {
     // Summary
     if args.dry_run {
         if total_freed > 0 || items_removed > 0 {
-            println!(
+            crate::outln!(
                 "\n{} Would free {} ({} items)",
                 style("Dry run:").yellow(),
                 format_bytes(total_freed),
                 items_removed
             );
         } else {
-            println!("\n{}", style("Nothing to clean up.").dim());
+            crate::outln!("\n{}", style("Nothing to clean up.").dim());
         }
     } else if total_freed > 0 {
-        println!(
+        crate::outln!(
             "\n{} Freed {}",
             style("Cleaned up").green().bold(),
             format_bytes(total_freed)
         );
     } else {
-        println!("\n{}", style("Nothing to clean up.").dim());
+        crate::outln!("\n{}", style("Nothing to clean up.").dim());
     }
 
     Ok(())
@@ -195,20 +195,20 @@ fn clean_files(
 
         if announce {
             match age {
-                Some(age) if max_age_secs.is_some() => println!(
+                Some(age) if max_age_secs.is_some() => crate::outln!(
                     "  {} {} ({}, {} days old)",
                     style("Would remove:").yellow(),
                     filename,
                     format_bytes(size),
                     age.as_secs() / 86400
                 ),
-                _ if dry_run => println!(
+                _ if dry_run => crate::outln!(
                     "  {} {} ({})",
                     style("Would remove:").yellow(),
                     filename,
                     format_bytes(size)
                 ),
-                _ => println!(
+                _ => crate::outln!(
                     "  {} Removed {} ({})",
                     style("✓").green(),
                     filename,
@@ -242,7 +242,7 @@ fn clean_json_cache(paths: &Paths, dry_run: bool) -> Result<(u64, usize)> {
     }
 
     if count > 0 && !dry_run {
-        println!(
+        crate::outln!(
             "  {} Cleared JSON cache: {}",
             style("✓").green(),
             format_bytes(total_size)
@@ -334,7 +334,7 @@ fn scrub_old_versions(
             count += 1;
 
             if dry_run {
-                println!(
+                crate::outln!(
                     "  {} {}/{} ({})",
                     style("Would remove:").yellow(),
                     pkg_name,
@@ -343,7 +343,7 @@ fn scrub_old_versions(
                 );
             } else {
                 stout_install::remove_package(&paths.cellar, &pkg_name, &version)?;
-                println!(
+                crate::outln!(
                     "  {} Removed old version: {}/{} ({})",
                     style("✓").green(),
                     pkg_name,
@@ -387,7 +387,7 @@ fn prune_prefix_only(paths: &Paths, dry_run: bool) -> Result<(u64, usize)> {
     }
 
     if count > 0 && !dry_run {
-        println!("  {} Pruned {} broken symlinks", style("✓").green(), count);
+        crate::outln!("  {} Pruned {} broken symlinks", style("✓").green(), count);
     }
 
     Ok((total_size, count))
@@ -407,7 +407,7 @@ fn prune_broken_symlinks(dir: &Path, dry_run: bool) -> Result<(u64, usize)> {
             if !path.exists() {
                 count += 1;
                 if dry_run {
-                    println!(
+                    crate::outln!(
                         "  {} {} (broken symlink)",
                         style("Would remove:").yellow(),
                         path.display()

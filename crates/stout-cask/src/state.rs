@@ -18,6 +18,26 @@ pub struct InstalledCask {
     pub artifacts: Vec<InstalledArtifact>,
 }
 
+/// Sentinel stored when an imported cask's version could not be determined.
+/// Callers must treat this as "unknown", not as a comparable version.
+pub const UNKNOWN_CASK_VERSION: &str = "unknown";
+
+impl InstalledCask {
+    /// Record a cask that was imported from an existing Homebrew install.
+    ///
+    /// Imported casks carry no artifact list (stout did not install them) and
+    /// an unknown version when the Caskroom did not record one.
+    pub fn imported(version: Option<String>, installed_at: String) -> Self {
+        Self {
+            version: version.unwrap_or_else(|| UNKNOWN_CASK_VERSION.to_string()),
+            installed_at,
+            artifact_path: PathBuf::new(),
+            auto_updates: false,
+            artifacts: Vec::new(),
+        }
+    }
+}
+
 /// An artifact that was installed
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledArtifact {

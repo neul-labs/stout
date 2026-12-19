@@ -10,9 +10,6 @@ use crate::DEFAULT_INDEX_URL;
 use reqwest::Client;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-// Used by the signature tests below (via `use super::*`).
-#[allow(unused_imports)]
-use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, info, warn};
 
 /// Upper bound on a compressed index payload we will buffer in memory.
@@ -147,40 +144,35 @@ fn write_cache_entry(cache_path: &Path, contents: &str, expected_hash: Option<&s
 /// Validate a cached JSON entry against its sidecar and, when provided, the
 /// expected index hash. Returns false for a missing/foreign sidecar or a
 /// modified payload so the caller re-fetches.
-fn cache_entry_valid(cache_path: &Path, expected_hash: Option<&str>) -> bool {
+fn read_valid_cache_entry(cache_path: &Path, expected_hash: Option<&str>) -> Option<String> {
     // Without an index hash there is nothing binding the document to the
     // current index, so only trust it briefly (it may have come from the
     // Homebrew API fallback). Index updates clear the cache outright.
     if expected_hash.is_none() {
-        let Ok(meta) = std::fs::metadata(cache_path) else {
-            return false;
-        };
-        let Ok(modified) = meta.modified() else {
-            return false;
-        };
+        let meta = std::fs::metadata(cache_path).ok()?;
+        let modified = meta.modified().ok()?;
         if modified
             .elapsed()
             .map(|age| age.as_secs() > JSON_CACHE_TTL_SECS)
             .unwrap_or(false)
         {
-            return false;
+            return None;
         }
     }
 
-    let Ok(sidecar) = std::fs::read_to_string(cache_hash_path(cache_path)) else {
-        return false;
-    };
+    let sidecar = std::fs::read_to_string(cache_hash_path(cache_path)).ok()?;
     let mut lines = sidecar.lines();
     let file_hash = lines.next().unwrap_or("");
     let recorded_expected = lines.next().unwrap_or("");
 
     if expected_hash.is_some_and(|expected| recorded_expected != expected) {
-        return false;
+        return None;
     }
 
-    stout_util::sha256_file(cache_path)
-        .map(|hash| hash == file_hash)
-        .unwrap_or(false)
+    // Read and hash once; the caller parses this same buffer.
+    let contents = std::fs::read_to_string(cache_path).ok()?;
+    let hash = stout_util::sha256_bytes(contents.as_bytes());
+    (hash == file_hash).then_some(contents)
 }
 
 /// Validate a package name for safe use in file paths
@@ -939,11 +931,8 @@ impl IndexSync {
         // recorded digest (and, if known, the expected index hash). The cache
         // is cleared whenever the index is updated, so it cannot pin stale
         // metadata indefinitely.
-        if cache_entry_valid(&cache_path, expected_hash) {
-            match std::fs::read_to_string(&cache_path)
-                .map_err(Error::from)
-                .and_then(|cached| serde_json::from_str(&cached).map_err(Error::from))
-            {
+        if let Some(cached) = read_valid_cache_entry(&cache_path, expected_hash) {
+            match serde_json::from_str(&cached).map_err(Error::from) {
                 Ok(formula) => {
                     debug!("Using cached formula for {}", name);
                     return Ok(formula);
@@ -1088,11 +1077,8 @@ impl IndexSync {
             .join(format!("{}.json", safe_token));
 
         // Check cache (see `fetch_formula_cached` for the validation rationale).
-        if cache_entry_valid(&cache_path, expected_hash) {
-            match std::fs::read_to_string(&cache_path)
-                .map_err(Error::from)
-                .and_then(|cached| serde_json::from_str(&cached).map_err(Error::from))
-            {
+        if let Some(cached) = read_valid_cache_entry(&cache_path, expected_hash) {
+            match serde_json::from_str(&cached).map_err(Error::from) {
                 Ok(cask) => {
                     debug!("Using cached cask for {}", token);
                     return Ok(cask);
@@ -1247,6 +1233,7 @@ impl IndexSync {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{SystemTime, UNIX_EPOCH};
     use super::*;
     use crate::signature::canonical_signed_string;
     use ed25519_dalek::{Signer, SigningKey};

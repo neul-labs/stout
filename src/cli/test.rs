@@ -38,11 +38,11 @@ pub async fn run(args: Args) -> Result<()> {
     };
 
     if packages.is_empty() {
-        println!("{}", style("No packages to test.").dim());
+        crate::outln!("{}", style("No packages to test.").dim());
         return Ok(());
     }
 
-    println!(
+    crate::outln!(
         "\n{} {} packages...\n",
         style("Testing").cyan().bold(),
         packages.len()
@@ -55,7 +55,7 @@ pub async fn run(args: Args) -> Result<()> {
     for name in &packages {
         // Check if formula is installed
         if !installed.is_installed(name) {
-            println!(
+            crate::outln!(
                 "  {} {} {}",
                 style("○").dim(),
                 name,
@@ -74,7 +74,7 @@ pub async fn run(args: Args) -> Result<()> {
         ));
 
         if !install_path.exists() {
-            println!(
+            crate::outln!(
                 "  {} {} {}",
                 style("○").dim(),
                 name,
@@ -88,7 +88,7 @@ pub async fn run(args: Args) -> Result<()> {
         let bin_dir = install_path.join("bin");
         if !bin_dir.exists() {
             if verbose {
-                println!(
+                crate::outln!(
                     "  {} {} {}",
                     style("○").dim(),
                     name,
@@ -127,12 +127,12 @@ pub async fn run(args: Args) -> Result<()> {
                     tested = true;
                     all_passed = false;
                     if verbose {
-                        println!("    {} {} - {}", style("✗").red(), binary_name, e);
+                        crate::outln!("    {} {} - {}", style("✗").red(), binary_name, e);
                     }
                 } else {
                     tested = true;
                     if verbose {
-                        println!("    {} {}", style("✓").green(), binary_name);
+                        crate::outln!("    {} {}", style("✓").green(), binary_name);
                     }
                 }
             }
@@ -141,7 +141,7 @@ pub async fn run(args: Args) -> Result<()> {
         if !tested {
             skipped_count += 1;
             if verbose {
-                println!(
+                crate::outln!(
                     "  {} {} {}",
                     style("○").dim(),
                     name,
@@ -150,7 +150,7 @@ pub async fn run(args: Args) -> Result<()> {
             }
         } else if all_passed {
             success_count += 1;
-            println!(
+            crate::outln!(
                 "  {} {} {}",
                 style("✓").green(),
                 name,
@@ -158,7 +158,7 @@ pub async fn run(args: Args) -> Result<()> {
             );
         } else {
             failure_count += 1;
-            println!(
+            crate::outln!(
                 "  {} {} {}",
                 style("✗").red(),
                 name,
@@ -169,9 +169,9 @@ pub async fn run(args: Args) -> Result<()> {
 
     let elapsed = start.elapsed();
 
-    println!();
+    crate::outln!();
     if failure_count == 0 {
-        println!(
+        crate::outln!(
             "{} {} passed, {} skipped in {:.1}s",
             style("✓").green().bold(),
             success_count,
@@ -179,7 +179,7 @@ pub async fn run(args: Args) -> Result<()> {
             elapsed.as_secs_f64()
         );
     } else {
-        println!(
+        crate::outln!(
             "{} {} passed, {} failed, {} skipped in {:.1}s",
             style("!").yellow().bold(),
             success_count,

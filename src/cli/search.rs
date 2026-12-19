@@ -32,10 +32,7 @@ pub async fn run(args: Args) -> Result<()> {
         .context("Failed to open index. Run 'stout update' first.")?;
 
     if !db.is_initialized()? {
-        eprintln!(
-            "{} Index not initialized. Run 'stout update' first.",
-            style("error:").red().bold()
-        );
+        crate::output::report_error("Index not initialized. Run 'stout update' first.");
         std::process::exit(1);
     }
 

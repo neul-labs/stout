@@ -165,6 +165,11 @@ impl Database {
         if fts_query.is_empty() {
             return Ok(Vec::new());
         }
+        self.search_fts(&fts_query, limit)
+    }
+
+    /// Run an FTS query that has already been prepared/escaped.
+    pub(crate) fn search_fts(&self, fts_query: &str, limit: usize) -> Result<Vec<FormulaInfo>> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT f.name, f.version, f.revision, f.desc, f.homepage, f.license, f.tap,
@@ -235,7 +240,10 @@ impl Database {
     pub fn get_dependencies(&self, formula: &str) -> Result<Vec<Dependency>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT dep_name, dep_type FROM dependencies WHERE formula = ?")?;
+            .prepare_cached(
+                "SELECT dep_name, dep_type FROM dependencies WHERE formula = ? \
+                 ORDER BY dep_name",
+            )?;
 
         let deps = stmt
             .query_map([formula], |row| {

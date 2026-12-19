@@ -59,13 +59,15 @@ fn reconcile_state(paths: &stout_state::Paths, dry_run: bool) -> Result<()> {
     }
 
     crate::outln!("\n{}...", style("Reconciling state").cyan());
-    let sync_changes = crate::cli::sync::detect_drift(&InstalledPackages::load(paths)?, paths)?;
+    // Load once: both drift detection and apply operate on the same snapshot,
+    // and a second load would rescan the Cellar for nothing.
+    let mut installed = InstalledPackages::load(paths)?;
+    let sync_changes = crate::cli::sync::detect_drift(&installed, paths)?;
     if sync_changes.is_empty() {
         crate::outln!("  {} State is in sync", style("✓").green());
         return Ok(());
     }
 
-    let mut installed = InstalledPackages::load(paths)?;
     // `apply_changes` writes the reconciled state itself, under the state lock.
     if let Ok(count) = crate::cli::sync::apply_changes(&mut installed, &sync_changes, paths, false)
     {
@@ -289,25 +291,12 @@ fn take_already_upgraded(
             for candidate in &already_upgraded {
                 // Store the *bare* version with the revision kept separately.
                 let (bare, revision) = split_version_revision(&candidate.new_version);
-                if let Some(existing) = state.get(&candidate.name) {
-                    let existing = existing.clone();
-                    state.add_imported(
-                        &candidate.name,
-                        &bare,
-                        revision,
-                        candidate.explicitly_requested,
-                        &existing.installed_by,
-                        &existing.installed_at,
-                        existing.dependencies.clone(),
-                    );
-                } else {
-                    state.add(
-                        &candidate.name,
-                        &bare,
-                        revision,
-                        candidate.explicitly_requested,
-                    );
-                }
+                state.set_installed_version(
+                    &candidate.name,
+                    &bare,
+                    revision,
+                    candidate.explicitly_requested,
+                );
             }
         })?;
     }
@@ -419,9 +408,22 @@ pub async fn run(args: Args) -> Result<()> {
 
     let mut index_refreshed = false;
 
+    // Prefetch each formula's JSON concurrently; these fetches are independent.
+    let fetch_names: Vec<String> = upgradable
+        .iter()
+        .map(|candidate| candidate.name.clone())
+        .collect();
+    let mut prefetched: std::collections::HashMap<
+        String,
+        std::result::Result<Formula, String>,
+    > = super::pipeline::fetch_indexed_formulas(&db, &sync, &fetch_names, 8)
+        .await?
+        .into_iter()
+        .collect();
+
     for candidate in upgradable {
-        match super::pipeline::fetch_indexed_formula(&db, &sync, &candidate.name).await {
-            Ok(formula) => {
+        match prefetched.remove(&candidate.name) {
+            Some(Ok(formula)) => {
                 // Verify formula version matches expected version from index.
                 // Compare effective versions (with _N revision suffix) so that
                 // rebuilds of the same base version are handled correctly.
@@ -522,8 +524,14 @@ pub async fn run(args: Args) -> Result<()> {
                     }
                 }
             }
-            Err(e) => {
-                failed_fetches.push((candidate.name.clone(), e.to_string()));
+            Some(Err(e)) => {
+                failed_fetches.push((candidate.name.clone(), e));
+            }
+            None => {
+                failed_fetches.push((
+                    candidate.name.clone(),
+                    "formula JSON was not fetched".to_string(),
+                ));
             }
         }
     }
@@ -574,6 +582,11 @@ pub async fn run(args: Args) -> Result<()> {
 
         // Upgrade all packages
         crate::outln!("\n{}...", style("Upgrading").cyan());
+
+        // Successful upgrades are persisted in one state update after the
+        // loop: updating per package would rescan the Cellar and fsync the
+        // state file for every package.
+        let mut state_updates: Vec<(String, String, bool, Option<String>)> = Vec::new();
 
         for ((candidate, formula), bottle_path) in
             formulas_to_upgrade.iter().zip(bottle_paths.iter())
@@ -688,43 +701,15 @@ pub async fn run(args: Args) -> Result<()> {
                 warn!("Failed to write receipt for {}: {}", candidate.name, e);
             }
 
-            // Update state, storing the *bare* version with the revision kept
-            // separately, and preserving dependencies / provenance from the
-            // previous install (mirrors the external-upgrade branch above).
-            //
-            // The download, extraction and linking above happen outside the
-            // state lock; only this short read-modify-write takes it, so a
-            // concurrent run's entries are preserved.
-            let (bare, revision) = split_version_revision(&candidate.new_version);
-            let bottle_sha256 = formula
-                .bottle_for_platform(&platform)
-                .map(|bottle| bottle.sha256.clone());
-            InstalledPackages::update(&paths, |state| {
-                if let Some(existing) = state.get(&candidate.name) {
-                    let existing = existing.clone();
-                    state.add_imported(
-                        &candidate.name,
-                        &bare,
-                        revision,
-                        candidate.explicitly_requested,
-                        &existing.installed_by,
-                        &existing.installed_at,
-                        existing.dependencies.clone(),
-                    );
-                } else {
-                    state.add(
-                        &candidate.name,
-                        &bare,
-                        revision,
-                        candidate.explicitly_requested,
-                    );
-                }
-                if let Some(sha) = bottle_sha256 {
-                    if let Some(pkg) = state.packages.get_mut(&candidate.name) {
-                        pkg.bottle_sha256 = Some(sha);
-                    }
-                }
-            })?;
+            // Defer the state write to one batched update after the loop.
+            state_updates.push((
+                candidate.name.clone(),
+                candidate.new_version.clone(),
+                candidate.explicitly_requested,
+                formula
+                    .bottle_for_platform(&platform)
+                    .map(|bottle| bottle.sha256.clone()),
+            ));
 
             crate::outln!(
                 "  {} {} {} → {}",
@@ -735,6 +720,26 @@ pub async fn run(args: Args) -> Result<()> {
             );
             formulas_upgraded += 1;
         }
+
+        // Store the *bare* version with the revision kept separately, and
+        // preserve dependencies / provenance from the previous install
+        // (mirrors the external-upgrade branch above).
+        InstalledPackages::update(&paths, |state| {
+            for (name, new_version, explicitly_requested, bottle_sha256) in &state_updates {
+                let (bare, revision) = split_version_revision(new_version);
+                state.set_installed_version(
+                    name,
+                    &bare,
+                    revision,
+                    *explicitly_requested,
+                );
+                if let Some(sha) = bottle_sha256 {
+                    if let Some(pkg) = state.packages.get_mut(name) {
+                        pkg.bottle_sha256 = Some(sha.clone());
+                    }
+                }
+            }
+        })?;
     } // end if !bottle_specs.is_empty()
 
     // Upgrade casks if any

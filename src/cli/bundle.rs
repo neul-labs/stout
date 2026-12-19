@@ -165,17 +165,17 @@ fn default_tap_url(name: &str) -> String {
 }
 
 async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Result<()> {
-    println!("{} {}...", style("Parsing").cyan(), brewfile_path.display());
+    crate::outln!("{} {}...", style("Parsing").cyan(), brewfile_path.display());
 
     let brewfile = parse_brewfile(brewfile_path, trust)
         .context(format!("Failed to parse {}", brewfile_path.display()))?;
 
     if brewfile.is_empty() {
-        println!("{}", style("Brewfile is empty").yellow());
+        crate::outln!("{}", style("Brewfile is empty").yellow());
         return Ok(());
     }
 
-    println!(
+    crate::outln!(
         "Found {} entries ({} taps, {} brews, {} casks)",
         brewfile.entry_count(),
         brewfile.taps.len(),
@@ -225,49 +225,49 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
 
     // Show what would be done
     if !taps_to_add.is_empty() {
-        println!("\n{}:", style("Taps to add").bold());
+        crate::outln!("\n{}:", style("Taps to add").bold());
         for tap in &taps_to_add {
-            println!("  {} {}", style("+").green(), tap.name);
+            crate::outln!("  {} {}", style("+").green(), tap.name);
         }
     }
 
     if !formulas_to_install.is_empty() {
-        println!("\n{}:", style("Formulas to install").bold());
+        crate::outln!("\n{}:", style("Formulas to install").bold());
         for brew in &formulas_to_install {
-            println!("  {} {}", style("+").green(), brew.name);
+            crate::outln!("  {} {}", style("+").green(), brew.name);
         }
     }
 
     if !casks_to_install.is_empty() {
-        println!("\n{}:", style("Casks to install").bold());
+        crate::outln!("\n{}:", style("Casks to install").bold());
         for cask in &casks_to_install {
-            println!("  {} {}", style("+").green(), cask.name);
+            crate::outln!("  {} {}", style("+").green(), cask.name);
         }
     }
 
     if taps_to_add.is_empty() && formulas_to_install.is_empty() && casks_to_install.is_empty() {
-        println!("\n{}", style("All packages are already installed.").green());
+        crate::outln!("\n{}", style("All packages are already installed.").green());
         return Ok(());
     }
 
     if args.dry_run {
-        println!("\n{}", style("Dry run - no changes made.").yellow());
+        crate::outln!("\n{}", style("Dry run - no changes made.").yellow());
         return Ok(());
     }
 
     // Add any missing taps so formula/cask installs can resolve them.
     if !taps_to_add.is_empty() {
-        println!("\n{}...", style("Adding taps").cyan());
+        crate::outln!("\n{}...", style("Adding taps").cyan());
 
         // Apply all missing taps in one locked read-modify-write: the tap list
         // is small, so nothing slow happens while the state lock is held and a
         // concurrent `stout tap add` is preserved.
         TapManager::update(&paths, |tap_manager| {
             for tap in &taps_to_add {
-                println!("  {} {}...", style("Adding").cyan(), tap.name);
+                crate::outln!("  {} {}...", style("Adding").cyan(), tap.name);
 
                 if tap_manager.contains(&tap.name) {
-                    println!("    {} already added", style("•").dim());
+                    crate::outln!("    {} already added", style("•").dim());
                     continue;
                 }
 
@@ -288,7 +288,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
     // Install formulas through the real install path so artifacts are
     // actually downloaded, verified, linked and recorded in state.
     if !formulas_to_install.is_empty() {
-        println!("\n{}...", style("Installing formulas").cyan());
+        crate::outln!("\n{}...", style("Installing formulas").cyan());
 
         let mut formula_names = Vec::new();
         let mut formula_failures = 0usize;
@@ -299,7 +299,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
             if is_tap || db.get_formula(&brew.name)?.is_some() {
                 formula_names.push(brew.name.clone());
             } else {
-                eprintln!("  {} Formula '{}' not found", style("✗").red(), brew.name);
+                crate::output::warn(format!("Formula '{}' not found", brew.name));
                 formula_failures += 1;
             }
         }
@@ -322,7 +322,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
 
     // Install casks
     if !casks_to_install.is_empty() {
-        println!("\n{}...", style("Installing casks").cyan());
+        crate::outln!("\n{}...", style("Installing casks").cyan());
 
         let sync = super::index_sync(&config, &paths)?;
         let cache_dir = paths.stout_dir.join("cache").join("casks");
@@ -337,7 +337,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
 
         let mut cask_failures = 0usize;
         for cask in casks_to_install {
-            println!("  {} {}...", style("Installing").cyan(), cask.name);
+            crate::outln!("  {} {}...", style("Installing").cyan(), cask.name);
 
             // Fetch full cask data, bound to the hash recorded in the index.
             let expected_hash = db.get_cask(&cask.name)?.and_then(|info| info.json_hash);
@@ -347,12 +347,10 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
             {
                 Ok(c) => c,
                 Err(e) => {
-                    eprintln!(
-                        "  {} Failed to fetch cask '{}': {}",
-                        style("✗").red(),
-                        cask.name,
-                        e
-                    );
+                    crate::output::warn(format!(
+                        "Failed to fetch cask '{}': {}",
+                        cask.name, e
+                    ));
                     cask_failures += 1;
                     continue;
                 }
@@ -360,7 +358,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
 
             match install_cask(&full_cask, &paths, &options).await {
                 Ok(path) => {
-                    println!(
+                    crate::outln!(
                         "  {} {} installed to {}",
                         style("✓").green(),
                         cask.name,
@@ -368,12 +366,10 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
                     );
                 }
                 Err(e) => {
-                    eprintln!(
-                        "  {} Failed to install '{}': {}",
-                        style("✗").red(),
-                        cask.name,
-                        e
-                    );
+                    crate::output::warn(format!(
+                        "Failed to install '{}': {}",
+                        cask.name, e
+                    ));
                     cask_failures += 1;
                 }
             }
@@ -383,7 +379,7 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
         }
     }
 
-    println!("\n{}", style("Bundle install complete.").green().bold());
+    crate::outln!("\n{}", style("Bundle install complete.").green().bold());
     Ok(())
 }
 
@@ -422,10 +418,10 @@ async fn run_dump(brewfile_path: &Path, args: DumpArgs) -> Result<()> {
     let content = Brewfile::generate(&taps, &formulas, &casks);
 
     if args.stdout {
-        print!("{}", content);
+        crate::outprint!("{}", content);
     } else {
         stout_state::write_atomic(brewfile_path, &content)?;
-        println!("{} {}", style("Created").green(), brewfile_path.display());
+        crate::outln!("{} {}", style("Created").green(), brewfile_path.display());
     }
 
     Ok(())
@@ -456,27 +452,27 @@ async fn run_check(brewfile_path: &Path, _args: CheckArgs, trust: bool) -> Resul
     }
 
     if missing_formulas.is_empty() && missing_casks.is_empty() {
-        println!("{} All dependencies are satisfied.", style("✓").green());
+        crate::outln!("{} All dependencies are satisfied.", style("✓").green());
         return Ok(());
     }
 
     if (crate::output::is_verbose() || !missing_formulas.is_empty()) && !missing_formulas.is_empty()
     {
-        println!("{}:", style("Missing formulas").yellow());
+        crate::outln!("{}:", style("Missing formulas").yellow());
         for name in &missing_formulas {
-            println!("  {} {}", style("•").dim(), name);
+            crate::outln!("  {} {}", style("•").dim(), name);
         }
     }
 
     if (crate::output::is_verbose() || !missing_casks.is_empty()) && !missing_casks.is_empty() {
-        println!("{}:", style("Missing casks").yellow());
+        crate::outln!("{}:", style("Missing casks").yellow());
         for name in &missing_casks {
-            println!("  {} {}", style("•").dim(), name);
+            crate::outln!("  {} {}", style("•").dim(), name);
         }
     }
 
     let total_missing = missing_formulas.len() + missing_casks.len();
-    println!(
+    crate::outln!(
         "\n{} {} dependencies are missing. Run 'stout bundle install' to install.",
         style("✗").red(),
         total_missing
@@ -498,35 +494,35 @@ async fn run_list(brewfile_path: &Path, args: ListArgs, trust: bool) -> Result<(
     let filter_type = args.r#type.as_deref();
 
     if (show_all || filter_type == Some("tap")) && !brewfile.taps.is_empty() {
-        println!("{}:", style("Taps").bold());
+        crate::outln!("{}:", style("Taps").bold());
         for tap in &brewfile.taps {
-            println!("  {}", tap.name);
+            crate::outln!("  {}", tap.name);
         }
-        println!();
+        crate::outln!();
     }
 
     if (show_all || filter_type == Some("brew")) && !brewfile.brews.is_empty() {
-        println!("{}:", style("Formulas").bold());
+        crate::outln!("{}:", style("Formulas").bold());
         for brew in &brewfile.brews {
-            println!("  {}", brew.name);
+            crate::outln!("  {}", brew.name);
         }
-        println!();
+        crate::outln!();
     }
 
     if (show_all || filter_type == Some("cask")) && !brewfile.casks.is_empty() {
-        println!("{}:", style("Casks").bold());
+        crate::outln!("{}:", style("Casks").bold());
         for cask in &brewfile.casks {
-            println!("  {}", cask.name);
+            crate::outln!("  {}", cask.name);
         }
-        println!();
+        crate::outln!();
     }
 
     if (show_all || filter_type == Some("mas")) && !brewfile.mas.is_empty() {
-        println!("{}:", style("Mac App Store").bold());
+        crate::outln!("{}:", style("Mac App Store").bold());
         for mas in &brewfile.mas {
-            println!("  {} ({})", mas.name, mas.id);
+            crate::outln!("  {} ({})", mas.name, mas.id);
         }
-        println!();
+        crate::outln!();
     }
 
     Ok(())
@@ -560,26 +556,26 @@ async fn run_cleanup(brewfile_path: &Path, args: CleanupArgs, trust: bool) -> Re
         .collect();
 
     if extra_formulas.is_empty() && extra_casks.is_empty() {
-        println!("{} No extra packages to remove.", style("✓").green());
+        crate::outln!("{} No extra packages to remove.", style("✓").green());
         return Ok(());
     }
 
     if !extra_formulas.is_empty() {
-        println!("{}:", style("Extra formulas to remove").yellow());
+        crate::outln!("{}:", style("Extra formulas to remove").yellow());
         for name in &extra_formulas {
-            println!("  {} {}", style("-").red(), name);
+            crate::outln!("  {} {}", style("-").red(), name);
         }
     }
 
     if !extra_casks.is_empty() {
-        println!("{}:", style("Extra casks to remove").yellow());
+        crate::outln!("{}:", style("Extra casks to remove").yellow());
         for token in &extra_casks {
-            println!("  {} {}", style("-").red(), token);
+            crate::outln!("  {} {}", style("-").red(), token);
         }
     }
 
     if args.dry_run {
-        println!("\n{}", style("Dry run - no changes made.").yellow());
+        crate::outln!("\n{}", style("Dry run - no changes made.").yellow());
         return Ok(());
     }
 

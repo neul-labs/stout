@@ -293,14 +293,11 @@ pub async fn run(args: Args) -> Result<()> {
             StateUpdate::Stable { bottle_sha256 } => {
                 // Preserve requested status, install provenance and dependency
                 // list recorded by the original install.
-                state.add_imported(
+                state.set_installed_version(
                     name,
                     &formula.version,
                     formula.revision,
                     old_pkg.requested,
-                    &old_pkg.installed_by,
-                    &old_pkg.installed_at,
-                    old_pkg.dependencies.clone(),
                 );
                 // Store bottle SHA256 for future reinstall optimization
                 if let Some(sha) = bottle_sha256 {
