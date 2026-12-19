@@ -316,8 +316,7 @@ impl MirrorClient {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let mut tmp =
-            tempfile::NamedTempFile::new_in(parent).map_err(|e| Error::CreateDir(e))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(Error::CreateDir)?;
         let mut total: u64 = 0;
         {
             use std::io::Write as _;
@@ -452,6 +451,9 @@ mod tests {
 
         let dest = dir.path().join("out");
         std::fs::create_dir_all(&dest).unwrap();
-        assert!(client.download_bottle("jq", "arm64_sonoma", &dest).await.is_err());
+        assert!(client
+            .download_bottle("jq", "arm64_sonoma", &dest)
+            .await
+            .is_err());
     }
 }

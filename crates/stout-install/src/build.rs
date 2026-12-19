@@ -5,7 +5,10 @@
 
 use crate::error::{BuildError, Error, Result};
 use std::io::Read;
-use std::{path::{Path, PathBuf}, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 use tracing::{debug, info};
 
 /// Maximum total decompressed size of a source archive.

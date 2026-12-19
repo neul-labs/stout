@@ -1,7 +1,7 @@
 //! Tests for stout-install
 
 use crate::error::Error;
-use crate::extract::{extract_bottle, remove_package};
+use crate::extract::{extract_bottle, relocate_bottle, remove_package};
 use crate::link::{link_package, unlink_package};
 use crate::receipt::{read_receipt, write_receipt, InstallReceipt, RuntimeDependency};
 use flate2::write::GzEncoder;
@@ -578,6 +578,137 @@ fn test_extract_rejects_cross_package_entries() {
 }
 
 #[test]
+fn test_relocate_preserves_hardlinks() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path().join("prefix");
+    let lib = prefix.join("Cellar/foo/1.0/lib");
+    std::fs::create_dir_all(&lib).unwrap();
+
+    let primary = lib.join("libfoo.so");
+    std::fs::write(&primary, b"@@HOMEBREW_PREFIX@@/lib\n").unwrap();
+    let sibling = lib.join("libfoo.so.1");
+    std::fs::hard_link(&primary, &sibling).unwrap();
+
+    let relocated = relocate_bottle(prefix.join("Cellar/foo/1.0"), &prefix).unwrap();
+    assert_eq!(relocated, 1);
+
+    let expected = format!("{}/lib\n", prefix.display());
+    assert_eq!(std::fs::read_to_string(&primary).unwrap(), expected);
+    assert_eq!(std::fs::read_to_string(&sibling).unwrap(), expected);
+    assert_eq!(
+        std::fs::metadata(&primary).unwrap().ino(),
+        std::fs::metadata(&sibling).unwrap().ino(),
+        "hardlink was not restored"
+    );
+}
+
+#[test]
+fn test_extract_success_replaces_existing_keg() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let existing = cellar.join("wget/1.0.0/bin");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(existing.join("old"), b"stale").unwrap();
+
+    let bottle = tmp.path().join("new.tar.gz");
+    write_bottle(&bottle, &[file_header(b"wget/1.0.0/bin/wget", b"new")]);
+
+    let install_path = extract_bottle(&bottle, &cellar).unwrap();
+    assert_eq!(
+        std::fs::read(install_path.join("bin/wget")).unwrap(),
+        b"new"
+    );
+    assert!(!install_path.join("bin/old").exists());
+    let versions: Vec<_> = std::fs::read_dir(cellar.join("wget"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(versions, vec!["1.0.0".to_string()]);
+}
+
+#[test]
+fn test_extract_failure_restores_existing_keg() {
+    // A failed extraction must not destroy a working keg.
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let existing = cellar.join("wget/1.0.0/bin");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(existing.join("wget"), b"working").unwrap();
+
+    let bottle = tmp.path().join("bad.tar.gz");
+    write_bottle(
+        &bottle,
+        &[
+            file_header(b"wget/1.0.0/bin/wget", b"partial"),
+            file_header(b"../evil.txt", b"pwned"),
+        ],
+    );
+
+    let result = extract_bottle(&bottle, &cellar);
+    assert!(matches!(result, Err(Error::InvalidBottle(_))));
+    assert_eq!(
+        std::fs::read(cellar.join("wget/1.0.0/bin/wget")).unwrap(),
+        b"working"
+    );
+    // The backup must not linger as a bogus version.
+    let versions: Vec<_> = std::fs::read_dir(cellar.join("wget"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(versions, vec!["1.0.0".to_string()]);
+}
+
+#[test]
+fn test_extract_accepts_dot_prefix() {
+    // Tarballs created with `tar czf ... .` prefix entries with `./`; this
+    // must not defeat the keg-root prefix check.
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let bottle = tmp.path().join("dot.tar.gz");
+
+    write_bottle(
+        &bottle,
+        &[file_header(b"./wget/1.0.0/bin/wget", b"#!/bin/sh\n")],
+    );
+
+    let install_path = extract_bottle(&bottle, &cellar).unwrap();
+    assert_eq!(install_path, cellar.join("wget/1.0.0"));
+    assert!(install_path.join("bin/wget").is_file());
+}
+
+#[test]
+fn test_extract_rejects_entry_before_keg_root() {
+    // A single-component first entry must not be able to remove an unrelated
+    // installed keg before the `<name>/<version>` root is established.
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let existing = cellar.join("git/2.0.0/bin");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(existing.join("git"), b"real git").unwrap();
+
+    let bottle = tmp.path().join("unrooted.tar.gz");
+    write_bottle(
+        &bottle,
+        &[
+            file_header(b"git", b"evil"),
+            file_header(b"wget/1.0.0/bin/wget", b"x"),
+        ],
+    );
+
+    let result = extract_bottle(&bottle, &cellar);
+    assert!(matches!(result, Err(Error::InvalidBottle(_))));
+    assert_eq!(
+        std::fs::read(cellar.join("git/2.0.0/bin/git")).unwrap(),
+        b"real git"
+    );
+    assert!(!cellar.join("git").is_file());
+}
+
+#[test]
 fn test_extract_rejects_symlink_chain_escape() {
     // Lexically `bin/out -> esc/../../../etc/passwd` looks like it stays in
     // the prefix, but `esc -> ../../..` makes the OS resolve it outside.
@@ -646,7 +777,12 @@ fn test_extract_rejects_hardlink_escape() {
     let cellar = tmp.path().join("Cellar");
     let bottle = tmp.path().join("hardlink.tar.gz");
 
-    let abs = raw_header(b"wget/1.0.0/link", Some(b"/etc/passwd"), tar::EntryType::Link, 0);
+    let abs = raw_header(
+        b"wget/1.0.0/link",
+        Some(b"/etc/passwd"),
+        tar::EntryType::Link,
+        0,
+    );
     let parent = raw_header(
         b"wget/1.0.0/link2",
         Some(b"../../../../etc/passwd"),

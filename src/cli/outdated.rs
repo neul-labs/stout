@@ -24,11 +24,11 @@ pub struct Args {
     pub json: bool,
 
     /// Only list outdated formulas (not casks)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "cask")]
     pub formula: bool,
 
     /// Only list outdated casks
-    #[arg(long)]
+    #[arg(long, conflicts_with = "formula")]
     pub cask: bool,
 
     /// Also include auto-updating casks (auto_updates / version :latest)
@@ -133,7 +133,12 @@ pub async fn run(args: Args) -> Result<()> {
     if !args.formula {
         let cask_state_path = paths.stout_dir.join("casks.json");
         if let Ok(installed_casks) = stout_cask::InstalledCasks::load(&cask_state_path) {
+            let requested: std::collections::HashSet<&str> =
+                args.formulas.iter().map(String::as_str).collect();
             for (token, cask) in installed_casks.iter() {
+                if !requested.is_empty() && !requested.contains(token.as_str()) {
+                    continue;
+                }
                 if cask.version == "unknown" {
                     continue;
                 }

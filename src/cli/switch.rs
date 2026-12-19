@@ -81,7 +81,10 @@ pub async fn run(args: Args) -> Result<()> {
 
     if args.dry_run {
         crate::output::newline();
-        crate::output::say(format!("{} Dry run - no changes made", style("Note:").yellow()));
+        crate::output::say(format!(
+            "{} Dry run - no changes made",
+            style("Note:").yellow()
+        ));
         return Ok(());
     }
 
@@ -105,8 +108,7 @@ pub async fn run(args: Args) -> Result<()> {
     // Record history
     let mut history = PackageHistory::load(&paths)?;
     // Determine if this is upgrade or downgrade
-    if stout_audit::compare_versions(&args.version, &current_version)
-        == std::cmp::Ordering::Greater
+    if stout_audit::compare_versions(&args.version, &current_version) == std::cmp::Ordering::Greater
     {
         history.record_upgrade(&args.formula, &target_bare, target_rev, &current_version, 0);
     } else {

@@ -779,9 +779,7 @@ async fn install_formulas(
             if let Some(cellar_pkg) = scan_cellar_package(&paths.cellar, &step.name)? {
                 // Cellar directory names carry the revision suffix (`1.2.3_1`),
                 // so compare against the fully-qualified version string.
-                if cellar_pkg.version
-                    == version_string(&step.version, step.revision)
-                {
+                if cellar_pkg.version == version_string(&step.version, step.revision) {
                     // Already in Cellar at target version — register without downloading.
                     // Preserve existing installed_by if already tracked (stout didn't do the install).
                     if let Some(existing) = installed.get(&step.name) {
@@ -894,13 +892,11 @@ async fn install_formulas(
                 .await
                 .context(format!("Failed to re-fetch formula {}", step.name))?;
 
-            if version_string(
-                &fresh_formula.version,
-                fresh_formula.revision,
-            ) != fresh_db
-                .get_formula(&step.name)?
-                .map(|i| version_string(&i.version, i.revision))
-                .unwrap_or_default()
+            if version_string(&fresh_formula.version, fresh_formula.revision)
+                != fresh_db
+                    .get_formula(&step.name)?
+                    .map(|i| version_string(&i.version, i.revision))
+                    .unwrap_or_default()
             {
                 bail!(
                     "Formula version mismatch persists for {} after update. \
@@ -1642,4 +1638,3 @@ pub(crate) async fn resolve_casks(
 
     results
 }
-

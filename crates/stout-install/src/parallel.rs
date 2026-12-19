@@ -95,8 +95,7 @@ impl ParallelInstaller {
 
         // Store results by original index to avoid name-based reordering, which
         // is O(n^2) and ambiguous when package names repeat.
-        let mut slots: Vec<Option<(String, PathBuf)>> =
-            (0..bottles.len()).map(|_| None).collect();
+        let mut slots: Vec<Option<(String, PathBuf)>> = (0..bottles.len()).map(|_| None).collect();
 
         for (idx, bottle) in bottles.into_iter().enumerate() {
             let cellar = cellar.clone();

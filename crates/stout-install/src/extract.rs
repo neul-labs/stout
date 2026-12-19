@@ -4,9 +4,10 @@ use crate::error::{Error, Result};
 use flate2::read::GzDecoder;
 use memchr::memmem;
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tar::{Archive, EntryType};
@@ -256,6 +257,41 @@ fn remove_existing(dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Roll back a keg if extraction fails.
+///
+/// An existing keg is renamed aside before extraction and restored if anything
+/// goes wrong, so a corrupt or hostile bottle cannot destroy a working install
+/// or leave a half-populated keg that `scan_cellar` would report as installed.
+struct ExtractionRollback {
+    dest: Option<PathBuf>,
+    backup: Option<PathBuf>,
+    committed: bool,
+}
+
+impl Drop for ExtractionRollback {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let Some(dest) = &self.dest else {
+            return;
+        };
+        if let Err(e) = remove_existing(dest) {
+            warn!("Failed to remove partial keg {}: {}", dest.display(), e);
+        }
+        if let Some(backup) = &self.backup {
+            if let Err(e) = std::fs::rename(backup, dest) {
+                warn!(
+                    "Failed to restore previous keg {} -> {}: {}",
+                    backup.display(),
+                    dest.display(),
+                    e
+                );
+            }
+        }
+    }
+}
+
 /// Extract a bottle tarball to the Cellar
 ///
 /// Bottles are tarballs with structure: `<name>/<version>/...`
@@ -287,6 +323,11 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
     let mut install_rel: Option<PathBuf> = None;
     let mut hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut entry_count: usize = 0;
+    let mut rollback = ExtractionRollback {
+        dest: None,
+        backup: None,
+        committed: false,
+    };
 
     // Single-pass extraction: regular entries are extracted immediately,
     // hardlinks are collected and resolved in a post-pass. This is required
@@ -310,10 +351,23 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
         // Reject any path with `..`/root/prefix components up-front.
         validate_relative_path(&path)?;
 
-        // Determine install path from the first entry that has both a package
-        // name and version component (e.g. `wget/1.24.5/...`).
+        // Normalise away a leading `./` (common in tarballs) so it cannot
+        // defeat the keg-root prefix check below.
+        let rel: PathBuf = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+
+        // Determine install path from the first entry, which must establish
+        // the keg root (`<name>/<version>`). Entries seen before the root is
+        // known are otherwise unconstrained, and a bottle could use one (for
+        // example a single-component `git` file) to make `remove_existing`
+        // delete an unrelated installed package.
         if install_path.is_none() {
-            let normals: Vec<&std::ffi::OsStr> = path
+            let normals: Vec<&std::ffi::OsStr> = rel
                 .components()
                 .filter_map(|c| match c {
                     Component::Normal(s) => Some(s),
@@ -321,7 +375,14 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
                 })
                 .collect();
 
-            if normals.len() >= 2 {
+            if normals.len() < 2 {
+                return Err(Error::InvalidBottle(format!(
+                    "bottle entry '{}' is not inside a <name>/<version> keg",
+                    path.display()
+                )));
+            }
+
+            {
                 let pkg_name = normals[0].to_string_lossy();
                 let version = normals[1].to_string_lossy();
                 if !is_safe_component(&pkg_name) || !is_safe_component(&version) {
@@ -336,11 +397,24 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
 
                 let dest_path = cellar.join(&*pkg_name).join(&*version);
 
-                // Remove existing directory (from previous failed/partial install).
+                // Move an existing keg aside (restored on failure) instead of
+                // deleting it before the new archive has been validated.
                 if dest_path.symlink_metadata().is_ok() {
-                    debug!("Removing existing directory: {}", dest_path.display());
-                    remove_existing(&dest_path)?;
+                    let backup = dest_path.parent().unwrap_or(cellar).join(format!(
+                        ".{}.stout-old-{}",
+                        version,
+                        std::process::id()
+                    ));
+                    remove_existing(&backup)?;
+                    debug!(
+                        "Moving existing keg aside: {} -> {}",
+                        dest_path.display(),
+                        backup.display()
+                    );
+                    std::fs::rename(&dest_path, &backup)?;
+                    rollback.backup = Some(backup);
                 }
+                rollback.dest = Some(dest_path.clone());
 
                 install_rel = Some(PathBuf::from(&*pkg_name).join(&*version));
                 install_path = Some(dest_path);
@@ -351,7 +425,7 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
         // entry. Without this, a bottle could publish `wget/1.0/...` and then
         // smuggle `git/2.0/bin/git` into another installed package.
         if let Some(rel_root) = &install_rel {
-            if !path.starts_with(rel_root) {
+            if !rel.starts_with(rel_root) {
                 return Err(Error::InvalidBottle(format!(
                     "bottle entry '{}' is outside '{}'",
                     path.display(),
@@ -360,7 +434,7 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
             }
         }
 
-        let dest = cellar.join(&path);
+        let dest = cellar.join(&rel);
 
         // Reject writes that would traverse a symlink out of the keg. This is
         // checked at extraction time because later entries can create the
@@ -373,7 +447,7 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
             EntryType::Link => {
                 let link_target = entry.link_name()?.unwrap_or_default().into_owned();
                 validate_hardlink_target(cellar, &link_target)?;
-                hardlinks.push((path, link_target));
+                hardlinks.push((rel, link_target));
             }
             EntryType::Directory => {
                 create_dir_all_force(&dest)?;
@@ -479,6 +553,18 @@ pub fn extract_bottle(bottle_path: impl AsRef<Path>, cellar: impl AsRef<Path>) -
     let install_path = install_path.ok_or_else(|| {
         Error::InvalidBottle("Could not determine install path from bottle".to_string())
     })?;
+
+    // Extraction succeeded: keep the new keg and discard the old one.
+    rollback.committed = true;
+    if let Some(backup) = rollback.backup.take() {
+        if let Err(e) = remove_existing(&backup) {
+            warn!(
+                "Failed to remove old keg backup {}: {}",
+                backup.display(),
+                e
+            );
+        }
+    }
 
     info!("Extracted to {}", install_path.display());
     Ok(install_path)
@@ -708,27 +794,72 @@ pub fn relocate_bottle(install_path: impl AsRef<Path>, prefix: impl AsRef<Path>)
         }
     }
 
-    files.par_iter().for_each(|path| {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(_) => return,
+    // Group files by inode. Bottles may contain hardlinks (e.g.
+    // `libfoo.so` + `libfoo.so.1`); rewriting each name independently races on
+    // the shared inode, and an atomic rename would leave the sibling pointing
+    // at the old, still-placeholder bytes. Process one representative per
+    // inode, then restore sibling links if the inode changed.
+    let mut groups: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
+    for path in files {
+        if let Ok(metadata) = fs::symlink_metadata(&path) {
+            if metadata.is_file() {
+                groups
+                    .entry((metadata.dev(), metadata.ino()))
+                    .or_default()
+                    .push(path);
+            }
+        }
+    }
+    let groups: Vec<Vec<PathBuf>> = groups.into_values().collect();
+
+    groups.par_iter().for_each(|group| {
+        let Some(primary) = group.first() else {
+            return;
         };
 
-        if !metadata.is_file() {
-            return;
+        let modified = if is_elf_binary(primary) {
+            relocate_elf_binary(primary, &prefix_str).unwrap_or(false)
+        } else if is_macho_binary(primary) {
+            #[cfg(target_os = "macos")]
+            {
+                relocate_macho_binary(primary, &prefix_str, &cellar_str).unwrap_or(false)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        } else {
+            relocate_file(primary, &prefix_str, &cellar_str).unwrap_or(false)
+        };
+
+        if modified {
+            relocated_count.fetch_add(1, Ordering::Relaxed);
         }
 
-        if is_elf_binary(path) {
-            if relocate_elf_binary(path, &prefix_str).unwrap_or(false) {
-                relocated_count.fetch_add(1, Ordering::Relaxed);
+        // If the representative's inode changed (atomic write,
+        // install_name_tool, codesign), the siblings still reference the old
+        // bytes. Recreate them as hardlinks to the relocated file.
+        for sibling in &group[1..] {
+            let same_inode = match (fs::metadata(primary), fs::metadata(sibling)) {
+                (Ok(a), Ok(b)) => a.ino() == b.ino(),
+                _ => false,
+            };
+            if same_inode {
+                continue;
             }
-        } else if is_macho_binary(path) {
-            #[cfg(target_os = "macos")]
-            if relocate_macho_binary(path, &prefix_str, &cellar_str).unwrap_or(false) {
-                relocated_count.fetch_add(1, Ordering::Relaxed);
+            match fs::remove_file(sibling).and_then(|_| fs::hard_link(primary, sibling)) {
+                Ok(()) => debug!(
+                    "Restored hardlink {} -> {}",
+                    sibling.display(),
+                    primary.display()
+                ),
+                Err(e) => warn!(
+                    "Failed to restore hardlink {} -> {}: {}",
+                    sibling.display(),
+                    primary.display(),
+                    e
+                ),
             }
-        } else if relocate_file(path, &prefix_str, &cellar_str).unwrap_or(false) {
-            relocated_count.fetch_add(1, Ordering::Relaxed);
         }
     });
 
@@ -832,6 +963,33 @@ fn walkdir_recursive(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Stream a file looking for the Homebrew marker without buffering it whole.
+///
+/// Most files in a bottle (large assets, archives, libraries) contain no
+/// placeholders. Reading them fully into memory — in parallel across all CPUs
+/// — can exhaust RAM, so callers use this to skip them cheaply.
+fn file_contains_marker(path: &Path) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut carry: Vec<u8> = Vec::new();
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let mut window = Vec::with_capacity(carry.len() + n);
+        window.extend_from_slice(&carry);
+        window.extend_from_slice(&buf[..n]);
+        if memmem::find(&window, HOMEBREW_MARKER).is_some() {
+            return Ok(true);
+        }
+        let keep = HOMEBREW_MARKER.len().saturating_sub(1);
+        let start = window.len().saturating_sub(keep);
+        carry.clear();
+        carry.extend_from_slice(&window[start..]);
+    }
+}
+
 /// Relocate a single file, replacing Homebrew placeholders
 fn relocate_file(path: &Path, prefix: &str, cellar: &str) -> Result<bool> {
     let _guard = match WriteGuard::acquire(path) {
@@ -841,6 +999,21 @@ fn relocate_file(path: &Path, prefix: &str, cellar: &str) -> Result<bool> {
             return Ok(false);
         }
     };
+
+    // Cheap streaming pre-check: avoid loading large placeholder-free files
+    // into memory (relocation runs in parallel across every file in the keg).
+    match file_contains_marker(path) {
+        Ok(false) => return Ok(false),
+        Ok(true) => {}
+        Err(e) => {
+            warn!(
+                "Could not scan file for relocation: {}: {}",
+                path.display(),
+                e
+            );
+            return Ok(false);
+        }
+    }
 
     // Read the file
     let mut file = match File::open(path) {
@@ -1150,6 +1323,20 @@ fn relocate_macho_binary(path: &Path, prefix: &str, cellar: &str) -> Result<bool
         }
     };
 
+    // Cheap streaming pre-check before buffering the whole binary.
+    match file_contains_marker(path) {
+        Ok(false) => return Ok(false),
+        Ok(true) => {}
+        Err(e) => {
+            warn!(
+                "Could not scan Mach-O binary for relocation: {}: {}",
+                path.display(),
+                e
+            );
+            return Ok(false);
+        }
+    }
+
     // Read file and check for any Homebrew placeholders
     let mut file = match File::open(path) {
         Ok(f) => f,
@@ -1193,12 +1380,10 @@ fn relocate_macho_binary(path: &Path, prefix: &str, cellar: &str) -> Result<bool
                         .args(["-id", &new_path])
                         .arg(path)
                         .output(),
-                    MachLoadCommand::LoadDylib(_) => {
-                        tool_command("install_name_tool")
-                            .args(["-change", old_path, &new_path])
-                            .arg(path)
-                            .output()
-                    }
+                    MachLoadCommand::LoadDylib(_) => tool_command("install_name_tool")
+                        .args(["-change", old_path, &new_path])
+                        .arg(path)
+                        .output(),
                     MachLoadCommand::Rpath(_) => {
                         // Rpath needs delete + add (no in-place replace)
                         let del = tool_command("install_name_tool")
@@ -1410,10 +1595,10 @@ pub fn scan_cellar_unrelocated(
 /// directories need to be created.
 pub(crate) fn create_dir_all_force(path: &Path) -> std::io::Result<()> {
     fn symlinked(path: &Path) -> std::io::Error {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("refusing to create directory through symlink: {}", path.display()),
-        )
+        std::io::Error::other(format!(
+            "refusing to create directory through symlink: {}",
+            path.display()
+        ))
     }
 
     // Fast path: already a real directory. Use `symlink_metadata` so a planted

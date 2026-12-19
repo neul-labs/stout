@@ -286,10 +286,7 @@ mod tests {
     fn write_temp(bytes: &[u8], ext: &str) -> tempfile::NamedTempFile {
         use std::io::Write;
         let suffix = format!(".{}", ext);
-        let mut f = tempfile::Builder::new()
-            .suffix(&suffix)
-            .tempfile()
-            .unwrap();
+        let mut f = tempfile::Builder::new().suffix(&suffix).tempfile().unwrap();
         f.write_all(bytes).unwrap();
         f.flush().unwrap();
         f
@@ -298,23 +295,23 @@ mod tests {
     #[test]
     fn magic_detects_known_formats() {
         assert_eq!(
-            detect_artifact_type_from_magic(&write_temp(b"PK\x03\x04rest", "zip").path()),
+            detect_artifact_type_from_magic(write_temp(b"PK\x03\x04rest", "zip").path()),
             Some(ArtifactType::Zip)
         );
         assert_eq!(
-            detect_artifact_type_from_magic(&write_temp(b"xar!rest", "pkg").path()),
+            detect_artifact_type_from_magic(write_temp(b"xar!rest", "pkg").path()),
             Some(ArtifactType::Pkg)
         );
         assert_eq!(
-            detect_artifact_type_from_magic(&write_temp(b"\x1f\x8b\x08\x00rest", "gz").path()),
+            detect_artifact_type_from_magic(write_temp(b"\x1f\x8b\x08\x00rest", "gz").path()),
             Some(ArtifactType::TarGz)
         );
         assert_eq!(
-            detect_artifact_type_from_magic(&write_temp(b"BZh9rest", "bz2").path()),
+            detect_artifact_type_from_magic(write_temp(b"BZh9rest", "bz2").path()),
             Some(ArtifactType::TarBz2)
         );
         assert_eq!(
-            detect_artifact_type_from_magic(&write_temp(b"\xfd7zXrest", "xz").path()),
+            detect_artifact_type_from_magic(write_temp(b"\xfd7zXrest", "xz").path()),
             Some(ArtifactType::TarXz)
         );
     }
@@ -323,12 +320,12 @@ mod tests {
     fn magic_rejects_unsupported_archives() {
         // 7z magic
         assert_eq!(
-            detect_artifact_type_from_magic(&write_temp(b"7z\xbc\xaf\x27\x1crest", "7z").path()),
+            detect_artifact_type_from_magic(write_temp(b"7z\xbc\xaf\x27\x1crest", "7z").path()),
             Some(ArtifactType::Unsupported)
         );
         // zstd magic
         assert_eq!(
-            detect_artifact_type_from_magic(&write_temp(b"\x28\xb5\x2f\xfdrest", "zst").path()),
+            detect_artifact_type_from_magic(write_temp(b"\x28\xb5\x2f\xfdrest", "zst").path()),
             Some(ArtifactType::Unsupported)
         );
     }
@@ -338,7 +335,7 @@ mod tests {
         // An unrecognised header with no helpful extension must not be
         // silently classified as a DMG.
         assert_eq!(
-            detect_artifact_type_from_magic(&write_temp(b"\x00\x01\x02\x03rest", "bin").path()),
+            detect_artifact_type_from_magic(write_temp(b"\x00\x01\x02\x03rest", "bin").path()),
             Some(ArtifactType::Unsupported)
         );
     }
@@ -351,7 +348,7 @@ mod tests {
         data.extend_from_slice(b"koly");
         data.extend_from_slice(&[0u8; 508]);
         assert_eq!(
-            detect_artifact_type_from_magic(&write_temp(&data, "img").path()),
+            detect_artifact_type_from_magic(write_temp(&data, "img").path()),
             Some(ArtifactType::Dmg)
         );
     }

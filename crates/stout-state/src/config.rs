@@ -69,12 +69,15 @@ pub struct AnalyticsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityConfig {
-    /// Require valid Ed25519 signatures on index updates
-    /// Default: true in release builds, false in debug
+    /// Require valid Ed25519 signatures on index updates.
+    ///
+    /// Defaults to `false` until the upstream index server publishes signed
+    /// manifests; flip this (and `allow_unsigned`) once it does.
     #[serde(default = "default_require_signature")]
     pub require_signature: bool,
-    /// Allow unsigned indexes (for development/testing)
-    /// Default: false in release builds, true in debug
+    /// Allow unsigned indexes (for development/testing).
+    ///
+    /// Defaults to `true` for the same reason as `require_signature`.
     #[serde(default = "default_allow_unsigned")]
     pub allow_unsigned: bool,
     /// Maximum age of signature in seconds before rejecting

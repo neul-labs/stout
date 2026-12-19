@@ -25,11 +25,11 @@ fn homebrew_prefix() -> PathBuf {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        return PathBuf::from("/opt/homebrew");
+        PathBuf::from("/opt/homebrew")
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        return PathBuf::from("/usr/local");
+        PathBuf::from("/usr/local")
     }
 }
 
@@ -53,7 +53,9 @@ fn allowed_roots(appdir: &Path, prefix: &Path) -> Vec<PathBuf> {
 /// result stays within `root`.
 fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
     if rel.is_empty() {
-        return Err(Error::InvalidInput("empty artifact source path".to_string()));
+        return Err(Error::InvalidInput(
+            "empty artifact source path".to_string(),
+        ));
     }
     if rel.contains('\0') {
         return Err(Error::InvalidInput(
@@ -85,10 +87,7 @@ fn safe_join(root: &Path, rel: &str) -> Result<PathBuf> {
 /// Validate a destination path derived from cask metadata before copying into
 /// or removing from it: reject `..` and require an allowed root.
 fn confine_dest(dest: &Path, allowed: &[PathBuf]) -> Result<()> {
-    if dest
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if dest.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(Error::InvalidInput(format!(
             "refusing path containing '..': {}",
             dest.display()
@@ -130,7 +129,11 @@ fn token_temp_dir(token: &str) -> Result<PathBuf> {
 fn expand_vars(s: &str, prefix: &Path, appdir: &Path) -> String {
     let mut out = s.to_string();
     let prefix_str = prefix.to_string_lossy().to_string();
-    for pat in ["$HOMEBREW_PREFIX", "${HOMEBREW_PREFIX}", "#{HOMEBREW_PREFIX}"] {
+    for pat in [
+        "$HOMEBREW_PREFIX",
+        "${HOMEBREW_PREFIX}",
+        "#{HOMEBREW_PREFIX}",
+    ] {
         out = out.replace(pat, &prefix_str);
     }
     if out.contains("$HOME") || out.contains("${HOME}") || out.contains("#{HOME}") {
@@ -154,9 +157,7 @@ fn expand_vars(s: &str, prefix: &Path, appdir: &Path) -> String {
     out
 }
 
-fn extract_target_from_stanza(
-    stanza: &Option<Vec<serde_json::Value>>,
-) -> Option<String> {
+fn extract_target_from_stanza(stanza: &Option<Vec<serde_json::Value>>) -> Option<String> {
     let vals = stanza.as_ref()?;
     for v in vals {
         if let Some(obj) = v.as_object() {
@@ -368,7 +369,10 @@ fn install_from_pkg_sync(
                 }
                 let dest = appdir.join(source.trim_start_matches('/'));
                 if !is_within(&dest, &appdir) {
-                    warn!("Skipping PKG app artifact escaping /Applications: {}", source);
+                    warn!(
+                        "Skipping PKG app artifact escaping /Applications: {}",
+                        source
+                    );
                     continue;
                 }
                 if dest.exists() {
@@ -395,12 +399,13 @@ fn install_from_pkg_sync(
                 "{}.app",
                 cask.token.split('-').next().unwrap_or(&cask.token)
             ),
-            // Capitalize first letter
-            format!(
-                "{}{}.app",
-                cask.token.chars().next().unwrap_or('a').to_uppercase(),
-                &cask.token[1..]
-            ),
+            // Capitalize first letter (character-aware: `token[1..]` panics on
+            // multi-byte first characters).
+            {
+                let mut chars = cask.token.chars();
+                let first = chars.next().unwrap_or('a').to_uppercase();
+                format!("{}{}.app", first, chars.as_str())
+            },
         ];
 
         for app_name in app_names {
@@ -510,12 +515,12 @@ fn install_cask_artifacts(
                         continue;
                     }
                     // Resolve target path from stanza if present
-                    let target_str = extract_target_from_stanza(&artifact.stanza)
-                        .or_else(|| {
-                            // Fallback: infer from binary common prefix for casks like
-                            // android-commandlinetools where the index omits artifact data
-                            infer_share_target(cask, &prefix, &appdir).map(|p| p.to_string_lossy().to_string())
-                        });
+                    let target_str = extract_target_from_stanza(&artifact.stanza).or_else(|| {
+                        // Fallback: infer from binary common prefix for casks like
+                        // android-commandlinetools where the index omits artifact data
+                        infer_share_target(cask, &prefix, &appdir)
+                            .map(|p| p.to_string_lossy().to_string())
+                    });
                     let target_str = match target_str {
                         Some(t) => t,
                         None => {
@@ -552,7 +557,11 @@ fn install_cask_artifacts(
                             std::fs::remove_file(&dest)?;
                         }
                     }
-                    debug!("Installing generic artifact {} -> {}", src_path.display(), dest.display());
+                    debug!(
+                        "Installing generic artifact {} -> {}",
+                        src_path.display(),
+                        dest.display()
+                    );
                     if src_path.is_dir() {
                         copy_dir_all(&src_path, &dest)?;
                     } else {
@@ -663,7 +672,10 @@ fn install_cask_artifacts(
                         continue;
                     }
                     // Unknown generic type — treat like artifact with inferred share
-                    debug!("Generic artifact type {} source {}", artifact.artifact_type, source);
+                    debug!(
+                        "Generic artifact type {} source {}",
+                        artifact.artifact_type, source
+                    );
                 }
             }
             _ => {}
@@ -691,7 +703,8 @@ fn install_cask_artifacts(
                 })
                 .collect();
             // The artifact source is typically the single top-level dir in the zip
-            let src_opt: Option<PathBuf> = if candidates.len() == 1 && candidates[0].path().is_dir() {
+            let src_opt: Option<PathBuf> = if candidates.len() == 1 && candidates[0].path().is_dir()
+            {
                 Some(candidates[0].path())
             } else {
                 // Try to find a dir matching the last component of a binary-expanded path
@@ -817,13 +830,19 @@ fn install_cask_artifacts(
                             if let Some(share_target) = infer_share_target(cask, &prefix, &appdir) {
                                 if share_target.exists() {
                                     let name = Path::new(source).file_name().unwrap_or_default();
-                                    if let Some(found) = find_file_recursive(&share_target, &name.to_string_lossy())? {
+                                    if let Some(found) =
+                                        find_file_recursive(&share_target, &name.to_string_lossy())?
+                                    {
                                         binary_path = Some(found);
                                     }
                                 }
                             }
                             if binary_path.is_none() {
-                                let name = Path::new(source).file_name().unwrap_or_default().to_string_lossy().to_string();
+                                let name = Path::new(source)
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .to_string();
                                 if let Some(found) = find_file_recursive(extracted_dir, &name)? {
                                     binary_path = Some(found);
                                 }
@@ -835,11 +854,7 @@ fn install_cask_artifacts(
 
             if let Some(bin_path) = binary_path {
                 if bin_path.exists() {
-                    let binary_name = bin_path
-                        .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .to_string();
+                    let binary_name = bin_path.file_name().unwrap().to_string_lossy().to_string();
                     let dest = bindir.join(&binary_name);
                     confine_dest(&dest, &allowed)?;
 
@@ -1277,11 +1292,12 @@ fn strip_cask_source_prefix<'a>(source: &'a str, token: &str, version: &str) -> 
 
 /// Recursively find a file by name somewhere under `dir`
 fn find_file_recursive(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
-    for entry in walkdir::WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
-        if entry.file_type().is_file() {
-            if entry.file_name().to_string_lossy() == name {
-                return Ok(Some(entry.path().to_path_buf()));
-            }
+    for entry in walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if entry.file_type().is_file() && entry.file_name().to_string_lossy() == name {
+            return Ok(Some(entry.path().to_path_buf()));
         }
     }
     Ok(None)

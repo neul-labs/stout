@@ -37,6 +37,9 @@ fn is_transient_error(error: &Error) -> bool {
     }
 }
 
+/// Cached OAuth token and its expiry (`None` when the server omits one).
+type TokenCache = Arc<RwLock<HashMap<String, (String, Option<Instant>)>>>;
+
 /// Download client for bottles
 #[derive(Clone)]
 pub struct DownloadClient {
@@ -45,7 +48,7 @@ pub struct DownloadClient {
     /// Semaphore to limit concurrent downloads
     semaphore: Arc<Semaphore>,
     /// Cache for OAuth tokens (scope -> (token, expiry))
-    token_cache: Arc<RwLock<HashMap<String, (String, Option<Instant>)>>>,
+    token_cache: TokenCache,
 }
 
 impl DownloadClient {
@@ -117,9 +120,9 @@ impl DownloadClient {
             .map_err(|e| Error::DownloadFailed(format!("Failed to parse token response: {}", e)))?;
 
         // Refresh a little early to avoid racing the expiry.
-        let expires_at = token_resp.expires_in.map(|secs| {
-            Instant::now() + Duration::from_secs(secs.saturating_sub(30).max(1))
-        });
+        let expires_at = token_resp
+            .expires_in
+            .map(|secs| Instant::now() + Duration::from_secs(secs.saturating_sub(30).max(1)));
 
         // Cache the token
         {
@@ -189,7 +192,8 @@ impl DownloadClient {
                 return Ok(path);
             }
             // Cache corrupted, remove it
-            self.cache.remove_bottle(name, version, platform, revision)?;
+            self.cache
+                .remove_bottle(name, version, platform, revision)?;
         }
 
         let mut last_error: Option<Error> = None;

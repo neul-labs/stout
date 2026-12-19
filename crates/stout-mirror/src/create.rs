@@ -130,9 +130,7 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
             .ok_or_else(|| Error::PackageNotFound(package.clone()))?;
 
         // Fetch the formula JSON (zstd-compressed on the index server).
-        let json_bytes = source
-            .fetch_zstd_json(&source.formula_url(package))
-            .await?;
+        let json_bytes = source.fetch_zstd_json(&source.formula_url(package)).await?;
 
         if let Some(expected) = &formula_info.json_hash {
             let actual = fsutil::sha256_bytes(&json_bytes);
@@ -350,7 +348,11 @@ fn build_filtered_formula_index(
 }
 
 /// Build a filtered SQLite cask index containing only `tokens`.
-fn build_filtered_cask_index(output: &Path, source: &Database, tokens: &[String]) -> Result<PathBuf> {
+fn build_filtered_cask_index(
+    output: &Path,
+    source: &Database,
+    tokens: &[String],
+) -> Result<PathBuf> {
     let casks_dir = output.join("casks");
     std::fs::create_dir_all(&casks_dir)?;
 

@@ -154,7 +154,11 @@ pub async fn run(args: Args) -> Result<()> {
     ));
 
     if failures > 0 {
-        bail!("Failed to remove {} of {} unused dependencies", failures, orphans.len());
+        bail!(
+            "Failed to remove {} of {} unused dependencies",
+            failures,
+            orphans.len()
+        );
     }
 
     Ok(())

@@ -483,11 +483,7 @@ mod tests {
     }
 
     fn temp_paths(tag: &str) -> TempPaths {
-        let dir = std::env::temp_dir().join(format!(
-            "stout-sync-{}-{}",
-            tag,
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("stout-sync-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let prefix = dir.join("prefix");
         let stout = dir.join("stout");

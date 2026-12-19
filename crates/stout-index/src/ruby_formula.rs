@@ -155,13 +155,23 @@ fn at_line_start(bytes: &[u8], i: usize) -> bool {
 /// `while`, `until`) are only counted at the start of a line so postfix
 /// modifier forms such as `foo if bar` don't inflate the depth.
 fn block_opener(bytes: &[u8], i: usize) -> Option<usize> {
-    for word in [b"def".as_slice(), b"do".as_slice(), b"case".as_slice(), b"begin".as_slice()] {
+    for word in [
+        b"def".as_slice(),
+        b"do".as_slice(),
+        b"case".as_slice(),
+        b"begin".as_slice(),
+    ] {
         if keyword_at(bytes, i, word) {
             return Some(word.len());
         }
     }
     if at_line_start(bytes, i) {
-        for word in [b"if".as_slice(), b"unless".as_slice(), b"while".as_slice(), b"until".as_slice()] {
+        for word in [
+            b"if".as_slice(),
+            b"unless".as_slice(),
+            b"while".as_slice(),
+            b"until".as_slice(),
+        ] {
             if keyword_at(bytes, i, word) {
                 return Some(word.len());
             }
@@ -675,7 +685,9 @@ depends_on "cmake"
         let stripped = strip_block_bodies(content);
         assert!(stripped.contains(r#"version "1.0""#));
         assert!(stripped.contains(r#"depends_on "cmake""#));
-        for leaked in ["leaked-a", "leaked-b", "leaked-c", "leaked-d", "leaked-e", "leaked-f"] {
+        for leaked in [
+            "leaked-a", "leaked-b", "leaked-c", "leaked-d", "leaked-e", "leaked-f",
+        ] {
             assert!(!stripped.contains(leaked), "leaked {leaked}: {stripped}");
         }
     }

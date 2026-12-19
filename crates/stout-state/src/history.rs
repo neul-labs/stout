@@ -294,12 +294,18 @@ mod tests {
         history.record_downgrade("jq", "1.7", 0, "1.7.1", 0);
 
         let versions = history.get_installed_versions("jq");
-        assert_eq!(versions, vec![("1.7".to_string(), 0), ("1.7.1".to_string(), 0)]);
+        assert_eq!(
+            versions,
+            vec![("1.7".to_string(), 0), ("1.7.1".to_string(), 0)]
+        );
 
         // Uninstall entries are excluded from the result.
         history.record_uninstall("jq", "1.7.1", 0);
         let versions = history.get_installed_versions("jq");
-        assert_eq!(versions, vec![("1.7".to_string(), 0), ("1.7.1".to_string(), 0)]);
+        assert_eq!(
+            versions,
+            vec![("1.7".to_string(), 0), ("1.7.1".to_string(), 0)]
+        );
     }
 
     #[test]

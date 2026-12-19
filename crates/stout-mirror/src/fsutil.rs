@@ -20,7 +20,9 @@ pub fn validate_relative_path(rel: &str) -> Result<()> {
     let path = Path::new(rel);
 
     if path.is_absolute() {
-        return Err(Error::UnsafePath(format!("absolute path not allowed: {rel}")));
+        return Err(Error::UnsafePath(format!(
+            "absolute path not allowed: {rel}"
+        )));
     }
 
     for component in path.components() {

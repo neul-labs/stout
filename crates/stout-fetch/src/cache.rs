@@ -57,9 +57,10 @@ impl DownloadCache {
         validate_name(version)?;
         validate_name(platform)?;
 
-        Ok(self
-            .downloads_dir()
-            .join(format!("{}-{}-{}.r{}.tar.gz", name, version, platform, revision)))
+        Ok(self.downloads_dir().join(format!(
+            "{}-{}-{}.r{}.tar.gz",
+            name, version, platform, revision
+        )))
     }
 
     /// Check if a bottle is cached
@@ -215,7 +216,11 @@ impl DownloadCache {
                     debug!("Removed old cache entry: {}", entry.path().display());
                 }
                 Err(e) => {
-                    warn!("Failed to remove cache entry {}: {}", entry.path().display(), e);
+                    warn!(
+                        "Failed to remove cache entry {}: {}",
+                        entry.path().display(),
+                        e
+                    );
                 }
             }
         }
