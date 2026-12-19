@@ -48,7 +48,7 @@ pub use cellar::{
     count_cellar_packages, parse_brew_receipt, scan_cellar, scan_cellar_package, timestamp_to_iso,
     BrewReceipt, BrewRuntimeDep, CellarPackage,
 };
-pub use config::{Config, SyncConfig};
+pub use config::{unknown_keys, Config, SyncConfig};
 pub use error::{Error, Result};
 pub use history::{HistoryAction, HistoryEntry, PackageHistory};
 pub use installed::{InstalledPackage, InstalledPackages};

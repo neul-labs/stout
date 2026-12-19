@@ -749,12 +749,14 @@ pub async fn run(args: Args) -> Result<()> {
             .map(|(t, old, new)| (t.clone(), (old.clone(), new.clone())))
             .collect();
 
-        // Phase 1: resolve cask metadata. The transfer and artifact recording
-        // happen inside `install_cask` (which owns the cask state file), so we
+        // Phase 1: resolve cask metadata. The transfer happens in phase 2, so
         // only resolve the casks up front and skip a redundant download.
         let downloads = crate::cli::install::resolve_casks(&tokens, &db, &config, &paths).await;
 
-        // Report resolution errors
+        // Report resolution errors. Their tokens are reported here and skipped
+        // below: `prepare_casks` passes the same error through, so reporting it
+        // again would double-count the failure (and the affected package).
+        let mut resolution_failures = std::collections::HashSet::new();
         for dl in &downloads {
             if let Some(e) = &dl.error {
                 crate::outln!(
@@ -765,73 +767,108 @@ pub async fn run(args: Args) -> Result<()> {
                 );
                 had_upgrade_errors = true;
                 affected_packages.push(dl.token.clone());
+                resolution_failures.insert(dl.token.clone());
             }
         }
 
-        // Phase 2: Install all casks sequentially. `install_cask` writes the
-        // state file atomically and records the full artifact list so that
-        // uninstall/zap continue to work after an upgrade.
-        for dl in downloads {
-            let crate::cli::install::CaskDownload {
-                token, cask, error, ..
-            } = dl;
-            if error.is_some() {
+        // Phase 2: download/verify every artifact, then install the casks
+        // concurrently. `install_prepared_cask` writes the state file under a
+        // lock and records the full artifact list so that uninstall/zap
+        // continue to work after an upgrade.
+        let install_options = stout_cask::CaskInstallOptions {
+            force: true,
+            dry_run: false,
+            ..Default::default()
+        };
+        let concurrency = crate::cli::install::cask_concurrency(&config, None);
+        let prepared = crate::cli::install::prepare_casks(
+            downloads,
+            &paths,
+            &install_options,
+            crate::cli::install::cask_download_concurrency(&config),
+        )
+        .await;
+
+        let mut ready = Vec::new();
+        for item in prepared {
+            if resolution_failures.contains(&item.token) {
                 continue;
             }
-            let cask = match cask {
-                Some(c) => c,
-                None => continue,
-            };
-
-            let (old_version, new_version) = version_map
-                .get(&token)
-                .cloned()
-                .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
-
-            let install_options = stout_cask::CaskInstallOptions {
-                force: true,
-                dry_run: false,
-                ..Default::default()
-            };
-
-            match crate::cli::install::install_one_cask(&cask, &paths, &install_options).await {
-                crate::cli::install::CaskInstallOutcome::TimedOut => {
+            match item.prepared {
+                Some(prepared) => ready.push(prepared),
+                None => {
+                    let e = item
+                        .error
+                        .unwrap_or_else(|| anyhow::anyhow!("cask preparation failed"));
                     crate::outln!(
                         "  {} {} - {}",
                         style("✗").red(),
-                        style(&token).yellow(),
-                        style(format!(
-                            "install timed out after {}s",
-                            crate::cli::install::CASK_INSTALL_TIMEOUT_SECS
-                        ))
-                        .dim()
+                        style(&item.token).yellow(),
+                        style(e).dim()
                     );
                     had_upgrade_errors = true;
-                    affected_packages.push(token.clone());
-                }
-                crate::cli::install::CaskInstallOutcome::Installed(_install_path) => {
-                    casks_upgraded += 1;
-
-                    crate::outln!(
-                        "  {} {} {} → {}",
-                        style("✓").green(),
-                        token,
-                        style(&old_version).dim(),
-                        style(&new_version).cyan()
-                    );
-                }
-                crate::cli::install::CaskInstallOutcome::Failed(e) => {
-                    crate::outln!(
-                        "  {} {} - {}",
-                        style("✗").red(),
-                        style(&token).yellow(),
-                        style(format!("install failed: {}", e)).dim()
-                    );
-                    had_upgrade_errors = true;
-                    affected_packages.push(token.clone());
+                    affected_packages.push(item.token);
                 }
             }
         }
+
+        crate::cli::install::install_casks_concurrently(ready, &paths, concurrency, |event| {
+            match event {
+                crate::cli::install::CaskBatchEvent::Started {
+                    token,
+                    artifact_type,
+                } => {
+                    crate::outln!(
+                        "  {} {} {}",
+                        style("→").cyan(),
+                        style(token).yellow(),
+                        style(format!("({})", artifact_type.extension())).dim(),
+                    );
+                }
+                crate::cli::install::CaskBatchEvent::Finished { token, outcome } => match outcome {
+                    crate::cli::install::CaskInstallOutcome::TimedOut => {
+                        crate::outln!(
+                            "  {} {} - {}",
+                            style("✗").red(),
+                            style(token).yellow(),
+                            style(format!(
+                                "install timed out after {}s",
+                                crate::cli::install::CASK_INSTALL_TIMEOUT_SECS
+                            ))
+                            .dim()
+                        );
+                        had_upgrade_errors = true;
+                        affected_packages.push(token.to_string());
+                    }
+                    crate::cli::install::CaskInstallOutcome::Installed(_install_path) => {
+                        casks_upgraded += 1;
+                        let (old_version, new_version) = version_map
+                            .get(token)
+                            .cloned()
+                            .unwrap_or_else(|| ("unknown".to_string(), "unknown".to_string()));
+
+                        crate::outln!(
+                            "  {} {} {} → {}",
+                            style("✓").green(),
+                            token,
+                            style(&old_version).dim(),
+                            style(&new_version).cyan()
+                        );
+                    }
+                    crate::cli::install::CaskInstallOutcome::Failed(e) => {
+                        crate::outln!(
+                            "  {} {} - {}",
+                            style("✗").red(),
+                            style(token).yellow(),
+                            style(format!("install failed: {}", e)).dim()
+                        );
+                        had_upgrade_errors = true;
+                        affected_packages.push(token.to_string());
+                    }
+                },
+            }
+        })
+        .await;
     }
 
     let elapsed = start.elapsed();

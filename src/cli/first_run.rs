@@ -122,10 +122,7 @@ pub fn check_first_run_import(installed: &mut InstalledPackages, paths: &Paths) 
             for cask in &untracked_casks {
                 cask_state.add(
                     &cask.token,
-                    stout_cask::InstalledCask::imported(
-                        cask.version.clone(),
-                        now_rfc3339(),
-                    ),
+                    stout_cask::InstalledCask::imported(cask.version.clone(), now_rfc3339()),
                 );
             }
         })?;

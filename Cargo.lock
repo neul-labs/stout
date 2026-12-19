@@ -2021,6 +2021,7 @@ dependencies = [
  "stout-state",
  "stout-util",
  "tar",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -4,7 +4,8 @@ use crate::detect_artifact_type_from_cask;
 use crate::download::{download_cask_artifact, ArtifactType};
 use crate::error::{Error, Result};
 use crate::state::{now_timestamp, InstalledArtifact, InstalledCask, InstalledCasks};
-use std::path::{Component, Path, PathBuf};
+use crate::uninstall::collect_zap_artifacts;
+use std::path::{Path, PathBuf};
 use stout_index::Cask;
 use tracing::{debug, warn};
 
@@ -21,14 +22,75 @@ pub struct CaskInstallOptions {
     pub dry_run: bool,
 }
 
-/// Install a cask
-pub async fn install_cask(
+/// A cask artifact that has been downloaded and verified, ready to install.
+///
+/// Splitting the transfer from the installation lets callers prepare several
+/// casks concurrently and then hand each one to [`install_prepared_cask`].
+#[derive(Debug)]
+pub struct PreparedCaskInstall {
+    /// The cask definition this artifact belongs to.
+    pub cask: Cask,
+    /// Options the install runs with (force, appdir, ...).
+    pub options: CaskInstallOptions,
+    /// Downloaded artifact in the cask cache.
+    pub artifact_path: PathBuf,
+    /// Artifact type: from metadata, confirmed against the file's magic bytes.
+    pub artifact_type: ArtifactType,
+    /// Paths the install is expected to write. Two installs whose destination
+    /// sets overlap must not run concurrently.
+    pub destinations: Vec<PathBuf>,
+    /// Installing needs an interactive terminal (sudo prompt for a PKG
+    /// installer, license prompt for an SLA-licensed DMG), so it has to run
+    /// alone: two prompts cannot share one terminal.
+    pub requires_terminal: bool,
+}
+
+impl PreparedCaskInstall {
+    /// Cask token.
+    pub fn token(&self) -> &str {
+        &self.cask.token
+    }
+
+    /// Paths the install is expected to write.
+    pub fn destinations(&self) -> &[PathBuf] {
+        &self.destinations
+    }
+
+    /// Whether installing needs an exclusive terminal.
+    pub fn requires_terminal(&self) -> bool {
+        self.requires_terminal
+    }
+
+    /// Whether this is a dry run (nothing was downloaded).
+    pub fn is_dry_run(&self) -> bool {
+        self.options.dry_run
+    }
+}
+
+/// Download and verify a cask's artifact without installing it.
+pub async fn prepare_cask_install(
     cask: &Cask,
     paths: &stout_state::Paths,
     options: &CaskInstallOptions,
-) -> Result<PathBuf> {
+) -> Result<PreparedCaskInstall> {
+    prepare_cask_install_with_progress(cask, paths, options, None).await
+}
+
+/// [`prepare_cask_install`] with a caller-supplied progress reporter, so a
+/// concurrent batch can share one reporter instead of one group per cask.
+pub async fn prepare_cask_install_with_progress(
+    cask: &Cask,
+    paths: &stout_state::Paths,
+    options: &CaskInstallOptions,
+    progress: Option<&stout_fetch::ProgressReporter>,
+) -> Result<PreparedCaskInstall> {
     let token = &cask.token;
     let cache_dir = paths.stout_dir.join("cache").join("casks");
+
+    // Refuse to download a cask whose `depends_on macos:` constraint this
+    // machine does not meet. Checking before the transfer avoids pulling an
+    // artifact that could never be installed.
+    ensure_macos_requirement(cask)?;
 
     // Check if already installed (advisory; the final update re-reads under lock)
     let installed_casks = InstalledCasks::load(paths)?;
@@ -55,6 +117,19 @@ pub async fn install_cask(
         )));
     }
 
+    if options.dry_run {
+        debug!("[dry-run] Would download {} from {}", token, url);
+        debug!("[dry-run] Would install to /Applications");
+        return Ok(PreparedCaskInstall {
+            cask: cask.clone(),
+            options: options.clone(),
+            artifact_path: PathBuf::from("/Applications"),
+            artifact_type,
+            destinations: Vec::new(),
+            requires_terminal: false,
+        });
+    }
+
     // `--no-verify` is an explicit opt-out: it must be distinguishable from
     // metadata that simply has no checksum, which is a hard error below.
     let sha256 = if options.no_verify {
@@ -63,22 +138,16 @@ pub async fn install_cask(
         cask.download_sha256()
     };
 
-    debug!("Downloading {}...", token);
-
     // Warn if verification is disabled
     if options.no_verify {
         warn!("Checksum verification is disabled - this is a security risk");
     }
 
-    if options.dry_run {
-        debug!("[dry-run] Would download {} from {}", token, url);
-        debug!("[dry-run] Would install to /Applications");
-        return Ok(PathBuf::from("/Applications"));
-    }
+    debug!("Downloading {}...", token);
 
     // Download artifact
     let artifact_path =
-        download_cask_artifact(url, &cache_dir, token, sha256, artifact_type).await?;
+        download_cask_artifact(url, &cache_dir, token, sha256, artifact_type, progress).await?;
 
     // Re-detect the type from the actual bytes: cask metadata/URLs can be wrong
     // (e.g. an updated release changes its archive extension), and magic-byte
@@ -97,6 +166,90 @@ pub async fn install_cask(
         None => artifact_type,
     };
 
+    let appdir = options
+        .appdir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/Applications"));
+
+    Ok(PreparedCaskInstall {
+        cask: cask.clone(),
+        options: options.clone(),
+        destinations: install_destinations(cask, &appdir),
+        requires_terminal: artifact_requires_terminal(artifact_type, &artifact_path),
+        artifact_path,
+        artifact_type,
+    })
+}
+
+/// Reject a cask whose `depends_on macos:` constraint the current system
+/// fails.
+fn ensure_macos_requirement(cask: &Cask) -> Result<()> {
+    ensure_macos_requirement_with(cask, stout_util::current_macos_version())
+}
+
+fn ensure_macos_requirement_with(cask: &Cask, current: Option<(u32, u32)>) -> Result<()> {
+    let Some(requirement) = cask.depends_on.macos.as_ref() else {
+        return Ok(());
+    };
+    // Homebrew encodes "macOS only" (no minimum) as an empty requirement.
+    if requirement.is_unconstrained() {
+        return Ok(());
+    }
+
+    match current {
+        Some(version) if requirement.satisfied_by(version) => Ok(()),
+        Some(version) => Err(Error::UnsupportedPlatform(format!(
+            "{} requires macOS {}; this machine is running {}.{}",
+            cask.token, requirement, version.0, version.1
+        ))),
+        None => Err(Error::UnsupportedPlatform(format!(
+            "{} requires macOS {}",
+            cask.token, requirement
+        ))),
+    }
+}
+
+/// Everything an artifact install produced, as recorded for uninstall.
+#[derive(Debug, Default)]
+pub(crate) struct ArtifactInstall {
+    /// Primary installed path (an application bundle, a binary, ...).
+    pub path: PathBuf,
+    /// Every path the install created (or deliberately left alone).
+    pub artifacts: Vec<InstalledArtifact>,
+    /// `pkgutil` receipt ids registered by a PKG installer.
+    pub pkg_receipts: Vec<String>,
+}
+
+impl From<(PathBuf, Vec<InstalledArtifact>)> for ArtifactInstall {
+    fn from((path, artifacts): (PathBuf, Vec<InstalledArtifact>)) -> Self {
+        Self {
+            path,
+            artifacts,
+            pkg_receipts: Vec::new(),
+        }
+    }
+}
+
+/// Install a previously prepared cask artifact and record it in the state file.
+pub async fn install_prepared_cask(
+    prepared: PreparedCaskInstall,
+    paths: &stout_state::Paths,
+) -> Result<PathBuf> {
+    let PreparedCaskInstall {
+        cask,
+        options,
+        artifact_path,
+        artifact_type,
+        ..
+    } = prepared;
+
+    if options.dry_run {
+        debug!("[dry-run] Would install {} to /Applications", cask.token);
+        return Ok(PathBuf::from("/Applications"));
+    }
+
+    let token = cask.token.clone();
+
     // Install based on platform and artifact type. The actual installation is
     // fully synchronous (hdiutil polling, multi-GB copies, interactive
     // prompts), so run it on the blocking pool: otherwise it blocks a tokio
@@ -105,7 +258,7 @@ pub async fn install_cask(
     let cask_owned = cask.clone();
     let options_owned = options.clone();
     let artifact_path_owned = artifact_path.clone();
-    let (install_result, mut artifacts) = tokio::task::spawn_blocking(move || {
+    let install = tokio::task::spawn_blocking(move || {
         install_artifact_sync_platform(
             &cask_owned,
             &artifact_path_owned,
@@ -116,9 +269,13 @@ pub async fn install_cask(
     .await
     .map_err(|e| Error::InstallFailed(format!("cask install task failed: {}", e)))??;
 
+    let install_result = install.path;
+    let pkg_receipts = install.pkg_receipts;
+    let mut artifacts = install.artifacts;
+
     // Record zap paths (preferences/caches) resolved from cask metadata so that
     // `uninstall --zap` can remove them later without the cask definition.
-    artifacts.extend(collect_zap_artifacts(cask));
+    artifacts.extend(collect_zap_artifacts(&cask));
 
     // Record installation
     let installed = InstalledCask {
@@ -127,6 +284,7 @@ pub async fn install_cask(
         artifact_path: install_result.clone(),
         auto_updates: cask.auto_updates,
         artifacts,
+        pkg_receipts,
     };
 
     // Re-read under the state lock so a concurrent install's entry is not
@@ -135,7 +293,7 @@ pub async fn install_cask(
     // installed paths this run did not record.
     InstalledCasks::update_async(paths, |state| {
         let mut entry = installed.clone();
-        if let Some(existing) = state.get(token) {
+        if let Some(existing) = state.get(&token) {
             for artifact in &existing.artifacts {
                 match entry
                     .artifacts
@@ -149,13 +307,62 @@ pub async fn install_cask(
                     None => entry.artifacts.push(artifact.clone()),
                 }
             }
+            for receipt in &existing.pkg_receipts {
+                if !entry.pkg_receipts.contains(receipt) {
+                    entry.pkg_receipts.push(receipt.clone());
+                }
+            }
         }
-        state.add(token, entry);
+        state.add(&token, entry);
     })
     .await?;
 
     debug!("Installed {} to {}", token, install_result.display());
     Ok(install_result)
+}
+
+/// Install a cask: download, verify, install, and record it.
+///
+/// Callers installing several casks should use [`prepare_cask_install`] +
+/// [`install_prepared_cask`] so the transfers can overlap.
+pub async fn install_cask(
+    cask: &Cask,
+    paths: &stout_state::Paths,
+    options: &CaskInstallOptions,
+) -> Result<PathBuf> {
+    let prepared = prepare_cask_install(cask, paths, options).await?;
+    install_prepared_cask(prepared, paths).await
+}
+
+/// Whether installing this artifact needs an interactive terminal.
+#[cfg(target_os = "macos")]
+fn artifact_requires_terminal(artifact_type: ArtifactType, artifact_path: &Path) -> bool {
+    match artifact_type {
+        // `sudo -v` / `sudo installer` prompt for a password when the sudo
+        // timestamp is cold, and concurrent prompts would fight over the tty.
+        ArtifactType::Pkg => true,
+        // SLA-licensed images make `hdiutil attach` wait for a license
+        // response on the terminal.
+        ArtifactType::Dmg => crate::macos::dmg_has_license_agreement(artifact_path),
+        _ => false,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn artifact_requires_terminal(_artifact_type: ArtifactType, _artifact_path: &Path) -> bool {
+    false
+}
+
+/// Paths an install of `cask` is expected to write.
+///
+/// Used to keep two installs that target the same destination (two casks that
+/// both provide `Foo.app`, a shared binary, ...) from running concurrently.
+pub fn install_destinations(cask: &Cask, appdir: &Path) -> Vec<PathBuf> {
+    let prefix = stout_state::detect_homebrew_prefix();
+    derive_installed_artifacts(cask, &prefix, appdir)
+        .into_iter()
+        .map(|artifact| artifact.installed_path)
+        .collect()
 }
 
 /// Dispatch to the platform's synchronous artifact installer.
@@ -164,7 +371,7 @@ fn install_artifact_sync_platform(
     artifact_path: &Path,
     artifact_type: ArtifactType,
     options: &CaskInstallOptions,
-) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
+) -> Result<ArtifactInstall> {
     #[cfg(target_os = "macos")]
     {
         crate::macos::install_artifact_sync(cask, artifact_path, artifact_type, options)
@@ -173,31 +380,6 @@ fn install_artifact_sync_platform(
     #[cfg(target_os = "linux")]
     {
         crate::linux::install_artifact_sync(cask, artifact_path, artifact_type, options)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (cask, artifact_path, artifact_type, options);
-        Err(Error::UnsupportedPlatform(std::env::consts::OS.to_string()))
-    }
-}
-
-/// Install an artifact based on type, returning the primary path and every
-/// artifact path that was created.
-async fn install_artifact_recorded(
-    cask: &Cask,
-    artifact_path: &Path,
-    artifact_type: ArtifactType,
-    options: &CaskInstallOptions,
-) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
-    #[cfg(target_os = "macos")]
-    {
-        crate::macos::install_artifact(cask, artifact_path, artifact_type, options).await
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        crate::linux::install_artifact(cask, artifact_path, artifact_type, options).await
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -230,405 +412,6 @@ pub(crate) fn derive_installed_artifacts(
     {
         let _ = (cask, prefix, appdir);
         Vec::new()
-    }
-}
-
-/// Uninstall a cask
-pub async fn uninstall_cask(
-    token: &str,
-    paths: &stout_state::Paths,
-    zap: bool,
-    definition: Option<&Cask>,
-) -> Result<()> {
-    let installed_casks = InstalledCasks::load(paths)?;
-
-    // Tap-qualified names (`user/tap/foo`) are installed under the cask's bare
-    // token (`foo`), matching Homebrew's Caskroom layout. Resolve the key so
-    // both forms can be uninstalled.
-    let key = if installed_casks.is_installed(token) {
-        token.to_string()
-    } else {
-        match token.rsplit('/').next() {
-            Some(bare) if bare != token && installed_casks.is_installed(bare) => bare.to_string(),
-            _ => {
-                return Err(Error::UninstallFailed(format!(
-                    "{} is not installed",
-                    token
-                )))
-            }
-        }
-    };
-
-    let installed = installed_casks
-        .get(&key)
-        .cloned()
-        .ok_or_else(|| Error::UninstallFailed(format!("{} is not installed", token)))?;
-
-    // Prefer the provenance recorded at install time. When there is none
-    // (for example a cask installed by Homebrew), derive the paths from the
-    // cask definition instead. This is what `brew uninstall --cask` does.
-    let mut artifacts = installed.artifacts.clone();
-    let mut primary_path = installed.artifact_path.clone();
-
-    let has_install_artifacts = artifacts
-        .iter()
-        .any(|artifact| artifact.artifact_type != "zap");
-    if !has_install_artifacts {
-        if let Some(cask) = definition {
-            let derived =
-                derive_installed_artifacts(cask, &paths.prefix, Path::new("/Applications"));
-            if !derived.is_empty() {
-                primary_path = derived[0].installed_path.clone();
-                artifacts.extend(derived);
-            }
-        }
-    }
-
-    // Older metadata may not record zap targets; derive them on demand.
-    if zap && !artifacts.iter().any(|a| a.artifact_type == "zap") {
-        if let Some(cask) = definition {
-            artifacts.extend(collect_zap_artifacts(cask));
-        }
-    }
-
-    // Collect every recorded path, plus the primary artifact path. Zap paths
-    // (preferences/caches) are only touched when `zap` is requested. Paths that
-    // already existed and were left untouched during install (`preexisting`)
-    // are never removed: stout did not create them.
-    let mut preexisting: Vec<PathBuf> = Vec::new();
-    let mut targets: Vec<PathBuf> = Vec::new();
-    let mut zap_count = 0usize;
-    for artifact in &artifacts {
-        let is_zap = artifact.artifact_type == "zap";
-        if is_zap {
-            zap_count += 1;
-        }
-        if artifact.preexisting {
-            preexisting.push(artifact.installed_path.clone());
-            continue;
-        }
-        // Always remove the real artifacts; zap (preferences/caches) only when
-        // explicitly requested. `--zap` is a superset, not an exclusive filter.
-        if !is_zap || zap {
-            targets.push(artifact.installed_path.clone());
-        }
-    }
-
-    if !preexisting.contains(&primary_path) {
-        targets.push(primary_path.clone());
-    }
-
-    // De-duplicate while preserving order.
-    targets.sort();
-    targets.dedup();
-
-    for target in targets {
-        remove_path_safely(&target, &paths.prefix)?;
-    }
-
-    // Remove from state under the lock, re-reading first so concurrent cask
-    // state changes are preserved.
-    InstalledCasks::update_async(paths, |state| {
-        state.remove(&key);
-    })
-    .await?;
-
-    // Remove the Caskroom entry (including our metadata) only after the state
-    // update succeeds, so a failure cannot orphan the install record.
-    if let Err(e) = stout_state::caskroom::unregister_cask_from_caskroom(
-        &paths.prefix,
-        &key,
-        &installed.version,
-    ) {
-        tracing::debug!("Failed to unregister {} from Caskroom: {}", key, e);
-    }
-
-    if zap {
-        debug!(
-            "Zapped {} ({} associated preference/cache path(s) recorded)",
-            token, zap_count
-        );
-    }
-
-    debug!("Uninstalled {}", token);
-    Ok(())
-}
-
-/// Roots from which stout is allowed to remove files during uninstall.
-fn removal_roots(prefix: &Path) -> Vec<PathBuf> {
-    let mut roots = vec![
-        prefix.to_path_buf(),
-        PathBuf::from("/Applications"),
-        PathBuf::from("/Library"),
-        PathBuf::from("/usr/local"),
-        PathBuf::from("/opt/homebrew"),
-        PathBuf::from("/home/linuxbrew/.linuxbrew"),
-    ];
-    roots.extend(crate::home_artifact_roots());
-    roots
-}
-
-/// Remove a file or directory only if it lives strictly inside a managed root.
-fn remove_path_safely(path: &Path, prefix: &Path) -> Result<()> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            warn!("Path {} does not exist, skipping", path.display());
-            return Ok(());
-        }
-        Err(e) => {
-            return Err(Error::UninstallFailed(format!(
-                "Failed to stat {}: {}",
-                path.display(),
-                e
-            )))
-        }
-    };
-
-    // Refuse anything containing `..`: it could lexically appear to live under
-    // a managed root while resolving elsewhere.
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        warn!(
-            "Refusing to remove path containing '..': {}",
-            path.display()
-        );
-        return Ok(());
-    }
-
-    // Refuse to remove a root itself or anything outside the allow-list. This
-    // prevents a placeholder such as `/Applications` stored as an artifact
-    // path from wiping an entire system directory.
-    //
-    // Resolve the parent for real: a symlinked ancestor could otherwise make a
-    // dangerous target appear to live under an allowlisted root. The final
-    // component is deliberately not followed, so a symlink artifact removes the
-    // link itself rather than its target.
-    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
-    let parent_real =
-        std::fs::canonicalize(parent).unwrap_or_else(|_| crate::normalize_lexical(parent));
-    let Some(name) = path.file_name() else {
-        warn!("Refusing to remove path without a name: {}", path.display());
-        return Ok(());
-    };
-    let candidate = parent_real.join(name);
-    let allowed = removal_roots(prefix).iter().any(|root| {
-        let root_real =
-            std::fs::canonicalize(root).unwrap_or_else(|_| crate::normalize_lexical(root));
-        candidate.starts_with(&root_real) && candidate != root_real
-    });
-    if !allowed {
-        warn!(
-            "Refusing to remove {} - outside managed locations",
-            path.display()
-        );
-        return Ok(());
-    }
-
-    if metadata.file_type().is_dir() {
-        debug!("Removing {}", path.display());
-        std::fs::remove_dir_all(path).map_err(|e| {
-            Error::UninstallFailed(format!("Failed to remove {}: {}", path.display(), e))
-        })?;
-    } else {
-        debug!("Removing {}", path.display());
-        std::fs::remove_file(path).map_err(|e| {
-            Error::UninstallFailed(format!("Failed to remove {}: {}", path.display(), e))
-        })?;
-    }
-
-    Ok(())
-}
-
-/// Resolve the zap (preferences/caches) paths declared by a cask.
-///
-/// Supports the normalized artifact form `{ "type": "zap", ... }` where paths
-/// appear either as the artifact `source` or under `trash`/`delete`/`rmdir`
-/// keys in the stanza.
-fn collect_zap_artifacts(cask: &Cask) -> Vec<InstalledArtifact> {
-    let mut out = Vec::new();
-
-    for artifact in &cask.artifacts {
-        if artifact.artifact_type != "zap" {
-            continue;
-        }
-
-        let mut raw: Vec<String> = Vec::new();
-        if let Some(source) = &artifact.source {
-            raw.push(source.clone());
-        }
-        if let Some(stanza) = &artifact.stanza {
-            for value in stanza {
-                collect_zap_strings(value, &mut raw);
-            }
-        }
-
-        for source in raw {
-            if let Some(path) = expand_zap_path(&source) {
-                out.push(InstalledArtifact {
-                    artifact_type: "zap".to_string(),
-                    source,
-                    installed_path: path,
-                    preexisting: false,
-                });
-            }
-        }
-    }
-
-    out
-}
-
-/// Recursively collect path strings from a zap stanza value.
-fn collect_zap_strings(value: &serde_json::Value, out: &mut Vec<String>) {
-    match value {
-        serde_json::Value::String(s) => out.push(s.clone()),
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_zap_strings(item, out);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for (key, val) in map {
-                if matches!(key.as_str(), "trash" | "delete" | "rmdir") {
-                    collect_zap_strings(val, out);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Expand a zap path and confine it to the user's home directory.
-fn expand_zap_path(source: &str) -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
-    let home_str = home.to_string_lossy().to_string();
-
-    let mut expanded = source.to_string();
-    for pat in ["$HOME", "${HOME}", "#{HOME}"] {
-        expanded = expanded.replace(pat, &home_str);
-    }
-    if let Some(rest) = expanded.strip_prefix("~/") {
-        expanded = format!("{}/{}", home_str, rest);
-    } else if expanded == "~" {
-        expanded = home_str;
-    }
-
-    let path = PathBuf::from(&expanded);
-    if !path.is_absolute() {
-        return None;
-    }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return None;
-    }
-    // Zap entries must live under the user's home; anything else is ignored.
-    if !path.starts_with(&home) {
-        return None;
-    }
-    Some(path)
-}
-
-/// Install only the artifact (no state management) - for parallel installation
-/// Returns the installed path
-pub async fn install_artifact_only(
-    cask: &Cask,
-    artifact_path: &Path,
-    artifact_type: ArtifactType,
-    options: &CaskInstallOptions,
-) -> Result<PathBuf> {
-    if options.dry_run {
-        debug!("[dry-run] Would install {} to /Applications", cask.token);
-        return Ok(PathBuf::from("/Applications"));
-    }
-
-    let (install_result, _artifacts) =
-        install_artifact_recorded(cask, artifact_path, artifact_type, options).await?;
-
-    debug!("Installed {} to {}", cask.token, install_result.display());
-    Ok(install_result)
-}
-
-/// Synchronous version of install_artifact_only for use with spawn_blocking
-/// This is more efficient than spawn_blocking + block_on
-#[cfg(target_os = "macos")]
-pub fn install_artifact_sync(
-    cask: &Cask,
-    artifact_path: &Path,
-    artifact_type: ArtifactType,
-    options: &CaskInstallOptions,
-) -> Result<PathBuf> {
-    if options.dry_run {
-        debug!("[dry-run] Would install {} to /Applications", cask.token);
-        return Ok(PathBuf::from("/Applications"));
-    }
-
-    let (install_result, _artifacts) =
-        crate::macos::install_artifact_sync(cask, artifact_path, artifact_type, options)?;
-
-    debug!("Installed {} to {}", cask.token, install_result.display());
-    Ok(install_result)
-}
-
-#[cfg(target_os = "linux")]
-pub fn install_artifact_sync(
-    cask: &Cask,
-    artifact_path: &Path,
-    artifact_type: ArtifactType,
-    options: &CaskInstallOptions,
-) -> Result<PathBuf> {
-    if options.dry_run {
-        debug!("[dry-run] Would install {} to /Applications", cask.token);
-        return Ok(PathBuf::from("/Applications"));
-    }
-
-    let (install_result, _artifacts) =
-        crate::linux::install_artifact_sync(cask, artifact_path, artifact_type, options)?;
-
-    debug!("Installed {} to {}", cask.token, install_result.display());
-    Ok(install_result)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn expand_zap_requires_home_and_no_traversal() {
-        let home = dirs::home_dir().expect("home dir");
-        let expanded = expand_zap_path("$HOME/Library/Caches/foo").expect("expands");
-        assert!(expanded.starts_with(&home));
-
-        assert!(expand_zap_path("~/Library/Caches/foo").is_some());
-        // Outside the home directory.
-        assert!(expand_zap_path("/etc/passwd").is_none());
-        // Traversal.
-        assert!(expand_zap_path("$HOME/../etc/passwd").is_none());
-        // Relative.
-        assert!(expand_zap_path("relative/path").is_none());
-    }
-
-    #[test]
-    fn collect_zap_strings_gathers_only_known_keys() {
-        let value = serde_json::json!({
-            "trash": ["$HOME/Library/a", "$HOME/Library/b"],
-            "delete": "$HOME/Library/c",
-            "other": "$HOME/should/be/ignored"
-        });
-        let mut out = Vec::new();
-        collect_zap_strings(&value, &mut out);
-        assert_eq!(out.len(), 3);
-        assert!(out.iter().all(|s| !s.contains("ignored")));
-    }
-
-    #[test]
-    fn remove_path_safely_refuses_unmanaged_locations() {
-        // A path outside every managed root must not be touched (and must not
-        // error, so a stale state entry does not block uninstall).
-        assert!(remove_path_safely(
-            Path::new("/definitely/not/managed"),
-            Path::new("/opt/homebrew")
-        )
-        .is_ok());
-        // Managed roots themselves must not be removed.
-        assert!(remove_path_safely(Path::new("/Applications"), Path::new("/opt/homebrew")).is_ok());
     }
 }
 
@@ -710,6 +493,28 @@ mod derivation_tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn install_destinations_match_the_derived_artifact_paths() {
+        let cask = cask(vec![
+            artifact("app", "Firefox.app"),
+            artifact("binary", "Firefox.app/Contents/MacOS/firefox"),
+        ]);
+
+        let destinations = install_destinations(&cask, Path::new("/Applications"));
+        let derived = derive_installed_artifacts(
+            &cask,
+            &stout_state::detect_homebrew_prefix(),
+            Path::new("/Applications"),
+        )
+        .into_iter()
+        .map(|artifact| artifact.installed_path)
+        .collect::<Vec<_>>();
+
+        assert_eq!(destinations, derived);
+        assert!(destinations.contains(&Path::new("/Applications/Firefox.app").to_path_buf()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn derives_zap_paths_from_the_definition() {
         let cask = cask(vec![CaskArtifact {
             artifact_type: "zap".to_string(),
@@ -723,41 +528,6 @@ mod derivation_tests {
         assert!(paths[0]
             .installed_path
             .ends_with("Library/Caches/org.mozilla.firefox"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn uninstall_derives_paths_for_a_cask_without_metadata() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = stout_state::Paths::new(tmp.path().join("stout"), tmp.path().join("prefix"));
-        let token = "stout-test-nonexistent";
-
-        // Simulate a cask installed outside stout: Caskroom entry, no metadata.
-        std::fs::create_dir_all(
-            stout_state::caskroom::caskroom_path(&paths.prefix)
-                .join(token)
-                .join("1.0"),
-        )
-        .unwrap();
-        std::fs::create_dir_all(paths.prefix.join("bin")).unwrap();
-        let binary = paths.prefix.join("bin").join(token);
-        std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
-
-        let mut definition = cask(vec![artifact("binary", token)]);
-        definition.token = token.to_string();
-
-        uninstall_cask(token, &paths, false, Some(&definition))
-            .await
-            .unwrap();
-
-        assert!(!binary.exists(), "derived binary path should be removed");
-        assert!(
-            !stout_state::caskroom::caskroom_path(&paths.prefix)
-                .join(token)
-                .exists(),
-            "Caskroom entry should be removed"
-        );
-        assert!(!InstalledCasks::load(&paths).unwrap().is_installed(token));
     }
 
     #[cfg(target_os = "linux")]
@@ -775,5 +545,105 @@ mod derivation_tests {
         assert!(paths
             .iter()
             .any(|a| a.installed_path.ends_with(".local/bin/firefox")));
+    }
+}
+
+#[cfg(test)]
+mod macos_requirement_tests {
+    use super::ensure_macos_requirement_with;
+    use stout_index::{Cask, CaskDependsOn, CaskSha256, MacOsRequirement};
+
+    fn cask(macos: Option<MacOsRequirement>) -> Cask {
+        Cask {
+            token: "example".to_string(),
+            name: Vec::new(),
+            version: "1.0".to_string(),
+            desc: None,
+            homepage: None,
+            tap: String::new(),
+            url: None,
+            sha256: CaskSha256::NoCheck,
+            artifacts: Vec::new(),
+            depends_on: CaskDependsOn {
+                formula: Vec::new(),
+                cask: Vec::new(),
+                macos,
+            },
+            caveats: None,
+            auto_updates: false,
+            deprecated: false,
+            disabled: false,
+            container: None,
+            url_specs: Default::default(),
+        }
+    }
+
+    #[test]
+    fn no_requirement_always_passes() {
+        assert!(ensure_macos_requirement_with(&cask(None), None).is_ok());
+    }
+
+    #[test]
+    fn unconstrained_requirement_passes_off_macos() {
+        let empty = MacOsRequirement::ComparisonList(Default::default());
+        assert!(ensure_macos_requirement_with(&cask(Some(empty)), None).is_ok());
+    }
+
+    #[test]
+    fn bare_version_is_a_minimum() {
+        let cask = cask(Some(MacOsRequirement::Version("big_sur".to_string())));
+        assert!(ensure_macos_requirement_with(&cask, Some((11, 0))).is_ok());
+        assert!(ensure_macos_requirement_with(&cask, Some((14, 5))).is_ok());
+        assert!(ensure_macos_requirement_with(&cask, Some((10, 15))).is_err());
+    }
+
+    #[test]
+    fn version_list_is_an_exact_set() {
+        let cask = cask(Some(MacOsRequirement::Versions(vec![
+            "catalina".to_string(),
+            "big_sur".to_string(),
+        ])));
+        assert!(ensure_macos_requirement_with(&cask, Some((10, 15))).is_ok());
+        assert!(ensure_macos_requirement_with(&cask, Some((11, 0))).is_ok());
+        // Homebrew strips the minor from Big Sur onward: 11.7 is still Big Sur.
+        assert!(ensure_macos_requirement_with(&cask, Some((11, 7))).is_ok());
+        assert!(ensure_macos_requirement_with(&cask, Some((12, 0))).is_err());
+        assert!(ensure_macos_requirement_with(&cask, Some((12, 4))).is_err());
+        // Pre-Big Sur releases keep their minor version (10.15 is Catalina).
+        assert!(ensure_macos_requirement_with(&cask, Some((10, 16))).is_err());
+    }
+
+    #[test]
+    fn comparison_list_matches_minor_versions_of_the_same_major() {
+        // Homebrew API data for `depends_on macos: [:big_sur, ..., :golden_gate]`
+        // is `{ "==": ["11", ..., "27"] }`; a machine running 27.2 satisfies it.
+        let mut comparisons = std::collections::HashMap::new();
+        comparisons.insert(
+            "==".to_string(),
+            ["11", "12", "13", "14", "15", "26", "27"]
+                .map(str::to_string)
+                .to_vec(),
+        );
+        let cask = cask(Some(MacOsRequirement::ComparisonList(comparisons)));
+
+        assert!(ensure_macos_requirement_with(&cask, Some((27, 2))).is_ok());
+        assert!(ensure_macos_requirement_with(&cask, Some((15, 6))).is_ok());
+        assert!(ensure_macos_requirement_with(&cask, Some((28, 0))).is_err());
+    }
+
+    #[test]
+    fn comparison_list_is_honoured() {
+        let mut comparisons = std::collections::HashMap::new();
+        comparisons.insert(">=".to_string(), vec!["12".to_string()]);
+        let cask = cask(Some(MacOsRequirement::ComparisonList(comparisons)));
+
+        assert!(ensure_macos_requirement_with(&cask, Some((14, 5))).is_ok());
+        assert!(ensure_macos_requirement_with(&cask, Some((11, 0))).is_err());
+    }
+
+    #[test]
+    fn required_cask_fails_off_macos() {
+        let cask = cask(Some(MacOsRequirement::Version("big_sur".to_string())));
+        assert!(ensure_macos_requirement_with(&cask, None).is_err());
     }
 }

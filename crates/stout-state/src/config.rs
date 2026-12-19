@@ -5,14 +5,15 @@ use crate::paths::Paths;
 use serde::{Deserialize, Serialize};
 
 /// User configuration
+///
+/// This file is read-only at runtime: stout never writes it. Users edit it by
+/// hand (or generate it with a configuration management tool).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub index: IndexConfig,
     #[serde(default)]
     pub install: InstallConfig,
-    #[serde(default)]
-    pub cache: CacheConfig,
     #[serde(default)]
     pub security: SecurityConfig,
     #[serde(default)]
@@ -24,38 +25,16 @@ pub struct IndexConfig {
     /// Base URL for stout-index repository
     #[serde(default = "default_base_url")]
     pub base_url: String,
-    /// Automatically update index
-    #[serde(default = "default_true")]
-    pub auto_update: bool,
-    /// Update interval in seconds
-    #[serde(default = "default_update_interval")]
-    pub update_interval: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallConfig {
-    /// Homebrew Cellar path
-    #[serde(default = "default_cellar")]
-    pub cellar: String,
-    /// Homebrew prefix path
-    #[serde(default = "default_prefix")]
-    pub prefix: String,
     /// Number of parallel downloads
     #[serde(default = "default_parallel")]
     pub parallel_downloads: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CacheConfig {
-    /// Maximum cache size
-    #[serde(default = "default_max_size")]
-    pub max_size: String,
-    /// Formula cache TTL in seconds
-    #[serde(default = "default_formula_ttl")]
-    pub formula_ttl: u64,
-    /// Download cache TTL in seconds
-    #[serde(default = "default_download_ttl")]
-    pub download_ttl: u64,
+    /// Number of casks installed concurrently (transfers and artifact installs)
+    #[serde(default = "default_parallel")]
+    pub parallel_installs: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,34 +84,8 @@ fn default_true() -> bool {
     true
 }
 
-fn default_update_interval() -> u64 {
-    1800 // 30 minutes
-}
-
-fn default_cellar() -> String {
-    format!("{}/Cellar", default_prefix())
-}
-
-fn default_prefix() -> String {
-    crate::detect_homebrew_prefix()
-        .to_string_lossy()
-        .into_owned()
-}
-
 fn default_parallel() -> u32 {
     4
-}
-
-fn default_max_size() -> String {
-    "2GB".to_string()
-}
-
-fn default_formula_ttl() -> u64 {
-    86400 // 1 day
-}
-
-fn default_download_ttl() -> u64 {
-    604800 // 7 days
 }
 
 fn default_require_signature() -> bool {
@@ -153,8 +106,6 @@ impl Default for IndexConfig {
     fn default() -> Self {
         Self {
             base_url: default_base_url(),
-            auto_update: default_true(),
-            update_interval: default_update_interval(),
         }
     }
 }
@@ -162,19 +113,8 @@ impl Default for IndexConfig {
 impl Default for InstallConfig {
     fn default() -> Self {
         Self {
-            cellar: default_cellar(),
-            prefix: default_prefix(),
             parallel_downloads: default_parallel(),
-        }
-    }
-}
-
-impl Default for CacheConfig {
-    fn default() -> Self {
-        Self {
-            max_size: default_max_size(),
-            formula_ttl: default_formula_ttl(),
-            download_ttl: default_download_ttl(),
+            parallel_installs: default_parallel(),
         }
     }
 }
@@ -312,5 +252,80 @@ impl Config {
             Ok((state, out))
         })
         .await
+    }
+}
+
+/// Keys this build recognizes, per (dotted) table path. The empty path is the
+/// root table.
+const KNOWN_KEYS: &[(&str, &[&str])] = &[
+    ("", &["index", "install", "security", "sync"]),
+    ("index", &["base_url"]),
+    ("install", &["parallel_downloads", "parallel_installs"]),
+    (
+        "security",
+        &[
+            "require_signature",
+            "allow_unsigned",
+            "max_signature_age",
+            "additional_trusted_keys",
+        ],
+    ),
+    ("sync", &["sync_on_update"]),
+];
+
+/// Keys present in the config file that this build does not recognize.
+///
+/// [`Config::load`] ignores unknown keys, so a typo — or a setting removed in a
+/// newer release — silently does nothing. `stout doctor` reports these dotted
+/// paths instead of leaving the user to guess why their setting has no effect.
+pub fn unknown_keys(paths: &Paths) -> Result<Vec<String>> {
+    let path = paths.config_file();
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+
+    let contents = std::fs::read_to_string(&path)?;
+    let value: toml::Value = toml::from_str(&contents)?;
+
+    let mut unknown = Vec::new();
+    collect_unknown("", &value, &mut unknown);
+    Ok(unknown)
+}
+
+fn collect_unknown(prefix: &str, value: &toml::Value, out: &mut Vec<String>) {
+    let Some(table) = value.as_table() else {
+        return;
+    };
+    let known = KNOWN_KEYS
+        .iter()
+        .find(|(name, _)| *name == prefix)
+        .map(|(_, keys)| *keys);
+
+    for (key, child) in table {
+        let dotted = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+
+        let recognized = known.is_some_and(|keys| keys.contains(&key.as_str()));
+        match (recognized, child.is_table()) {
+            // A recognized table: keep checking its own children.
+            (true, true) => collect_unknown(&dotted, child, out),
+            // An unknown table: report its leaves so the message names what is
+            // actually being ignored, not just the table.
+            (false, true) => {
+                let before = out.len();
+                collect_unknown(&dotted, child, out);
+                if out.len() == before {
+                    out.push(dotted);
+                }
+            }
+            (true, false) | (false, false) => {
+                if !recognized {
+                    out.push(dotted);
+                }
+            }
+        }
     }
 }

@@ -12,6 +12,7 @@ mod download;
 mod error;
 mod install;
 mod state;
+mod uninstall;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -22,13 +23,15 @@ mod linux;
 pub use download::{detect_artifact_type_from_magic, download_cask_artifact, ArtifactType};
 pub use error::{Error, Result};
 pub use install::{
-    install_artifact_only, install_artifact_sync, install_cask, uninstall_cask, CaskInstallOptions,
+    install_cask, install_destinations, install_prepared_cask, prepare_cask_install,
+    prepare_cask_install_with_progress, CaskInstallOptions, PreparedCaskInstall,
 };
 pub use state::{now_timestamp, InstalledCask, InstalledCasks, UNKNOWN_CASK_VERSION};
 use std::path::{Component, Path, PathBuf};
 use stout_index::Cask;
 pub(crate) use stout_util::path::normalize_lexical;
 use tracing::warn;
+pub use uninstall::{uninstall_cask, UninstallDirectives, UninstallReport};
 
 /// Reject cask tokens that could escape a directory when used as a filename
 /// (e.g. a server-supplied token of `../../x` from an untrusted index).

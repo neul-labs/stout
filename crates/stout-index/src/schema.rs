@@ -56,13 +56,6 @@ CREATE TABLE IF NOT EXISTS bottles (
     FOREIGN KEY (formula) REFERENCES formulas(name)
 );
 
--- Aliases and old names (for search)
-CREATE TABLE IF NOT EXISTS aliases (
-    alias TEXT PRIMARY KEY,
-    formula TEXT NOT NULL,
-    FOREIGN KEY (formula) REFERENCES formulas(name)
-);
-
 -- Cask metadata (macOS applications)
 CREATE TABLE IF NOT EXISTS casks (
     token TEXT PRIMARY KEY,

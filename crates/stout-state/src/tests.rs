@@ -1,6 +1,6 @@
 //! Tests for stout-state
 
-use crate::config::{CacheConfig, Config, IndexConfig, InstallConfig};
+use crate::config::{unknown_keys, Config, IndexConfig, InstallConfig};
 use crate::error::Error;
 use crate::installed::InstalledPackages;
 use crate::paths::Paths;
@@ -17,37 +17,24 @@ fn test_config_default() {
 
     // Check default values
     assert!(config.index.base_url.contains("neul-labs/stout-index"));
-    assert!(config.index.auto_update);
-    assert_eq!(config.index.update_interval, 1800);
 
     assert_eq!(config.install.parallel_downloads, 4);
-    // Prefix and cellar are platform-dependent
-    assert!(!config.install.prefix.is_empty());
-    assert!(config.install.cellar.ends_with("/Cellar"));
-    assert!(config.install.cellar.starts_with(&config.install.prefix));
+    assert_eq!(config.install.parallel_installs, 4);
 
-    assert_eq!(config.cache.max_size, "2GB");
-    assert_eq!(config.cache.formula_ttl, 86400);
-    assert_eq!(config.cache.download_ttl, 604800);
+    assert!(config.sync.sync_on_update);
 }
 
 #[test]
 fn test_index_config_default() {
     let config = IndexConfig::default();
-    assert!(config.auto_update);
-    assert_eq!(config.update_interval, 1800);
+    assert!(config.base_url.contains("neul-labs/stout-index"));
 }
 
 #[test]
 fn test_install_config_default() {
     let config = InstallConfig::default();
     assert_eq!(config.parallel_downloads, 4);
-}
-
-#[test]
-fn test_cache_config_default() {
-    let config = CacheConfig::default();
-    assert_eq!(config.max_size, "2GB");
+    assert_eq!(config.parallel_installs, 4);
 }
 
 #[test]
@@ -57,13 +44,16 @@ fn test_config_save_and_load() {
 
     let mut config = Config::default();
     config.install.parallel_downloads = 8;
-    config.index.auto_update = false;
+    config.index.base_url = "https://internal.example.com/stout-index".to_string();
 
     config.save(&paths).unwrap();
 
     let loaded = Config::load(&paths).unwrap();
     assert_eq!(loaded.install.parallel_downloads, 8);
-    assert!(!loaded.index.auto_update);
+    assert_eq!(
+        loaded.index.base_url,
+        "https://internal.example.com/stout-index"
+    );
 }
 
 #[test]
@@ -82,8 +72,7 @@ fn test_config_serialization() {
 
     assert!(toml_str.contains("[index]"));
     assert!(toml_str.contains("[install]"));
-    assert!(toml_str.contains("[cache]"));
-    assert!(toml_str.contains("auto_update"));
+    assert!(toml_str.contains("[security]"));
     assert!(toml_str.contains("parallel_downloads"));
 }
 
@@ -92,41 +81,102 @@ fn test_config_deserialization() {
     let toml_str = r#"
 [index]
 base_url = "https://custom.example.com"
-auto_update = false
-update_interval = 3600
 
 [install]
-cellar = "/custom/Cellar"
-prefix = "/custom"
 parallel_downloads = 16
 
-[cache]
-max_size = "10GB"
-formula_ttl = 43200
-download_ttl = 1209600
+[security]
+require_signature = true
 "#;
 
     let config: Config = toml::from_str(toml_str).unwrap();
     assert_eq!(config.index.base_url, "https://custom.example.com");
-    assert!(!config.index.auto_update);
-    assert_eq!(config.index.update_interval, 3600);
     assert_eq!(config.install.parallel_downloads, 16);
-    assert_eq!(config.cache.max_size, "10GB");
+    // Unspecified install settings fall back to defaults.
+    assert_eq!(config.install.parallel_installs, 4);
+    assert!(config.security.require_signature);
 }
 
 #[test]
 fn test_config_partial_toml_uses_defaults() {
     let toml_str = r#"
 [index]
-auto_update = false
+base_url = "https://custom.example.com"
 "#;
 
     let config: Config = toml::from_str(toml_str).unwrap();
     // Specified value
-    assert!(!config.index.auto_update);
+    assert_eq!(config.index.base_url, "https://custom.example.com");
     // Should use defaults for unspecified values
-    assert!(config.index.base_url.contains("neul-labs/stout-index"));
     assert_eq!(config.install.parallel_downloads, 4);
+}
+
+#[test]
+fn test_config_unknown_keys_empty_for_known_config() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    std::fs::write(
+        paths.config_file(),
+        r#"
+[index]
+base_url = "https://example.com"
+
+[install]
+parallel_downloads = 8
+
+[security]
+additional_trusted_keys = ["abc"]
+
+[sync]
+sync_on_update = false
+"#,
+    )
+    .unwrap();
+
+    assert!(unknown_keys(&paths).unwrap().is_empty());
+}
+
+#[test]
+fn test_config_unknown_keys_reports_removed_and_typo_keys() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    std::fs::write(
+        paths.config_file(),
+        r#"
+[index]
+auto_update = false
+
+[install]
+paralel_downloads = 8
+
+[cache]
+max_size = "2GB"
+formula_ttl = 86400
+"#,
+    )
+    .unwrap();
+
+    let mut unknown = unknown_keys(&paths).unwrap();
+    unknown.sort();
+    assert_eq!(
+        unknown,
+        vec![
+            "cache.formula_ttl".to_string(),
+            "cache.max_size".to_string(),
+            "index.auto_update".to_string(),
+            "install.paralel_downloads".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn test_config_unknown_keys_ignores_missing_file() {
+    let tmp = tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf(), tmp.path().join("prefix"));
+
+    assert!(unknown_keys(&paths).unwrap().is_empty());
 }
 
 // ============================================================================

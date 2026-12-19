@@ -6,7 +6,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use std::path::{Path, PathBuf};
 use stout_bundle::{BrewEntry, Brewfile, CaskEntry, TapEntry};
-use stout_cask::{install_cask, CaskInstallOptions, InstalledCasks};
+use stout_cask::{CaskInstallOptions, InstalledCasks};
 use stout_index::Database;
 use stout_state::{InstalledPackages, Paths, Tap, TapManager};
 
@@ -325,9 +325,11 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
     if !casks_to_install.is_empty() {
         crate::outln!("\n{}...", style("Installing casks").cyan());
 
-        let sync = super::index_sync(&config, &paths)?;
-        let cache_dir = paths.stout_dir.join("cache").join("casks");
-        std::fs::create_dir_all(&cache_dir)?;
+        let tokens: Vec<String> = casks_to_install
+            .iter()
+            .map(|cask| cask.name.clone())
+            .collect();
+        let downloads = crate::cli::install::resolve_casks(&tokens, &db, &config, &paths).await;
 
         let options = CaskInstallOptions {
             force: args.force,
@@ -335,40 +337,61 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs, trust: bool) -> Re
             appdir: None,
             dry_run: false,
         };
+        let concurrency = crate::cli::install::cask_concurrency(&config, None);
+        let prepared = crate::cli::install::prepare_casks(
+            downloads,
+            &paths,
+            &options,
+            crate::cli::install::cask_download_concurrency(&config),
+        )
+        .await;
 
         let mut cask_failures = 0usize;
-        for cask in casks_to_install {
-            crate::outln!("  {} {}...", style("Installing").cyan(), cask.name);
-
-            // Fetch full cask data, bound to the hash recorded in the index.
-            let expected_hash = db.get_cask(&cask.name)?.and_then(|info| info.json_hash);
-            let full_cask = match sync
-                .fetch_cask_cached(&cask.name, expected_hash.as_deref())
-                .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    crate::output::warn(format!("Failed to fetch cask '{}': {}", cask.name, e));
-                    cask_failures += 1;
-                    continue;
-                }
-            };
-
-            match install_cask(&full_cask, &paths, &options).await {
-                Ok(path) => {
-                    crate::outln!(
-                        "  {} {} installed to {}",
-                        style("✓").green(),
-                        cask.name,
-                        path.display()
-                    );
-                }
-                Err(e) => {
-                    crate::output::warn(format!("Failed to install '{}': {}", cask.name, e));
+        let mut ready = Vec::new();
+        for item in prepared {
+            match item.prepared {
+                Some(prepared) => ready.push(prepared),
+                None => {
+                    let e = item
+                        .error
+                        .unwrap_or_else(|| anyhow::anyhow!("cask preparation failed"));
+                    crate::output::warn(format!("Failed to install '{}': {}", item.token, e));
                     cask_failures += 1;
                 }
             }
         }
+
+        crate::cli::install::install_casks_concurrently(ready, &paths, concurrency, |event| {
+            match event {
+                crate::cli::install::CaskBatchEvent::Started { token, .. } => {
+                    crate::outln!("  {} {}...", style("Installing").cyan(), token);
+                }
+                crate::cli::install::CaskBatchEvent::Finished { token, outcome } => match outcome {
+                    crate::cli::install::CaskInstallOutcome::Installed(path) => {
+                        crate::outln!(
+                            "  {} {} installed to {}",
+                            style("✓").green(),
+                            token,
+                            path.display()
+                        );
+                    }
+                    crate::cli::install::CaskInstallOutcome::TimedOut => {
+                        crate::output::warn(format!(
+                            "Failed to install '{}': install timed out after {}s",
+                            token,
+                            crate::cli::install::CASK_INSTALL_TIMEOUT_SECS
+                        ));
+                        cask_failures += 1;
+                    }
+                    crate::cli::install::CaskInstallOutcome::Failed(e) => {
+                        crate::output::warn(format!("Failed to install '{}': {}", token, e));
+                        cask_failures += 1;
+                    }
+                },
+            }
+        })
+        .await;
+
         if cask_failures > 0 {
             anyhow::bail!("{} cask(s) failed to install", cask_failures);
         }

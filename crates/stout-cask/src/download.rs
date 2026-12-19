@@ -42,12 +42,17 @@ impl ArtifactType {
 /// The download is written to a temporary sibling file and only renamed into
 /// place after a successful transfer (and checksum verification), so a timeout
 /// or interruption never leaves a partial artifact for the installer to use.
+///
+/// `progress` is the reporter the transfer draws its bar on. Pass a shared
+/// reporter when several artifacts are downloaded concurrently (indicatif
+/// cannot coordinate separate reporter groups); `None` creates a private one.
 pub async fn download_cask_artifact(
     url: &str,
     dest_dir: &Path,
     token: &str,
     expected_sha256: Option<&str>,
     artifact_type: ArtifactType,
+    progress: Option<&stout_fetch::ProgressReporter>,
 ) -> Result<PathBuf> {
     // The token is used as a filename component below; reject anything that
     // could escape the cache directory (tokens can come from an untrusted index).
@@ -82,7 +87,8 @@ pub async fn download_cask_artifact(
     };
 
     let downloader = stout_fetch::FileDownloader::new()?;
-    let progress = stout_fetch::ProgressReporter::new();
+    let fallback = progress.is_none().then(stout_fetch::ProgressReporter::new);
+    let progress = progress.or(fallback.as_ref());
     downloader
         .download(stout_fetch::FileDownload {
             label: token,
@@ -90,7 +96,7 @@ pub async fn download_cask_artifact(
             dest: &dest_path,
             expected_sha256,
             max_bytes: MAX_CASK_DOWNLOAD_BYTES,
-            progress: Some(&progress),
+            progress,
             bearer_token: None,
             sync_to_disk: true,
         })
@@ -305,6 +311,7 @@ mod fail_closed_tests {
             "some-cask",
             None,
             ArtifactType::Zip,
+            None,
         )
         .await
         .unwrap_err();

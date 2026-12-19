@@ -262,6 +262,21 @@ Make permanent by adding to shell rc file.
 parallel_downloads = 8
 ```
 
+### How do I change how many casks install at once?
+
+Casks are installed concurrently. Transfers follow `parallel_downloads`; the
+number of installs in flight follows `parallel_installs` (default 4).
+`stout install --cask -j N ...` overrides the install count for one run.
+
+```toml
+[install]
+parallel_installs = 8
+```
+
+Casks that need the terminal (PKG installers and DMGs with a license agreement)
+always install one at a time, and two casks that write the same path never run
+at the same time.
+
 ### How do I use a mirror?
 
 Point stout at an index-layout mirror (one that serves `manifest.json`,

@@ -1,7 +1,6 @@
 //! Download cache management
 
 use crate::error::{Error, Result};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
@@ -85,52 +84,6 @@ impl DownloadCache {
         }
     }
 
-    /// Store a bottle in the cache atomically.
-    ///
-    /// Data is written to a unique temp file in the cache directory and then
-    /// renamed into place, so readers never observe a partially written file
-    /// and concurrent writers cannot corrupt each other's output.
-    pub fn store_bottle(
-        &self,
-        name: &str,
-        version: &str,
-        platform: &str,
-        revision: u32,
-        data: &[u8],
-    ) -> Result<PathBuf> {
-        let path = self.bottle_path(name, version, platform, revision)?;
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let mut tmp = tempfile::NamedTempFile::new_in(self.downloads_dir()).map_err(Error::Io)?;
-        tmp.write_all(data).map_err(Error::Io)?;
-        tmp.as_file().sync_all().map_err(Error::Io)?;
-        tmp.persist(&path).map_err(|e| Error::Io(e.error))?;
-
-        debug!("Cached bottle at {}", path.display());
-        Ok(path)
-    }
-
-    /// Atomically move an already-written temp file into the cache.
-    pub fn commit_bottle(
-        &self,
-        name: &str,
-        version: &str,
-        platform: &str,
-        revision: u32,
-        temp: tempfile::NamedTempFile,
-    ) -> Result<PathBuf> {
-        let path = self.bottle_path(name, version, platform, revision)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        temp.persist(&path).map_err(|e| Error::Io(e.error))?;
-        debug!("Cached bottle at {}", path.display());
-        Ok(path)
-    }
-
     /// Remove a bottle from the cache
     pub fn remove_bottle(
         &self,
@@ -162,25 +115,6 @@ impl DownloadCache {
             }
         }
         Ok(entries)
-    }
-
-    /// Get total cache size in bytes
-    pub fn cache_size(&self) -> Result<u64> {
-        let mut total = 0u64;
-        for entry in self.download_entries()? {
-            let metadata = match entry.metadata() {
-                Ok(metadata) => metadata,
-                Err(e) => {
-                    warn!("Skipping cache entry {}: {}", entry.path().display(), e);
-                    continue;
-                }
-            };
-            if metadata.is_file() {
-                total += metadata.len();
-            }
-        }
-
-        Ok(total)
     }
 
     /// Clean old cache entries

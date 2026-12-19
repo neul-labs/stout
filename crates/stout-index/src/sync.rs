@@ -1233,10 +1233,10 @@ impl IndexSync {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
     use super::*;
     use crate::signature::canonical_signed_string;
     use ed25519_dalek::{Signer, SigningKey};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn manifest(signature: Option<String>, sha: &str, signed_at: u64) -> Manifest {
         Manifest {

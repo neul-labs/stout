@@ -4,7 +4,7 @@
 
 use crate::error::Result;
 use crate::formula::{
-    Bottle, Dependencies, Formula, FormulaFlags, FormulaMeta, FormulaUrls, HeadUrlSpec, UrlSpec,
+    Bottle, Dependencies, Formula, FormulaFlags, FormulaUrls, HeadUrlSpec, UrlSpec,
 };
 use crate::ruby::{
     extract_quoted, find_matching_end, first_quoted, quoted_after_key, strip_block_bodies,
@@ -44,7 +44,6 @@ pub fn parse_ruby_formula(content: &str, tap: &str, name: &str) -> Result<Formul
 
     let bottles = extract_bottles(content, name, &version);
     let dependencies = extract_dependencies(&top);
-    let conflicts = extract_conflicts(&top);
     let desc = extract_quoted(&top, "desc");
     let homepage = extract_quoted(&top, "homepage");
     let license_val = extract_quoted(&top, "license");
@@ -62,19 +61,10 @@ pub fn parse_ruby_formula(content: &str, tap: &str, name: &str) -> Result<Formul
         urls,
         bottles,
         dependencies,
-        aliases: vec![],
-        conflicts_with: conflicts,
         caveats,
         flags: FormulaFlags {
-            keg_only: false,
             deprecated: false,
             disabled: false,
-            has_post_install: false,
-        },
-        service: None,
-        meta: FormulaMeta {
-            ruby_source_path: None,
-            tap_git_head: None,
         },
     })
 }
@@ -268,23 +258,6 @@ fn extract_bottle_cellar(after_sha256: &str) -> String {
         .unwrap_or("")
         .trim()
         .to_string()
-}
-
-/// Extract conflicts_with names.
-fn extract_conflicts(content: &str) -> Vec<String> {
-    let mut conflicts = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with("conflicts_with") {
-            if let Some(name) = extract_dep_name(trimmed) {
-                conflicts.push(name);
-            }
-        }
-    }
-    conflicts
 }
 
 /// Extract caveats block content.

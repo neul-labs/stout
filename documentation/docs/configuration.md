@@ -37,6 +37,10 @@ prefix = "/opt/homebrew"
 # Number of parallel downloads (1-8)
 parallel_downloads = 4
 
+# Number of casks installed concurrently (cask downloads follow
+# parallel_downloads)
+parallel_installs = 4
+
 # Default behavior for building from source
 build_from_source = false
 
@@ -118,6 +122,7 @@ Configure package installation behavior.
 cellar = "/opt/homebrew/Cellar"
 prefix = "/opt/homebrew"
 parallel_downloads = 4
+parallel_installs = 4
 build_from_source = false
 ```
 
@@ -126,6 +131,7 @@ build_from_source = false
 | `cellar` | Where packages are installed | `/opt/homebrew/Cellar` |
 | `prefix` | Where symlinks are created | `/opt/homebrew` |
 | `parallel_downloads` | Concurrent download count | `4` |
+| `parallel_installs` | Concurrent cask installs | `4` |
 | `build_from_source` | Build instead of using bottles | `false` |
 
 **Linux Paths:**
