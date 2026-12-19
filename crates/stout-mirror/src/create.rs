@@ -1,12 +1,25 @@
 //! Mirror creation functionality
+//!
+//! `create_mirror` produces a self-contained, usable mirror: a filtered SQLite
+//! index containing only the requested packages, the formula/cask JSON
+//! documents, and the actual bottles/artifacts referenced by those documents.
+//! Failures (network, checksum, missing data) are propagated so that a broken
+//! mirror is never reported as a success.
 
 use crate::error::{Error, Result};
-use crate::manifest::{BottleInfo, MirrorManifest, PackageInfo};
-use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use crate::fsutil;
+use crate::manifest::{
+    ArtifactInfo, BottleInfo, CaskInfo, MirrorManifest, PackageInfo, UpstreamSignature,
+};
+use crate::verify;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use stout_index::{Database, FormulaInfo};
-use tracing::{debug, info};
+use stout_index::{Cask, Database, Formula};
+use tracing::{debug, info, warn};
+
+/// Environment variable to override the source index used when populating a mirror.
+const MIRROR_SOURCE_URL_ENV: &str = "STOUT_MIRROR_SOURCE_URL";
 
 /// Configuration for creating a mirror
 #[derive(Debug, Clone)]
@@ -51,10 +64,16 @@ impl Default for MirrorConfig {
 pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<MirrorManifest> {
     info!("Creating mirror at {:?}", config.output);
 
+    if !config.linux_apps.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "linux app mirrors are not implemented yet (requested: {})",
+            config.linux_apps.join(", ")
+        )));
+    }
+
     let mut manifest = MirrorManifest::new();
     manifest.platforms = config.platforms.clone();
 
-    // Create directory structure
     create_mirror_dirs(&config.output)?;
 
     // Resolve packages with dependencies
@@ -64,92 +83,163 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
         config.packages.clone()
     };
 
-    info!("Mirror will include {} formulas", packages.len());
+    if packages.is_empty() && config.casks.is_empty() {
+        return Err(Error::Manifest(
+            "no formulas or casks selected for the mirror".to_string(),
+        ));
+    }
 
-    // Copy formula index (filtered)
-    let index_path = copy_formula_index(&config.output)?;
-    let index_checksum = sha256_file(&index_path)?;
-    manifest.add_checksum("formulas/index.db.zst", &index_checksum);
+    info!(
+        "Mirror will include {} formulas and {} casks",
+        packages.len(),
+        config.casks.len()
+    );
 
-    // Download formula JSON files and bottles
+    let source = SourceIndex::new()?;
+
+    // Build a filtered index containing only the requested packages.
+    if !packages.is_empty() {
+        let index_path = build_filtered_formula_index(&config.output, db, &packages)?;
+        manifest.add_checksum("formulas/index.db.zst", &fsutil::sha256_file(&index_path)?);
+    }
+
+    if !config.casks.is_empty() {
+        let index_path = build_filtered_cask_index(&config.output, db, &config.casks)?;
+        manifest.add_checksum("casks/index.db.zst", &fsutil::sha256_file(&index_path)?);
+    }
+
+    // Preserve the upstream signature so clients can verify authenticity.
+    match source.fetch_upstream_signature().await {
+        Ok(Some(sig)) => {
+            verify::verify_upstream_signature(&sig)?;
+            manifest.set_upstream_signature(sig);
+            info!("Preserved upstream index signature");
+        }
+        Ok(None) => {
+            warn!("Source index is not signed; mirror will be unsigned");
+        }
+        Err(e) => return Err(e),
+    }
+
+    // Download formula JSON documents and bottles
     for package in &packages {
         info!("Processing formula: {}", package);
 
-        // Get formula info from database
-        let formula: FormulaInfo = match db.get_formula(package) {
-            Ok(Some(f)) => f,
-            _ => {
-                debug!("Formula {} not found in index", package);
-                continue;
+        let formula_info = db
+            .get_formula(package)?
+            .ok_or_else(|| Error::PackageNotFound(package.clone()))?;
+
+        // Fetch the formula JSON (zstd-compressed on the index server).
+        let json_bytes = source
+            .fetch_zstd_json(&source.formula_url(package))
+            .await?;
+
+        if let Some(expected) = &formula_info.json_hash {
+            let actual = fsutil::sha256_bytes(&json_bytes);
+            if &actual != expected {
+                return Err(Error::ChecksumMismatch(
+                    package.clone(),
+                    expected.clone(),
+                    actual,
+                ));
             }
-        };
-
-        // Copy formula JSON
-        let json_path = format!("formulas/data/{}/{}.json.zst", first_char(package), package);
-        let json_dest = config.output.join(&json_path);
-
-        if let Some(parent) = json_dest.parent() {
-            std::fs::create_dir_all(parent)?;
         }
 
-        // For now, we'll note this needs to be copied from cache/downloaded
-        // In a real implementation, this would fetch from the index server
+        let json_path = format!("formulas/data/{}/{}.json.zst", first_char(package), package);
+        let json_dest = fsutil::safe_join(&config.output, &json_path)?;
+        fsutil::write_zstd_atomic(&json_dest, &json_bytes)?;
+
+        let formula: Formula = serde_json::from_slice(&json_bytes)?;
 
         let mut pkg_info = PackageInfo {
-            version: formula.version.clone(),
-            revision: formula.revision,
-            json_path: json_path.clone(),
-            bottles: std::collections::HashMap::new(),
+            version: formula_info.version.clone(),
+            revision: formula_info.revision,
+            json_path,
+            bottles: HashMap::new(),
         };
 
-        // Download bottles for each platform (if formula has bottles)
-        if formula.has_bottle {
+        if formula_info.has_bottle {
             for platform in &config.platforms {
-                // Construct bottle URL from Homebrew's CDN
-                let bottle_url = construct_bottle_url(package, &formula.version, platform);
-                let bottle_filename =
-                    format!("{}-{}.{}.bottle.tar.gz", package, formula.version, platform);
-                let bottle_path = format!("formulas/bottles/{}", bottle_filename);
-                let bottle_dest = config.output.join(&bottle_path);
+                let Some(bottle) = formula.bottles.get(platform) else {
+                    debug!("No bottle for {}/{}", package, platform);
+                    continue;
+                };
 
-                if let Some(parent) = bottle_dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
+                let filename = format!(
+                    "{}-{}.{}.bottle.tar.gz",
+                    package, formula_info.version, platform
+                );
+                let bottle_path = format!("formulas/bottles/{}", filename);
+                let bottle_dest = fsutil::safe_join(&config.output, &bottle_path)?;
 
-                // Download bottle
-                match download_bottle(&bottle_url, &bottle_dest).await {
-                    Ok(size) => {
-                        let checksum = sha256_file(&bottle_dest)?;
-                        pkg_info.bottles.insert(
-                            platform.clone(),
-                            BottleInfo {
-                                path: bottle_path,
-                                sha256: checksum,
-                                size,
-                            },
-                        );
-                        manifest.total_size += size;
-                    }
-                    Err(e) => {
-                        debug!(
-                            "Failed to download bottle for {}/{}: {}",
-                            package, platform, e
-                        );
-                    }
-                }
+                let size =
+                    download_and_verify(&source.client, &bottle.url, &bottle.sha256, &bottle_dest)
+                        .await?;
+
+                pkg_info.bottles.insert(
+                    platform.clone(),
+                    BottleInfo {
+                        path: bottle_path,
+                        sha256: bottle.sha256.clone(),
+                        size,
+                    },
+                );
+                manifest.total_size += size;
             }
         }
 
         manifest.add_formula(package, pkg_info);
     }
 
-    // Save manifest
+    // Download cask JSON documents and artifacts
+    for token in &config.casks {
+        info!("Processing cask: {}", token);
+
+        let cask_info = db
+            .get_cask(token)?
+            .ok_or_else(|| Error::PackageNotFound(token.clone()))?;
+
+        let json_bytes = source.fetch_zstd_json(&source.cask_url(token)).await?;
+
+        if let Some(expected) = &cask_info.json_hash {
+            let actual = fsutil::sha256_bytes(&json_bytes);
+            if &actual != expected {
+                return Err(Error::ChecksumMismatch(
+                    token.clone(),
+                    expected.clone(),
+                    actual,
+                ));
+            }
+        }
+
+        let json_path = format!("casks/data/{}/{}.json.zst", first_char(token), token);
+        let json_dest = fsutil::safe_join(&config.output, &json_path)?;
+        fsutil::write_zstd_atomic(&json_dest, &json_bytes)?;
+
+        let cask: Cask = serde_json::from_slice(&json_bytes)?;
+        let artifact = download_cask_artifact(&source.client, &config.output, &cask).await?;
+        if let Some(a) = &artifact {
+            manifest.total_size += a.size;
+        }
+
+        manifest.add_cask(
+            token,
+            CaskInfo {
+                version: cask_info.version.clone(),
+                json_path,
+                artifact,
+            },
+        );
+    }
+
+    // Save manifest atomically
     let manifest_path = config.output.join("manifest.json");
     manifest.save(&manifest_path)?;
 
     info!(
-        "Mirror created: {} formulas, {} total size",
+        "Mirror created: {} formulas, {} casks, {} total size",
         manifest.formulas.count,
+        manifest.casks.count,
         humansize::format_size(manifest.total_size, humansize::BINARY)
     );
 
@@ -191,12 +281,9 @@ fn resolve_with_deps(packages: &[String], db: &Database) -> Result<Vec<String>> 
 
         all_packages.insert(pkg.clone());
 
-        // Get dependencies
-        if let Ok(deps) = db.get_dependencies(&pkg) {
-            for dep in deps {
-                if !all_packages.contains(&dep.name) {
-                    to_process.push(dep.name);
-                }
+        for dep in db.get_dependencies(&pkg)? {
+            if !all_packages.contains(&dep.name) {
+                to_process.push(dep.name);
             }
         }
     }
@@ -206,111 +293,418 @@ fn resolve_with_deps(packages: &[String], db: &Database) -> Result<Vec<String>> 
     Ok(result)
 }
 
-/// Copy and filter the formula index for the mirror
-fn copy_formula_index(output: &Path) -> Result<PathBuf> {
-    // For now, create a placeholder - in full implementation this would
-    // create a filtered SQLite database with only the specified packages
-    let index_path = output.join("formulas/index.db.zst");
+/// Build a filtered SQLite index containing only `packages`.
+fn build_filtered_formula_index(
+    output: &Path,
+    source: &Database,
+    packages: &[String],
+) -> Result<PathBuf> {
+    let formulas_dir = output.join("formulas");
+    std::fs::create_dir_all(&formulas_dir)?;
 
-    // Create a minimal placeholder
-    if !index_path.exists() {
-        std::fs::write(&index_path, b"")?;
+    let build_path = formulas_dir.join(".index-build.db");
+    let dest = formulas_dir.join("index.db.zst");
+
+    remove_build_artifacts(&build_path);
+
+    {
+        let mut build_db = Database::open(&build_path)?;
+        let tx = build_db.transaction()?;
+
+        for name in packages {
+            let formula = source
+                .get_formula(name)?
+                .ok_or_else(|| Error::PackageNotFound(name.clone()))?;
+            tx.upsert_formula(&formula)?;
+
+            for dep in source.get_dependencies(name)? {
+                tx.insert_dependency(name, &dep.name, dep.dep_type)?;
+            }
+
+            for platform in source.get_platforms(name)? {
+                tx.insert_bottle(name, &platform)?;
+            }
+        }
+
+        if let Some(version) = source.version()? {
+            tx.set_meta("version", &version)?;
+        }
+        tx.set_meta("mirror_formula_count", &packages.len().to_string())?;
+
+        tx.commit()?;
     }
 
-    Ok(index_path)
+    // Database is closed here; compress the filtered index atomically.
+    let raw = std::fs::read(&build_path)?;
+    fsutil::write_zstd_atomic(&dest, &raw)?;
+    remove_build_artifacts(&build_path);
+
+    Ok(dest)
 }
 
-/// Construct bottle URL from Homebrew's CDN
-fn construct_bottle_url(name: &str, version: &str, platform: &str) -> String {
-    // Homebrew bottles are hosted on ghcr.io
-    // Format: ghcr.io/v2/homebrew/core/<name>/blobs/sha256:<hash>
-    // But we need the actual URL, so we'll use the formulae.brew.sh API pattern
-    format!(
-        "https://ghcr.io/v2/homebrew/core/{}/blobs/sha256:placeholder-{}-{}",
-        name, version, platform
-    )
+/// Build a filtered SQLite cask index containing only `tokens`.
+fn build_filtered_cask_index(output: &Path, source: &Database, tokens: &[String]) -> Result<PathBuf> {
+    let casks_dir = output.join("casks");
+    std::fs::create_dir_all(&casks_dir)?;
+
+    let build_path = casks_dir.join(".index-build.db");
+    let dest = casks_dir.join("index.db.zst");
+
+    remove_build_artifacts(&build_path);
+
+    {
+        let mut build_db = Database::open(&build_path)?;
+        let tx = build_db.transaction()?;
+
+        for token in tokens {
+            let cask = source
+                .get_cask(token)?
+                .ok_or_else(|| Error::PackageNotFound(token.clone()))?;
+            tx.upsert_cask(&cask)?;
+        }
+
+        tx.set_meta("mirror_cask_count", &tokens.len().to_string())?;
+        tx.commit()?;
+    }
+
+    let raw = std::fs::read(&build_path)?;
+    fsutil::write_zstd_atomic(&dest, &raw)?;
+    remove_build_artifacts(&build_path);
+
+    Ok(dest)
 }
 
-/// Download a bottle to the specified path
-async fn download_bottle(url: &str, dest: &Path) -> Result<u64> {
-    debug!("Downloading bottle from {}", url);
+/// Remove a build database and its WAL/SHM sidecars.
+fn remove_build_artifacts(build_path: &Path) {
+    let _ = std::fs::remove_file(build_path);
+    let wal = PathBuf::from(format!("{}-wal", build_path.display()));
+    let shm = PathBuf::from(format!("{}-shm", build_path.display()));
+    let _ = std::fs::remove_file(wal);
+    let _ = std::fs::remove_file(shm);
+}
 
-    let client = reqwest::Client::new();
+/// Download a cask artifact (DMG/PKG/ZIP) referenced by the cask document.
+async fn download_cask_artifact(
+    client: &reqwest::Client,
+    output: &Path,
+    cask: &Cask,
+) -> Result<Option<ArtifactInfo>> {
+    let Some(url) = cask.download_url() else {
+        return Ok(None);
+    };
+
+    let basename = url
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("artifact");
+
+    let filename = format!("{}-{}", cask.token.replace('/', "-"), basename);
+    let rel_path = format!("casks/artifacts/{}", filename);
+    let dest = fsutil::safe_join(output, &rel_path)?;
+
+    let expected = cask.sha256.as_str();
+    let size = match expected {
+        Some(sha) => download_and_verify(client, url, sha, &dest).await?,
+        None => download_to(client, url, &dest).await?,
+    };
+
+    let sha256 = fsutil::sha256_file(&dest)?;
+    Ok(Some(ArtifactInfo {
+        path: rel_path,
+        sha256,
+        size,
+    }))
+}
+
+/// Download a file to `dest` and verify its SHA256.
+async fn download_and_verify(
+    client: &reqwest::Client,
+    url: &str,
+    expected_sha256: &str,
+    dest: &Path,
+) -> Result<u64> {
+    let size = download_to(client, url, dest).await?;
+    let actual = fsutil::sha256_file(dest)?;
+    if actual != expected_sha256 {
+        return Err(Error::ChecksumMismatch(
+            url.to_string(),
+            expected_sha256.to_string(),
+            actual,
+        ));
+    }
+    Ok(size)
+}
+
+/// Download a file to `dest`.
+async fn download_to(client: &reqwest::Client, url: &str, dest: &Path) -> Result<u64> {
+    debug!("Downloading {}", url);
+
     let response = client.get(url).send().await?;
-
     if !response.status().is_success() {
         return Err(Error::Network(response.error_for_status().unwrap_err()));
     }
 
     let bytes = response.bytes().await?;
-    std::fs::write(dest, &bytes)?;
+    fsutil::write_atomic(dest, &bytes)?;
 
     Ok(bytes.len() as u64)
 }
 
-/// Calculate SHA256 hash of a file
-fn sha256_file(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    Ok(hex::encode(hasher.finalize()))
+/// Get first character of a string (for directory sharding).
+///
+/// Matches the stout-index layout, which shards on the raw first character.
+fn first_char(s: &str) -> char {
+    s.chars().next().unwrap_or('_')
 }
 
-/// Get first character of a string (for directory structure)
-fn first_char(s: &str) -> char {
-    s.chars().next().unwrap_or('_').to_ascii_lowercase()
+/// Detects and fetches source index data.
+struct SourceIndex {
+    base_url: String,
+    client: reqwest::Client,
+}
+
+impl SourceIndex {
+    fn new() -> Result<Self> {
+        let base_url = std::env::var(MIRROR_SOURCE_URL_ENV)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| stout_index::DEFAULT_INDEX_URL.to_string());
+
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("stout/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+
+        Ok(Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            client,
+        })
+    }
+
+    fn formula_url(&self, name: &str) -> String {
+        format!(
+            "{}/formulas/data/{}/{}.json.zst",
+            self.base_url,
+            first_char(name),
+            name
+        )
+    }
+
+    fn cask_url(&self, token: &str) -> String {
+        format!(
+            "{}/casks/data/{}/{}.json.zst",
+            self.base_url,
+            first_char(token),
+            token
+        )
+    }
+
+    async fn fetch_zstd_json(&self, url: &str) -> Result<Vec<u8>> {
+        debug!("Fetching {}", url);
+
+        let response = self.client.get(url).send().await?;
+        if !response.status().is_success() {
+            return Err(Error::Network(response.error_for_status().unwrap_err()));
+        }
+
+        let compressed = response.bytes().await?;
+        let mut decoder = zstd::Decoder::new(std::io::Cursor::new(compressed))?;
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    /// Fetch the upstream signed manifest and extract its signature info.
+    async fn fetch_upstream_signature(&self) -> Result<Option<UpstreamSignature>> {
+        let url = format!("{}/manifest.json", self.base_url);
+        let response = match self.client.get(&url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                debug!("Source manifest unavailable at {}: {}", url, e);
+                return Ok(None);
+            }
+        };
+
+        if !response.status().is_success() {
+            debug!("Source manifest returned {}", response.status());
+            return Ok(None);
+        }
+
+        let manifest: stout_index::Manifest = response.json().await.map_err(|e| {
+            Error::Manifest(format!("failed to parse source manifest at {url}: {e}"))
+        })?;
+
+        let Some(signature) = manifest.signature.clone() else {
+            return Ok(None);
+        };
+        let Some(index_sha256) = manifest.formula_sha256().map(str::to_string) else {
+            return Ok(None);
+        };
+
+        Ok(Some(UpstreamSignature {
+            index_sha256,
+            signature,
+            signed_at: manifest.signed_at.unwrap_or(0),
+            index_version: manifest.index_version.clone(),
+            formula_count: manifest.formula_count(),
+            cask_count: manifest.cask_count(),
+        }))
+    }
 }
 
 /// Detect the current platform
 pub fn detect_platform() -> String {
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+
     #[cfg(target_os = "macos")]
     {
-        #[cfg(target_arch = "aarch64")]
-        {
-            // Try to detect macOS version
-            if let Ok(output) = std::process::Command::new("sw_vers")
-                .arg("-productVersion")
-                .output()
-            {
-                let version = String::from_utf8_lossy(&output.stdout);
-                if version.starts_with("14") {
-                    return "arm64_sonoma".to_string();
-                } else if version.starts_with("13") {
-                    return "arm64_ventura".to_string();
-                } else if version.starts_with("12") {
-                    return "arm64_monterey".to_string();
-                }
-            }
-            "arm64_sonoma".to_string()
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            "x86_64_sonoma".to_string()
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        {
-            "x86_64_sonoma".to_string()
-        }
+        let codename = detect_macos_codename().unwrap_or(DEFAULT_MACOS_CODENAME);
+        format!("{}_{}", arch, codename)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     {
-        #[cfg(target_arch = "x86_64")]
+        format!("{}_linux", arch)
+    }
+}
+
+/// Fallback codename for an undetectable macOS version (newest known release).
+#[cfg(target_os = "macos")]
+const DEFAULT_MACOS_CODENAME: &str = "tahoe";
+
+/// Map a macOS major version to its Homebrew bottle codename.
+#[cfg(target_os = "macos")]
+fn macos_codename_for_major(major: u32) -> Option<&'static str> {
+    Some(match major {
+        27 => "golden_gate",
+        26 => "tahoe",
+        15 => "sequoia",
+        14 => "sonoma",
+        13 => "ventura",
+        12 => "monterey",
+        11 => "big_sur",
+        _ => return None,
+    })
+}
+
+/// Detect the macOS version codename from `sw_vers`.
+#[cfg(target_os = "macos")]
+fn detect_macos_codename() -> Option<&'static str> {
+    let output = std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    let major: u32 = version.trim().split('.').next()?.parse().ok()?;
+    macos_codename_for_major(major)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stout_index::{Dependency, DependencyType, FormulaInfo};
+
+    fn sample_db() -> Database {
+        let mut db = Database::open_memory().unwrap();
         {
-            "x86_64_linux".to_string()
+            let tx = db.transaction().unwrap();
+            tx.upsert_formula(&FormulaInfo {
+                name: "jq".to_string(),
+                version: "1.7".to_string(),
+                revision: 0,
+                desc: Some("JSON processor".to_string()),
+                homepage: None,
+                license: None,
+                tap: "homebrew/core".to_string(),
+                deprecated: false,
+                disabled: false,
+                has_bottle: true,
+                json_hash: None,
+            })
+            .unwrap();
+            tx.insert_dependency("jq", "oniguruma", DependencyType::Runtime)
+                .unwrap();
+            tx.insert_bottle("jq", "arm64_sonoma").unwrap();
+            tx.upsert_formula(&FormulaInfo {
+                name: "oniguruma".to_string(),
+                version: "6.9".to_string(),
+                revision: 0,
+                desc: None,
+                homepage: None,
+                license: None,
+                tap: "homebrew/core".to_string(),
+                deprecated: false,
+                disabled: false,
+                has_bottle: true,
+                json_hash: None,
+            })
+            .unwrap();
+            tx.commit().unwrap();
         }
-        #[cfg(target_arch = "aarch64")]
-        {
-            "aarch64_linux".to_string()
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            "x86_64_linux".to_string()
-        }
+        db
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        "unknown".to_string()
+    #[test]
+    fn resolves_transitive_dependencies() {
+        let db = sample_db();
+        let resolved = resolve_with_deps(&["jq".to_string()], &db).unwrap();
+        assert_eq!(resolved, vec!["jq".to_string(), "oniguruma".to_string()]);
+    }
+
+    #[test]
+    fn filtered_index_contains_only_requested_packages() {
+        let db = sample_db();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path();
+
+        let path = build_filtered_formula_index(out, &db, &["jq".to_string()]).unwrap();
+        assert!(path.exists());
+
+        let raw = zstd::decode_all(std::fs::read(&path).unwrap().as_slice()).unwrap();
+        let tmp_db = dir.path().join("verify.db");
+        std::fs::write(&tmp_db, raw).unwrap();
+        let mirror_db = Database::open_existing(&tmp_db).unwrap();
+
+        assert_eq!(mirror_db.formula_count().unwrap(), 1);
+        assert!(mirror_db.get_formula("jq").unwrap().is_some());
+        assert!(mirror_db.get_formula("oniguruma").unwrap().is_none());
+        let deps: Vec<Dependency> = mirror_db.get_dependencies("jq").unwrap();
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "oniguruma");
+        assert_eq!(
+            mirror_db.get_platforms("jq").unwrap(),
+            vec!["arm64_sonoma".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn linux_apps_are_rejected_loudly() {
+        let db = sample_db();
+        let dir = tempfile::tempdir().unwrap();
+        let config = MirrorConfig {
+            output: dir.path().to_path_buf(),
+            packages: vec!["jq".to_string()],
+            linux_apps: vec!["some-app".to_string()],
+            ..Default::default()
+        };
+        let err = create_mirror(config, &db).await.unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+    }
+
+    #[tokio::test]
+    async fn empty_selection_is_rejected() {
+        let db = sample_db();
+        let dir = tempfile::tempdir().unwrap();
+        let config = MirrorConfig {
+            output: dir.path().to_path_buf(),
+            packages: vec![],
+            casks: vec![],
+            ..Default::default()
+        };
+        assert!(create_mirror(config, &db).await.is_err());
     }
 }

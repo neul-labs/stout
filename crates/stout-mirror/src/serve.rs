@@ -36,7 +36,9 @@ impl Default for ServeConfig {
         Self {
             mirror_path: PathBuf::from("./mirror"),
             port: 8080,
-            bind: "0.0.0.0".to_string(),
+            // Loopback by default: the server has no authentication.
+            // Opt in to a wider interface explicitly (e.g. --bind 0.0.0.0).
+            bind: "127.0.0.1".to_string(),
             log_access: false,
         }
     }
@@ -45,8 +47,6 @@ impl Default for ServeConfig {
 /// Shared state for the server
 struct ServerState {
     manifest: MirrorManifest,
-    #[allow(dead_code)]
-    mirror_path: PathBuf,
 }
 
 /// Serve a mirror via HTTP
@@ -64,10 +64,7 @@ pub async fn serve_mirror(config: ServeConfig) -> Result<()> {
         manifest.formulas.count, manifest.casks.count
     );
 
-    let state = Arc::new(ServerState {
-        manifest,
-        mirror_path: config.mirror_path.clone(),
-    });
+    let state = Arc::new(ServerState { manifest });
 
     // Build router
     let app = Router::new()
@@ -85,6 +82,12 @@ pub async fn serve_mirror(config: ServeConfig) -> Result<()> {
 
     info!("Starting mirror server at http://{}", addr);
     info!("  Mirror path: {:?}", config.mirror_path);
+    if !addr.ip().is_loopback() {
+        warn!(
+            "Mirror server has no authentication and is listening on a non-loopback address ({})",
+            addr.ip()
+        );
+    }
     info!("  Press Ctrl+C to stop");
 
     // Start server

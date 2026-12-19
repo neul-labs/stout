@@ -39,6 +39,15 @@ pub enum Error {
 
     #[error("Server error: {0}")]
     Server(String),
+
+    #[error("Unsafe path in mirror data: {0}")]
+    UnsafePath(String),
+
+    #[error("Signature verification failed: {0}")]
+    SignatureInvalid(String),
+
+    #[error("Unsupported mirror feature: {0}")]
+    Unsupported(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -8,8 +8,10 @@
 mod client;
 mod create;
 mod error;
+mod fsutil;
 mod manifest;
 mod serve;
+mod verify;
 
 pub use client::{MirrorClient, MirrorClientConfig};
 pub use create::{create_mirror, detect_platform, MirrorConfig};

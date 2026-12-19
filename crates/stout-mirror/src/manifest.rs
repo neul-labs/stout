@@ -112,23 +112,35 @@ impl MirrorManifest {
         Ok(manifest)
     }
 
-    /// Save manifest to file
+    /// Save manifest to file atomically
     pub fn save(&self, path: &Path) -> crate::Result<()> {
         let content = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, content)?;
+        crate::fsutil::write_atomic(path, content.as_bytes())?;
         Ok(())
     }
 
-    /// Add a formula to the manifest
+    /// Add a formula to the manifest, incrementing the count only for new keys.
     pub fn add_formula(&mut self, name: &str, info: PackageInfo) {
-        self.formulas.count += 1;
-        self.formulas.packages.insert(name.to_string(), info);
+        if self
+            .formulas
+            .packages
+            .insert(name.to_string(), info)
+            .is_none()
+        {
+            self.formulas.count = self.formulas.packages.len();
+        }
     }
 
-    /// Add a cask to the manifest
+    /// Add a cask to the manifest, incrementing the count only for new keys.
     pub fn add_cask(&mut self, token: &str, info: CaskInfo) {
-        self.casks.count += 1;
-        self.casks.packages.insert(token.to_string(), info);
+        if self
+            .casks
+            .packages
+            .insert(token.to_string(), info)
+            .is_none()
+        {
+            self.casks.count = self.casks.packages.len();
+        }
     }
 
     /// Get a formula from the manifest
@@ -237,5 +249,57 @@ mod tests {
     fn chrono_lite_now_is_iso8601_utc() {
         let now = chrono_lite_now();
         assert!(stout_state::timestamp::is_iso8601_utc(&now), "{now}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkg(version: &str) -> PackageInfo {
+        PackageInfo {
+            version: version.to_string(),
+            revision: 0,
+            json_path: "formulas/data/j/jq.json.zst".to_string(),
+            bottles: HashMap::new(),
+        }
+    }
+
+    fn cask(version: &str) -> CaskInfo {
+        CaskInfo {
+            version: version.to_string(),
+            json_path: "casks/data/j/jq.json.zst".to_string(),
+            artifact: None,
+        }
+    }
+
+    #[test]
+    fn add_formula_does_not_inflate_count_on_overwrite() {
+        let mut m = MirrorManifest::new();
+        m.add_formula("jq", pkg("1.7"));
+        m.add_formula("jq", pkg("1.7.1"));
+        assert_eq!(m.formulas.count, 1);
+        assert_eq!(m.get_formula("jq").unwrap().version, "1.7.1");
+    }
+
+    #[test]
+    fn add_cask_does_not_inflate_count_on_overwrite() {
+        let mut m = MirrorManifest::new();
+        m.add_cask("docker", cask("1.0"));
+        m.add_cask("docker", cask("1.1"));
+        m.add_cask("iterm2", cask("3.0"));
+        assert_eq!(m.casks.count, 2);
+    }
+
+    #[test]
+    fn save_and_load_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("manifest.json");
+        let mut m = MirrorManifest::new();
+        m.add_formula("jq", pkg("1.7"));
+        m.save(&path).unwrap();
+        let loaded = MirrorManifest::load(&path).unwrap();
+        assert_eq!(loaded.formulas.count, 1);
+        assert_eq!(loaded.get_formula("jq").unwrap().version, "1.7");
     }
 }
