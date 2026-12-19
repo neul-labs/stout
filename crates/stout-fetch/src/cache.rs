@@ -130,12 +130,13 @@ impl DownloadCache {
         source: &str,
     ) -> Result<()> {
         let path = self.bottle_path(name, version, platform, revision, source)?;
+        crate::verify::invalidate_verified_hash(&path);
         if path.exists() {
             std::fs::remove_file(&path)?;
         }
         let sidecar = hash_sidecar_path(&path);
         if sidecar.exists() {
-            std::fs::remove_file(sidecar)?;
+            std::fs::remove_file(&sidecar)?;
         }
         Ok(())
     }
@@ -145,28 +146,45 @@ impl DownloadCache {
     /// Cache hits normally re-hash the whole file to catch corruption, which
     /// makes a warm cache slower than a cold one for large bottles. Recording
     /// the digest computed during the verified download lets a hit trust the
-    /// entry without reading it again. The sidecar is best-effort: if it is
-    /// missing (older cache entry) the caller falls back to hashing the file.
+    /// entry without reading it again.
+    ///
+    /// The sidecar also stores the file identity it was written for. A bottle
+    /// replaced since then (new inode/ctime, even with an equal size and
+    /// mtime) is not trusted, so a stale digest cannot mask new content. The
+    /// sidecar is best-effort: if it is missing (older cache entry) the caller
+    /// falls back to hashing the file.
     pub fn record_verified_hash(&self, path: &Path, hash: &str) -> Result<()> {
-        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(Error::InvalidInput(format!(
-                "invalid sha256 '{hash}' for cached bottle"
-            )));
-        }
+        crate::verify::record_verified_hash(path, hash)?;
+        let identity = crate::verify::file_identity_token(path);
         let sidecar = hash_sidecar_path(path);
         if let Some(parent) = sidecar.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&sidecar, format!("{}\n", hash.to_ascii_lowercase()))?;
+        let mut contents = format!("{}\n", hash.to_ascii_lowercase());
+        if let Some(identity) = identity {
+            // Without an identity the digest cannot be safely reused across
+            // runs, so leave the sidecar as a hint that always rehashes.
+            contents.push_str(&identity);
+            contents.push('\n');
+        }
+        std::fs::write(&sidecar, contents)?;
         Ok(())
     }
 
     /// Read the digest recorded for a cached bottle, if one is present and
     /// well formed.
+    ///
+    /// Returns `None` when the sidecar has no identity (written by an older
+    /// version) or the identity no longer matches the file, forcing a rehash.
     pub fn recorded_hash(&self, path: &Path) -> Option<String> {
         let text = std::fs::read_to_string(hash_sidecar_path(path)).ok()?;
-        let hash = text.lines().next()?.trim().to_ascii_lowercase();
-        (hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(hash)
+        let mut lines = text.lines();
+        let hash = lines.next()?.trim().to_ascii_lowercase();
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let identity = lines.next()?;
+        crate::verify::identity_token_matches(path, identity).then_some(hash)
     }
 
     /// List the entries in the downloads directory, skipping (and logging) any

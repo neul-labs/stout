@@ -48,6 +48,30 @@ pub fn version_string(version: &str, revision: u32) -> String {
     }
 }
 
+/// Compare two package versions, honoring Homebrew's `version_scheme`.
+///
+/// Upstream bumps the scheme when it renumbers releases, so a higher scheme is
+/// always newer regardless of the version string. Equal schemes fall back to
+/// [`compare_versions`], which ranks a revision above its base version.
+pub fn compare_package_versions(
+    scheme1: u32,
+    version1: &str,
+    revision1: u32,
+    scheme2: u32,
+    version2: &str,
+    revision2: u32,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    match scheme1.cmp(&scheme2) {
+        Ordering::Equal => compare_versions(
+            &version_string(version1, revision1),
+            &version_string(version2, revision2),
+        ),
+        other => other,
+    }
+}
+
 /// Compare two versions ignoring their Homebrew revision suffix.
 ///
 /// Homebrew encodes a rebuild as a `_N` suffix. An advisory that names the
@@ -367,6 +391,26 @@ mod tests {
         assert_eq!(version_string("1.2.3", 1), "1.2.3_1");
         assert_eq!(version_string("1.2.3_1", 1), "1.2.3_1");
         assert_eq!(version_string("1.2.3_1", 0), "1.2.3");
+    }
+
+    #[test]
+    fn higher_version_scheme_wins_regardless_of_version_string() {
+        use std::cmp::Ordering::*;
+
+        assert_eq!(
+            compare_package_versions(1, "1.0.0", 0, 0, "9.9.9", 0),
+            Greater
+        );
+        assert_eq!(compare_package_versions(0, "9.9.9", 0, 1, "1.0.0", 0), Less);
+        assert_eq!(compare_package_versions(2, "1.0.0", 0, 2, "1.0.1", 0), Less);
+        assert_eq!(
+            compare_package_versions(2, "1.0.0", 1, 2, "1.0.0", 0),
+            Greater
+        );
+        assert_eq!(
+            compare_package_versions(0, "1.0.0", 0, 0, "1.0.0", 0),
+            Equal
+        );
     }
 
     #[test]

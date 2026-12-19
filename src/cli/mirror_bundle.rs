@@ -469,6 +469,7 @@ mod tests {
                 name: formula.to_string(),
                 version: version.to_string(),
                 revision: 0,
+                version_scheme: 0,
                 desc: None,
                 homepage: None,
                 license: None,
@@ -502,6 +503,7 @@ mod tests {
             name: "jq".to_string(),
             version: "1.7".to_string(),
             revision: 0,
+            version_scheme: 0,
             desc: None,
             homepage: None,
             license: None,
@@ -533,6 +535,7 @@ mod tests {
             PackageInfo {
                 version: "1.7".to_string(),
                 revision: 0,
+                version_scheme: 0,
                 json_path: "formulas/data/j/jq.json.zst".to_string(),
                 bottles: HashMap::from([(
                     "arm64_sonoma".to_string(),
@@ -618,6 +621,7 @@ mod tests {
             name: "jq".to_string(),
             version: "9.9".to_string(),
             revision: 0,
+            version_scheme: 0,
             desc: None,
             homepage: None,
             license: None,
@@ -755,6 +759,7 @@ mod tests {
             PackageInfo {
                 version: "1.0".to_string(),
                 revision: 0,
+                version_scheme: 0,
                 json_path: "formulas/data/e/evil.json.zst".to_string(),
                 bottles: HashMap::from([(
                     "arm64_sonoma".to_string(),

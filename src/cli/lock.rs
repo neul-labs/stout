@@ -266,6 +266,7 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
                 locked_specs.push(BottleSpec {
                     name: name.clone(),
                     version: pkg.version.clone(),
+                    revision: pkg.revision,
                     platform: platform.clone(),
                     url: url.clone(),
                     sha256: sha.clone(),

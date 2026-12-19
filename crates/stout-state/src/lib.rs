@@ -63,5 +63,6 @@ pub use state_file::{Format, Missing, Privacy, StateData, StateFile};
 pub use tap::{Tap, TapManager};
 pub use time::{now_rfc3339, now_timestamp, now_unix_secs, rfc3339_from_unix};
 pub use version::{
-    bare_version, compare_bare_versions, compare_versions, split_version_revision, version_string,
+    bare_version, compare_bare_versions, compare_package_versions, compare_versions,
+    split_version_revision, version_string,
 };

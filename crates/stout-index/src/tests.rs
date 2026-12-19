@@ -14,6 +14,7 @@ fn formula(name: &str, desc: Option<&str>) -> FormulaInfo {
         name: name.to_string(),
         version: "1.0.0".to_string(),
         revision: 0,
+        version_scheme: 0,
         desc: desc.map(|d| d.to_string()),
         homepage: None,
         license: None,
@@ -48,6 +49,7 @@ fn test_database_formula_operations() {
             name: "wget".to_string(),
             version: "1.24.5".to_string(),
             revision: 0,
+            version_scheme: 2,
             desc: Some("Internet file retriever".to_string()),
             homepage: Some("https://www.gnu.org/software/wget/".to_string()),
             license: Some("GPL-3.0-or-later".to_string()),
@@ -73,6 +75,7 @@ fn test_database_formula_operations() {
     let formula = db.get_formula("wget").unwrap().unwrap();
     assert_eq!(formula.name, "wget");
     assert_eq!(formula.version, "1.24.5");
+    assert_eq!(formula.version_scheme, 2);
     assert_eq!(formula.desc, Some("Internet file retriever".to_string()));
 
     // Verify version is set
@@ -115,6 +118,7 @@ fn test_database_search() {
                 name: name.to_string(),
                 version: "1.0.0".to_string(),
                 revision: 0,
+                version_scheme: 0,
                 desc: Some(desc.to_string()),
                 homepage: None,
                 license: None,
@@ -158,6 +162,7 @@ fn test_database_find_similar() {
                 name: name.to_string(),
                 version: "1.0.0".to_string(),
                 revision: 0,
+                version_scheme: 0,
                 desc: None,
                 homepage: None,
                 license: None,
@@ -196,6 +201,7 @@ fn test_database_list_formulas() {
                 name: name.to_string(),
                 version: "1.0.0".to_string(),
                 revision: 0,
+                version_scheme: 0,
                 desc: None,
                 homepage: None,
                 license: None,
@@ -239,6 +245,7 @@ fn test_query_interface() {
             name: "wget".to_string(),
             version: "1.24.5".to_string(),
             revision: 0,
+            version_scheme: 2,
             desc: Some("Internet file retriever".to_string()),
             homepage: None,
             license: None,
@@ -273,6 +280,7 @@ fn test_formula_info_serialization() {
         name: "wget".to_string(),
         version: "1.24.5".to_string(),
         revision: 1,
+        version_scheme: 3,
         desc: Some("Test description".to_string()),
         homepage: Some("https://example.com".to_string()),
         license: Some("MIT".to_string()),
@@ -289,6 +297,7 @@ fn test_formula_info_serialization() {
     assert_eq!(parsed.name, info.name);
     assert_eq!(parsed.version, info.version);
     assert_eq!(parsed.revision, info.revision);
+    assert_eq!(parsed.version_scheme, 3);
 }
 
 #[test]
@@ -305,6 +314,7 @@ fn test_get_dependents() {
                 name: name.to_string(),
                 version: "1.0.0".to_string(),
                 revision: 0,
+                version_scheme: 0,
                 desc: None,
                 homepage: None,
                 license: None,
@@ -725,4 +735,40 @@ end
     let stanza = &artifact.stanza.as_ref().unwrap()[0];
     assert_eq!(stanza["delete"], "/Library/Café/Ünïcode.app");
     assert_eq!(stanza["quit"], "com.example.accents");
+}
+
+#[test]
+fn opening_an_old_index_adds_version_scheme() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("old.db");
+
+    // Simulate an index published before `version_scheme` existed.
+    let old_schema =
+        crate::schema::CREATE_SCHEMA.replace("    version_scheme INTEGER DEFAULT 0,\n", "");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(&old_schema).unwrap();
+    drop(conn);
+
+    let mut db = Database::open(&db_path).unwrap();
+    {
+        let tx = db.transaction().unwrap();
+        tx.upsert_formula(&FormulaInfo {
+            name: "wget".to_string(),
+            version: "1.24.5".to_string(),
+            revision: 0,
+            version_scheme: 4,
+            desc: None,
+            homepage: None,
+            license: None,
+            tap: "homebrew/core".to_string(),
+            deprecated: false,
+            disabled: false,
+            has_bottle: true,
+            json_hash: None,
+        })
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    assert_eq!(db.get_formula("wget").unwrap().unwrap().version_scheme, 4);
 }

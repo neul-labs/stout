@@ -39,6 +39,82 @@ pub(crate) enum CaskBatchEvent<'a> {
     },
 }
 
+/// Shared printer for cask batch events plus the counters callers need.
+///
+/// Install and upgrade both consume [`CaskBatchEvent`]s. Keeping the output
+/// (and the timeout/failure messages) here prevents the two commands from
+/// drifting apart while each still applies its own bookkeeping.
+pub(crate) struct CaskBatchReporter<'a> {
+    /// `(old, new)` versions for upgrade-style success output.
+    versions: Option<&'a HashMap<String, (String, String)>>,
+    /// Number of casks installed successfully.
+    pub installed: usize,
+    /// Failed casks with the error that will be reported.
+    pub errors: Vec<(String, anyhow::Error)>,
+}
+
+impl<'a> CaskBatchReporter<'a> {
+    pub fn new(versions: Option<&'a HashMap<String, (String, String)>>) -> Self {
+        Self {
+            versions,
+            installed: 0,
+            errors: Vec::new(),
+        }
+    }
+
+    pub fn handle(&mut self, event: CaskBatchEvent<'_>) {
+        match event {
+            CaskBatchEvent::Started {
+                token,
+                artifact_type,
+            } => {
+                crate::outln!(
+                    "  {} {} {}",
+                    style("→").cyan(),
+                    style(token).yellow(),
+                    style(format!("({})", artifact_type.extension())).dim(),
+                );
+            }
+            CaskBatchEvent::Finished { token, outcome } => match outcome {
+                CaskInstallOutcome::Installed(_) => {
+                    self.installed += 1;
+                    match self.versions.and_then(|versions| versions.get(token)) {
+                        Some((old_version, new_version)) => crate::outln!(
+                            "  {} {} {} → {}",
+                            style("✓").green(),
+                            token,
+                            style(old_version).dim(),
+                            style(new_version).cyan()
+                        ),
+                        None => crate::outln!("  {} {}", style("✓").green(), token),
+                    }
+                }
+                CaskInstallOutcome::TimedOut => {
+                    let err =
+                        anyhow::anyhow!("install timed out after {}s", CASK_INSTALL_TIMEOUT_SECS);
+                    crate::outln!(
+                        "  {} {} - {}",
+                        style("✗").red(),
+                        style(token).yellow(),
+                        style(&err).dim()
+                    );
+                    self.errors.push((token.to_string(), err));
+                }
+                CaskInstallOutcome::Failed(e) => {
+                    let err = anyhow::anyhow!("install failed: {e}");
+                    crate::outln!(
+                        "  {} {} - {}",
+                        style("✗").red(),
+                        style(token).yellow(),
+                        style(&err).dim()
+                    );
+                    self.errors.push((token.to_string(), err));
+                }
+            },
+        }
+    }
+}
+
 /// Rolls back kegs built during a source/HEAD install if a later step fails.
 ///
 /// Each recorded keg is unlinked and removed from the Cellar on drop unless
@@ -548,6 +624,7 @@ async fn install_tap_formulas(
             let bottle_spec = BottleSpec {
                 name: safe_formula_name.clone(),
                 version: formula.version.clone(),
+                revision: formula.revision,
                 platform: platform.clone(),
                 url: stable_url.url.clone(),
                 sha256,
@@ -615,6 +692,7 @@ async fn install_tap_formulas(
                         true,
                         formula.runtime_deps().to_vec(),
                     );
+                    state.set_version_scheme(formula_name, formula.version_scheme);
                 })
                 .await?;
 
@@ -863,6 +941,7 @@ async fn install_formulas(
                     name: f.name.clone(),
                     version: f.version.clone(),
                     revision: f.revision,
+                    version_scheme: f.version_scheme,
                     desc: f.desc.clone(),
                     homepage: f.homepage.clone(),
                     license: f.license.clone(),
@@ -892,6 +971,7 @@ async fn install_formulas(
                     name: f.name.clone(),
                     version: f.version.clone(),
                     revision: f.revision,
+                    version_scheme: f.version_scheme,
                     desc: f.desc.clone(),
                     homepage: f.homepage.clone(),
                     license: f.license.clone(),
@@ -1083,21 +1163,12 @@ async fn install_formulas(
                 formula.version
             );
 
-            super::mirror_bundle::refresh_index(config, paths)
-                .await
-                .context("Auto-update failed. Try running 'stout update' manually.")?;
-
-            // Re-open the database with the fresh index
-            let fresh_db =
-                Database::open(paths.index_db()).context("Failed to re-open index after update")?;
-
-            // Re-fetch the formula — the cached JSON may also be stale. Use
-            // the hash from the freshly re-opened signed index so a hostile
+            // Refresh, reopen, and re-fetch — the cached JSON may also be
+            // stale. Use the hash from the freshly signed index so a hostile
             // mirror cannot substitute `bottle.url`/`bottle.sha256`.
-            let fresh_formula =
-                super::pipeline::fetch_indexed_formula(&fresh_db, &sync, &step.name)
-                    .await
-                    .context(format!("Failed to re-fetch formula {}", step.name))?;
+            let (fresh_db, fresh_formula) =
+                super::pipeline::refresh_and_refetch_formula(&step.name, config, paths, &sync)
+                    .await?;
 
             if version_string(&fresh_formula.version, fresh_formula.revision)
                 != fresh_db
@@ -1257,6 +1328,7 @@ async fn install_formulas(
                     !step.is_dependency,
                     formula.runtime_deps().to_vec(),
                 );
+                state.set_version_scheme(&step.name, formula.version_scheme);
                 if let Some(sha) = formula
                     .bottle_for_platform(&platform)
                     .map(|bottle| bottle.sha256.clone())
@@ -1270,13 +1342,12 @@ async fn install_formulas(
         .await?;
 
         for ((step, formula), result) in bottle_installs.iter().zip(install_results.iter()) {
-            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
-            super::pipeline::write_install_receipt(
+            super::pipeline::record_install(
+                db,
                 &result.install_path,
                 formula,
                 !step.is_dependency,
                 false,
-                runtime_deps,
             )?;
             if result.overwritten_files.is_empty() {
                 crate::outln!(
@@ -1338,14 +1409,7 @@ async fn install_formulas(
         // Write receipts before persisting state: a failure here rolls the
         // whole phase back instead of leaving untracked kegs behind.
         for (step, formula, install_path) in &source_results {
-            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
-            super::pipeline::write_install_receipt(
-                install_path,
-                formula,
-                !step.is_dependency,
-                true,
-                runtime_deps,
-            )?;
+            super::pipeline::record_install(db, install_path, formula, !step.is_dependency, true)?;
         }
 
         // One state update for the whole source phase; per-package updates
@@ -1359,6 +1423,7 @@ async fn install_formulas(
                     !step.is_dependency,
                     formula.runtime_deps().to_vec(),
                 );
+                state.set_version_scheme(&step.name, formula.version_scheme);
             }
         })
         .await?;
@@ -1399,14 +1464,7 @@ async fn install_formulas(
 
         // Write receipts before persisting state so a failure rolls back.
         for (step, formula, install_path, _, _) in &head_results {
-            let runtime_deps = super::pipeline::runtime_dependencies(db, formula);
-            super::pipeline::write_install_receipt(
-                install_path,
-                formula,
-                !step.is_dependency,
-                true,
-                runtime_deps,
-            )?;
+            super::pipeline::record_install(db, install_path, formula, !step.is_dependency, true)?;
         }
 
         // One state update for the whole HEAD phase.
@@ -1582,55 +1640,10 @@ async fn install_casks(
     // owns the cask state file: it serialises writers with a `StateLock`,
     // writes atomically, and records the full artifact list so that uninstall
     // and `--zap` can later remove everything that was installed.
-    let outcomes = install_casks_concurrently(ready, paths, concurrency, |event| match event {
-        CaskBatchEvent::Started {
-            token,
-            artifact_type,
-        } => {
-            crate::outln!(
-                "  {} {} {}",
-                style("→").cyan(),
-                style(token).yellow(),
-                style(format!("({})", artifact_type.extension())).dim(),
-            );
-        }
-        CaskBatchEvent::Finished { token, outcome } => match outcome {
-            CaskInstallOutcome::Installed(_) => {
-                crate::outln!("  {} {}", style("✓").green(), token);
-            }
-            CaskInstallOutcome::TimedOut => crate::outln!(
-                "  {} {} - {}",
-                style("✗").red(),
-                style(token).yellow(),
-                style(format!(
-                    "install timed out after {}s",
-                    CASK_INSTALL_TIMEOUT_SECS
-                ))
-                .dim()
-            ),
-            CaskInstallOutcome::Failed(e) => crate::outln!(
-                "  {} {} - {}",
-                style("✗").red(),
-                style(token).yellow(),
-                style(&e).dim()
-            ),
-        },
-    })
-    .await;
-
-    let mut installed_count = 0usize;
-    for (token, outcome) in outcomes {
-        match outcome {
-            CaskInstallOutcome::Installed(_) => installed_count += 1,
-            CaskInstallOutcome::TimedOut => errors.push((
-                token,
-                anyhow::anyhow!("install timed out after {}s", CASK_INSTALL_TIMEOUT_SECS),
-            )),
-            CaskInstallOutcome::Failed(e) => {
-                errors.push((token, anyhow::Error::new(e).context("install failed")))
-            }
-        }
-    }
+    let mut reporter = CaskBatchReporter::new(None);
+    install_casks_concurrently(ready, paths, concurrency, |event| reporter.handle(event)).await;
+    let installed_count = reporter.installed;
+    errors.extend(reporter.errors);
 
     if !errors.is_empty() {
         let count = errors.len();

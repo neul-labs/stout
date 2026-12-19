@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS formulas (
     name TEXT PRIMARY KEY,
     version TEXT NOT NULL,
     revision INTEGER DEFAULT 0,
+    version_scheme INTEGER DEFAULT 0,
     desc TEXT,
     homepage TEXT,
     license TEXT,

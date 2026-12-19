@@ -39,10 +39,10 @@ parallel_installs = 4
 
 [security]
 # Require a valid Ed25519 signature on index updates
-require_signature = false
+require_signature = true
 
-# Accept unsigned indexes (development escape hatch)
-allow_unsigned = true
+# Accept unsigned indexes (development escape hatch; also permits non-HTTPS)
+allow_unsigned = false
 
 # Reject signatures older than this, in seconds
 max_signature_age = 604800
@@ -121,24 +121,26 @@ parallel_installs = 4
 
 ```toml
 [security]
-require_signature = false
-allow_unsigned = true
+require_signature = true
+allow_unsigned = false
 max_signature_age = 604800
 additional_trusted_keys = []
 ```
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `require_signature` | Require an Ed25519 signature on the index | `false` |
-| `allow_unsigned` | Accept indexes with no signature | `true` |
+| `require_signature` | Require an Ed25519 signature on the index | `true` |
+| `allow_unsigned` | Accept indexes with no signature | `false` |
 | `max_signature_age` | Reject signatures older than this (seconds) | `604800` (7 days) |
 | `additional_trusted_keys` | Extra trusted public keys (hex) | none |
 
-!!! warning "The shipped defaults are permissive"
-    Until the upstream index publishes signed manifests, `require_signature` is
-    `false` and `allow_unsigned` is `true`. For production or enterprise use,
-    set both to `require_signature = true` and `allow_unsigned = false`.
-    `require_signature` always wins: it is never bypassed by `allow_unsigned`.
+!!! warning "Signatures are required by default"
+    The shipped defaults are `require_signature = true` and
+    `allow_unsigned = false`, in every build profile. If your index does not
+    publish signed manifests, opt in explicitly with `allow_unsigned = true` or
+    `STOUT_ALLOW_UNSIGNED=1`; Stout warns on every run while unsigned mode is
+    active. `require_signature` always wins: it is never bypassed by
+    `allow_unsigned`.
 
 **Additional Trusted Keys:**
 

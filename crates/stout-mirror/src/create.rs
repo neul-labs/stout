@@ -193,6 +193,7 @@ async fn create_mirror_staged(
         let mut pkg_info = PackageInfo {
             version: formula_info.version.clone(),
             revision: formula_info.revision,
+            version_scheme: formula_info.version_scheme,
             json_path,
             bottles: HashMap::new(),
         };
@@ -830,6 +831,7 @@ mod tests {
                 name: "jq".to_string(),
                 version: "1.7".to_string(),
                 revision: 0,
+                version_scheme: 0,
                 desc: Some("JSON processor".to_string()),
                 homepage: None,
                 license: None,
@@ -847,6 +849,7 @@ mod tests {
                 name: "oniguruma".to_string(),
                 version: "6.9".to_string(),
                 revision: 0,
+                version_scheme: 0,
                 desc: None,
                 homepage: None,
                 license: None,

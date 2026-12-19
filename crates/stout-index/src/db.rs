@@ -79,6 +79,24 @@ impl Database {
     /// Initialize the database schema
     fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_SCHEMA)?;
+        self.ensure_formula_columns()?;
+        Ok(())
+    }
+
+    /// Add columns introduced after an index database was first published.
+    /// `CREATE TABLE IF NOT EXISTS` leaves existing tables untouched, so an
+    /// older local index would otherwise miss them.
+    fn ensure_formula_columns(&self) -> Result<()> {
+        let has_version_scheme: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('formulas') WHERE name = 'version_scheme')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_version_scheme {
+            self.conn.execute_batch(
+                "ALTER TABLE formulas ADD COLUMN version_scheme INTEGER DEFAULT 0;",
+            )?;
+        }
         Ok(())
     }
 
@@ -142,7 +160,7 @@ impl Database {
             .conn
             .query_row(
                 r#"
-                SELECT name, version, revision, desc, homepage, license, tap,
+                SELECT name, version, revision, version_scheme, desc, homepage, license, tap,
                        deprecated, disabled, has_bottle, json_hash
                 FROM formulas
                 WHERE name = ?
@@ -153,14 +171,15 @@ impl Database {
                         name: row.get(0)?,
                         version: row.get(1)?,
                         revision: row.get(2)?,
-                        desc: row.get(3)?,
-                        homepage: row.get(4)?,
-                        license: row.get(5)?,
-                        tap: row.get(6)?,
-                        deprecated: row.get(7)?,
-                        disabled: row.get(8)?,
-                        has_bottle: row.get(9)?,
-                        json_hash: row.get(10)?,
+                        version_scheme: row.get(3)?,
+                        desc: row.get(4)?,
+                        homepage: row.get(5)?,
+                        license: row.get(6)?,
+                        tap: row.get(7)?,
+                        deprecated: row.get(8)?,
+                        disabled: row.get(9)?,
+                        has_bottle: row.get(10)?,
+                        json_hash: row.get(11)?,
                     })
                 },
             )
@@ -183,7 +202,7 @@ impl Database {
     pub(crate) fn search_fts(&self, fts_query: &str, limit: usize) -> Result<Vec<FormulaInfo>> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT f.name, f.version, f.revision, f.desc, f.homepage, f.license, f.tap,
+            SELECT f.name, f.version, f.revision, f.version_scheme, f.desc, f.homepage, f.license, f.tap,
                    f.deprecated, f.disabled, f.has_bottle, f.json_hash
             FROM formulas f
             JOIN formulas_fts fts ON f.rowid = fts.rowid
@@ -199,14 +218,15 @@ impl Database {
                     name: row.get(0)?,
                     version: row.get(1)?,
                     revision: row.get(2)?,
-                    desc: row.get(3)?,
-                    homepage: row.get(4)?,
-                    license: row.get(5)?,
-                    tap: row.get(6)?,
-                    deprecated: row.get(7)?,
-                    disabled: row.get(8)?,
-                    has_bottle: row.get(9)?,
-                    json_hash: row.get(10)?,
+                    version_scheme: row.get(3)?,
+                    desc: row.get(4)?,
+                    homepage: row.get(5)?,
+                    license: row.get(6)?,
+                    tap: row.get(7)?,
+                    deprecated: row.get(8)?,
+                    disabled: row.get(9)?,
+                    has_bottle: row.get(10)?,
+                    json_hash: row.get(11)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -218,7 +238,7 @@ impl Database {
     pub fn list_formulas(&self, offset: usize, limit: usize) -> Result<Vec<FormulaInfo>> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT name, version, revision, desc, homepage, license, tap,
+            SELECT name, version, revision, version_scheme, desc, homepage, license, tap,
                    deprecated, disabled, has_bottle, json_hash
             FROM formulas
             ORDER BY name
@@ -232,14 +252,15 @@ impl Database {
                     name: row.get(0)?,
                     version: row.get(1)?,
                     revision: row.get(2)?,
-                    desc: row.get(3)?,
-                    homepage: row.get(4)?,
-                    license: row.get(5)?,
-                    tap: row.get(6)?,
-                    deprecated: row.get(7)?,
-                    disabled: row.get(8)?,
-                    has_bottle: row.get(9)?,
-                    json_hash: row.get(10)?,
+                    version_scheme: row.get(3)?,
+                    desc: row.get(4)?,
+                    homepage: row.get(5)?,
+                    license: row.get(6)?,
+                    tap: row.get(7)?,
+                    deprecated: row.get(8)?,
+                    disabled: row.get(9)?,
+                    has_bottle: row.get(10)?,
+                    json_hash: row.get(11)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -748,11 +769,12 @@ impl<'a> Transaction<'a> {
         self.tx.execute(
             r#"
             INSERT INTO formulas
-            (name, version, revision, desc, homepage, license, tap, deprecated, disabled, has_bottle, json_hash)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (name, version, revision, version_scheme, desc, homepage, license, tap, deprecated, disabled, has_bottle, json_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(name) DO UPDATE SET
                 version = excluded.version,
                 revision = excluded.revision,
+                version_scheme = excluded.version_scheme,
                 desc = excluded.desc,
                 homepage = excluded.homepage,
                 license = excluded.license,
@@ -766,6 +788,7 @@ impl<'a> Transaction<'a> {
                 formula.name,
                 formula.version,
                 formula.revision,
+                formula.version_scheme,
                 formula.desc,
                 formula.homepage,
                 formula.license,

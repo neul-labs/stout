@@ -379,7 +379,7 @@ impl Manifest {
 /// Security policy for index synchronization
 #[derive(Debug, Clone)]
 pub struct SecurityPolicy {
-    /// Require valid signatures (default: true in release, false in debug)
+    /// Require valid signatures (default: true)
     pub require_signature: bool,
     /// Maximum age of signature in seconds (default: 7 days)
     pub max_signature_age: u64,
@@ -391,15 +391,16 @@ pub struct SecurityPolicy {
 
 impl Default for SecurityPolicy {
     fn default() -> Self {
-        // Strict by default in release builds; permissive in debug builds to
-        // keep local development/testing against unsigned mirrors working.
-        // This matches documentation/docs/security.md.
-        let strict = !cfg!(debug_assertions);
+        // Always strict, including debug builds. Verification must not depend
+        // on the build profile: a debug binary is still shipped in some
+        // environments and must not silently trust unsigned metadata.
+        // Development against an unsigned mirror is an explicit opt-in via
+        // `SecurityPolicy::permissive()` or `STOUT_ALLOW_UNSIGNED=1`.
         Self {
-            require_signature: strict,
+            require_signature: true,
             max_signature_age: 7 * 24 * 60 * 60, // 7 days
             additional_keys: vec![],
-            allow_unsigned: !strict,
+            allow_unsigned: false,
         }
     }
 }
@@ -448,6 +449,18 @@ impl IndexSync {
         security_policy: SecurityPolicy,
     ) -> Result<Self> {
         let base_url = base_url.unwrap_or(DEFAULT_INDEX_URL);
+
+        // Loud, every-run warning when the development escape hatch is active:
+        // in this mode index metadata (including bottle URLs and checksums)
+        // is not authenticated.
+        if security_policy.allow_unsigned {
+            warn!(
+                "UNSIGNED INDEX MODE: manifest signatures are not enforced; \
+                 metadata from {} is unauthenticated. Unset STOUT_ALLOW_UNSIGNED \
+                 and allow_unsigned to restore verification.",
+                stout_util::redact_url(base_url)
+            );
+        }
 
         // Security: Validate URL
         Self::validate_base_url(base_url, &security_policy)?;
@@ -1482,15 +1495,10 @@ mod tests {
     }
 
     #[test]
-    fn default_policy_matches_build_profile() {
+    fn default_policy_requires_signatures_in_every_build() {
         let policy = SecurityPolicy::default();
-        if cfg!(debug_assertions) {
-            assert!(!policy.require_signature);
-            assert!(policy.allow_unsigned);
-        } else {
-            assert!(policy.require_signature);
-            assert!(!policy.allow_unsigned);
-        }
+        assert!(policy.require_signature);
+        assert!(!policy.allow_unsigned);
     }
 
     #[test]
