@@ -114,18 +114,21 @@ async fn run() -> Result<()> {
     output::init(cli.quiet, cli.verbose);
 
     // Verbosity also controls tracing: `--verbose` shows debug-level detail
-    // and `--quiet` hides informational logs. `RUST_LOG` still overrides.
+    // and `--quiet` leaves only errors. `RUST_LOG` still overrides.
     let default_level = if cli.verbose {
         "stout=debug"
     } else if cli.quiet {
-        "stout=warn"
+        "stout=error"
     } else {
         "stout=info"
     };
+    // Logs go to stderr: stdout is reserved for command output, including the
+    // JSON documents written there when --json is used.
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::from_default_env().add_directive(default_level.parse().unwrap()),
         )
+        .with_writer(std::io::stderr)
         .without_time()
         .init();
 

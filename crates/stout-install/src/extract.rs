@@ -489,10 +489,12 @@ pub fn relocate_bottle(install_path: impl AsRef<Path>, prefix: impl AsRef<Path>)
     let files = walkdir(install_path)?;
     let relocated_count = AtomicUsize::new(0);
 
-    // Clean up orphaned .stout-reloc temp files from interrupted runs
+    // Clean up orphaned relocation temp files from interrupted runs. Keep the
+    // old suffix check too: earlier releases never produced it, but a stale
+    // file from a future/manual tool should still be swept up.
     for path in &files {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name.ends_with(".stout-reloc") {
+            if name.starts_with(RELOC_TEMP_PREFIX) || name.ends_with(".stout-reloc") {
                 let _ = fs::remove_file(path);
             }
         }
@@ -973,6 +975,10 @@ enum MachLoadCommand {
     Rpath(String),
 }
 
+/// Prefix for relocation temp files, so an interrupted run's leftovers can be
+/// identified and removed by the next [`relocate_bottle`] call.
+const RELOC_TEMP_PREFIX: &str = ".stout-reloc-";
+
 /// Write data to a file atomically: write to a temp file, then rename.
 /// Preserves the original file's permissions.
 fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
@@ -981,8 +987,12 @@ fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
     // Unique temp file in the same directory avoids collisions between files
     // that share a stem (e.g. foo.txt / foo.md) and between parallel workers.
     let mut tmp = match parent {
-        Some(dir) => tempfile::NamedTempFile::new_in(dir),
-        None => tempfile::NamedTempFile::new(),
+        Some(dir) => tempfile::Builder::new()
+            .prefix(RELOC_TEMP_PREFIX)
+            .tempfile_in(dir),
+        None => tempfile::Builder::new()
+            .prefix(RELOC_TEMP_PREFIX)
+            .tempfile(),
     }
     .map_err(Error::Io)?;
 
@@ -1369,11 +1379,12 @@ pub fn scan_cellar_unrelocated(
         .collect()
 }
 
-/// Create directory and all parents, removing any conflicting files in the path
+/// Create a directory and all parents, optionally replacing conflicting files.
 ///
-/// Unlike std::fs::create_dir_all, this will remove files that exist where
-/// directories need to be created.
-pub(crate) fn create_dir_all_force(path: &Path) -> std::io::Result<()> {
+/// Unlike `std::fs::create_dir_all`, this reports existing regular files in the
+/// path. With `overwrite` they are removed; otherwise the call fails rather
+/// than silently destroying a file the user put there.
+pub(crate) fn create_dir_all_force(path: &Path, overwrite: bool) -> std::io::Result<()> {
     fn symlinked(path: &Path) -> std::io::Error {
         std::io::Error::other(format!(
             "refusing to create directory through symlink: {}",
@@ -1393,17 +1404,26 @@ pub(crate) fn create_dir_all_force(path: &Path) -> std::io::Result<()> {
     }
 
     // Collect all ancestors that need to be created, stopping at the first
-    // existing real directory. Any symlinked component encountered on the way
-    // is rejected (unless it is above the first already-existing real dir, so
-    // system symlinks such as `/var` are not falsely flagged).
+    // existing directory. Symlinked ancestors above that point are part of the
+    // existing filesystem layout (for example `/var` -> `/private/var` on
+    // macOS) and are traversed just like `std::fs::create_dir_all` would: they
+    // are not being created, so there is nothing for this function to protect.
+    // A link that does not resolve to a directory is one we would be creating
+    // through, so that is still refused.
     let mut to_create: Vec<&Path> = Vec::new();
     let mut current = path;
 
     loop {
+        let is_leaf = current == path;
         match current.symlink_metadata() {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(symlinked(current));
+                    // The path being created (or a link that does not point at
+                    // a directory) must never be traversed.
+                    if is_leaf || !current.is_dir() {
+                        return Err(symlinked(current));
+                    }
+                    break;
                 }
                 if meta.is_dir() {
                     break;
@@ -1429,6 +1449,15 @@ pub(crate) fn create_dir_all_force(path: &Path) -> std::io::Result<()> {
                 return Err(symlinked(dir_path));
             }
             if !meta.is_dir() {
+                if !overwrite {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "refusing to replace non-directory {} with a directory (use --force to overwrite)",
+                            dir_path.display()
+                        ),
+                    ));
+                }
                 debug!(
                     "Removing conflicting file at {}: need directory",
                     dir_path.display()

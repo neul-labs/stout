@@ -394,30 +394,82 @@ fn default_prefix() -> Result<PathBuf> {
         return Ok(PathBuf::from(prefix));
     }
 
-    // Then check config file
+    // Then check the persisted marker, falling back to the detected prefix.
     let paths = Paths::default();
-    let default_file = paths.stout_dir.join("default_prefix");
+    read_default_prefix(&paths.stout_dir, paths.prefix.clone())
+}
 
-    if default_file.exists() {
-        let content = std::fs::read_to_string(&default_file)?;
-        return Ok(PathBuf::from(content.trim()));
+/// Read the `<stout_dir>/default_prefix` marker.
+///
+/// An empty marker (a truncated write) must not become a prefix of `""`.
+fn read_default_prefix(stout_dir: &std::path::Path, fallback: PathBuf) -> Result<PathBuf> {
+    let default_file = stout_dir.join("default_prefix");
+    if !default_file.exists() {
+        return Ok(fallback);
     }
 
-    // Fall back to system default
-    Ok(paths.prefix.clone())
+    let content = std::fs::read_to_string(&default_file)?;
+    let content = content.trim();
+    if content.is_empty() {
+        anyhow::bail!(
+            "{} is empty; run 'stout prefix default <path>' to reset it",
+            default_file.display()
+        );
+    }
+    Ok(PathBuf::from(content))
 }
 
 fn set_default_prefix(path: &std::path::Path) -> Result<()> {
-    let paths = Paths::default();
-    let default_file = paths.stout_dir.join("default_prefix");
+    write_default_prefix(&Paths::default().stout_dir, path)
+}
 
-    std::fs::write(default_file, path.display().to_string())?;
+/// Persist the default-prefix marker atomically under the state lock,
+/// creating the state directory on first use.
+fn write_default_prefix(stout_dir: &std::path::Path, path: &std::path::Path) -> Result<()> {
+    let default_file = stout_dir.join("default_prefix");
+    std::fs::create_dir_all(stout_dir)?;
+    let _lock = stout_state::StateLock::acquire(&default_file)?;
+    stout_state::write_atomic(&default_file, path.display().to_string())?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_write_default_prefix_creates_missing_state_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stout_dir = tmp.path().join(".stout");
+
+        write_default_prefix(&stout_dir, std::path::Path::new("/opt/example")).unwrap();
+
+        let written = std::fs::read_to_string(stout_dir.join("default_prefix")).unwrap();
+        assert_eq!(written, "/opt/example");
+        assert_eq!(
+            read_default_prefix(&stout_dir, PathBuf::from("/fallback")).unwrap(),
+            PathBuf::from("/opt/example")
+        );
+    }
+
+    #[test]
+    fn test_read_default_prefix_rejects_empty_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stout_dir = tmp.path();
+        std::fs::write(stout_dir.join("default_prefix"), "").unwrap();
+
+        let err = read_default_prefix(stout_dir, PathBuf::from("/fallback")).unwrap_err();
+        assert!(err.to_string().contains("is empty"), "{err}");
+    }
+
+    #[test]
+    fn test_read_default_prefix_falls_back_when_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_default_prefix(tmp.path(), PathBuf::from("/fallback")).unwrap(),
+            PathBuf::from("/fallback")
+        );
+    }
 
     #[test]
     fn test_prefix_timestamp_is_sortable_rfc3339() {

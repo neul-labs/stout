@@ -353,21 +353,28 @@ fn extract_quoted_string(s: &str) -> Option<String> {
     None
 }
 
+/// Return the part of a line after its first quoted string.
+fn quoted_tail(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    let quote = s.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let rest = &s[1..];
+    let end = rest.find(quote)?;
+    Some(&rest[end + 1..])
+}
+
 /// Parse a mas entry: mas "Name", id: 123456
 fn parse_mas_entry(s: &str) -> Option<(String, u64)> {
     let name = extract_quoted_string(s)?;
 
-    // Find id: after the name
-    if let Some(id_pos) = s.find("id:") {
-        let id_str = s[id_pos + 3..].trim();
-        // Extract digits
-        let id_digits: String = id_str.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(id) = id_digits.parse() {
-            return Some((name, id));
-        }
-    }
-
-    None
+    // Only look for `id:` after the closing quote. Searching the whole line
+    // picked up an "id:" inside the display name, so `mas "id: 999 text", id:
+    // 123` resolved the wrong app.
+    let rest = quoted_tail(s)?;
+    let id_pos = rest.find("id:")?;
+    let id_str = rest[id_pos + 3..].trim();
+    // Extract digits
+    let id_digits: String = id_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+    id_digits.parse().ok().map(|id| (name, id))
 }
 
 #[cfg(test)]
@@ -390,6 +397,19 @@ mod tests {
             parse_mas_entry("\"Xcode\", id: 497799835"),
             Some(("Xcode".to_string(), 497799835))
         );
+        assert_eq!(
+            parse_mas_entry("'Xcode', id: 497799835"),
+            Some(("Xcode".to_string(), 497799835))
+        );
+    }
+
+    #[test]
+    fn test_parse_mas_entry_ignores_id_inside_name() {
+        assert_eq!(
+            parse_mas_entry("\"id: 999 text\", id: 123"),
+            Some(("id: 999 text".to_string(), 123))
+        );
+        assert_eq!(parse_mas_entry("\"id: 999 text\""), None);
     }
 
     #[test]

@@ -26,6 +26,9 @@ pub enum Error {
     #[error("Download failed: {0}")]
     DownloadFailed(String),
 
+    #[error("Download stalled: {0}")]
+    Stalled(String),
+
     #[error("File not found in cache: {0}")]
     NotInCache(String),
 

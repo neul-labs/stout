@@ -6,6 +6,7 @@ mod http;
 pub mod path;
 mod platform;
 mod tool;
+pub mod url;
 
 pub use extract::{
     extract_tar, ExtractError, ExtractHook, ExtractLimits, ExtractOptions, NoopHook,
@@ -17,6 +18,7 @@ pub use platform::{
     parse_macos_version, Arch,
 };
 pub use tool::{is_untrusted_prefix_dir, tool_command, trusted_tool_path};
+pub use url::redact_url;
 
 /// Install the process-wide rustls crypto provider exactly once.
 ///
