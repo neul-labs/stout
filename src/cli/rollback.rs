@@ -114,15 +114,15 @@ pub async fn run(args: Args) -> Result<()> {
         .await?;
 
         // Record history
-        PackageHistory::update_async(&paths, |history| {
-            history.record_downgrade(
-                &args.formula,
-                &target_bare,
-                target_rev,
-                &current_bare,
-                current_revision,
-            );
-        })
+        super::util::record_version_change(
+            &paths,
+            &args.formula,
+            &target_bare,
+            target_rev,
+            &current_bare,
+            current_revision,
+            false,
+        )
         .await?;
 
         crate::output::say(format!(

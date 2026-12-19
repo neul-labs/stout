@@ -412,8 +412,37 @@ fn create_dirs_under(base: &Path, rel: &Path) -> Result<(), ExtractError> {
     Ok(())
 }
 
+/// Reject `base/component...` when any component is a symlink.
+///
+/// Used by callers that are about to create a path (or remove beneath it) and
+/// must not follow a symlink planted in the directory hierarchy. Missing
+/// components are fine: the caller is about to create them.
+pub fn reject_symlinked_ancestor(
+    base: &Path,
+    components: &[&str],
+) -> Result<(), ExtractError> {
+    let mut current = base.to_path_buf();
+    for component in components {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ExtractError::UnsafePath(format!(
+                    "refusing to operate through symlinked path: {}",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Any other stat failure means we cannot prove the path is not a
+            // symlink. Refuse rather than proceeding through an unknown path.
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Remove a file/directory/symlink without following links.
-fn remove_existing(path: &Path) -> Result<(), ExtractError> {
+pub fn remove_existing(path: &Path) -> Result<(), ExtractError> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => fs::remove_dir_all(path)?,
         Ok(_) => fs::remove_file(path)?,

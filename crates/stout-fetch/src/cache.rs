@@ -19,6 +19,16 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Path of the sidecar recording a cached bottle's verified digest.
+fn hash_sidecar_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".sha256");
+    path.with_file_name(name)
+}
+
 /// Short, filesystem-safe tag identifying a download's source or content.
 ///
 /// Hashing the source keeps the cache key bounded and safe even when the
@@ -123,7 +133,40 @@ impl DownloadCache {
         if path.exists() {
             std::fs::remove_file(&path)?;
         }
+        let sidecar = hash_sidecar_path(&path);
+        if sidecar.exists() {
+            std::fs::remove_file(sidecar)?;
+        }
         Ok(())
+    }
+
+    /// Record the SHA-256 that was verified while streaming a bottle to disk.
+    ///
+    /// Cache hits normally re-hash the whole file to catch corruption, which
+    /// makes a warm cache slower than a cold one for large bottles. Recording
+    /// the digest computed during the verified download lets a hit trust the
+    /// entry without reading it again. The sidecar is best-effort: if it is
+    /// missing (older cache entry) the caller falls back to hashing the file.
+    pub fn record_verified_hash(&self, path: &Path, hash: &str) -> Result<()> {
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::InvalidInput(format!(
+                "invalid sha256 '{hash}' for cached bottle"
+            )));
+        }
+        let sidecar = hash_sidecar_path(path);
+        if let Some(parent) = sidecar.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&sidecar, format!("{}\n", hash.to_ascii_lowercase()))?;
+        Ok(())
+    }
+
+    /// Read the digest recorded for a cached bottle, if one is present and
+    /// well formed.
+    pub fn recorded_hash(&self, path: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(hash_sidecar_path(path)).ok()?;
+        let hash = text.lines().next()?.trim().to_ascii_lowercase();
+        (hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(hash)
     }
 
     /// List the entries in the downloads directory, skipping (and logging) any

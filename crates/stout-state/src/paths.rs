@@ -102,6 +102,19 @@ impl Paths {
         self.stout_dir.join("state").join("installed.toml")
     }
 
+    /// Target path for the prefix-wide mutation lock.
+    ///
+    /// Destructive install/uninstall work happens in the Cellar (under
+    /// `prefix`), while the per-file state locks only cover the load ->
+    /// mutate -> write of a single TOML file. Commands that change the prefix
+    /// therefore take this lock for their whole run, so two processes cannot
+    /// interleave keg extraction, linking and removal. The `.lock` file lives
+    /// in the prefix (not `stout_dir`) so users sharing a prefix with separate
+    /// state directories are still serialised.
+    pub fn operation_lock(&self) -> PathBuf {
+        self.prefix.join(".stout-operation")
+    }
+
     /// Package history file
     pub fn history_file(&self) -> PathBuf {
         self.stout_dir.join("state").join("history.json")

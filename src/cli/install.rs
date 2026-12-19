@@ -130,7 +130,7 @@ use stout_install::{link_package, scan_cellar_package, BottleInfo, ParallelInsta
 use stout_resolve::{DependencyGraph, InstallPlan, InstallStep};
 use stout_state::{version_string, Config, InstalledPackages, Paths, TapManager};
 
-use crate::cli::util::format_bytes;
+use humansize::{format_size, BINARY};
 
 #[derive(ClapArgs, Default)]
 pub struct Args {
@@ -1445,7 +1445,7 @@ async fn install_formulas(
             crate::outln!(
                 "  {} Cleaned up {} of downloaded bottles",
                 style("✓").dim(),
-                format_bytes(cleaned)
+                format_size(cleaned, BINARY)
             );
         }
     }

@@ -9,6 +9,8 @@ use console::style;
 use std::path::PathBuf;
 use stout_state::{InstalledPackages, Paths};
 
+use super::util::{keg_path, resolve_keg};
+
 #[derive(ClapArgs)]
 pub struct Args {
     #[command(subcommand)]
@@ -90,10 +92,7 @@ async fn list_services() -> Result<()> {
         let pkg = installed
             .get(name)
             .with_context(|| format!("package '{}' is in installed list but not found", name))?;
-        let install_path = paths
-            .cellar
-            .join(name)
-            .join(stout_state::version_string(&pkg.version, pkg.revision));
+        let install_path = keg_path(&paths, name, pkg);
 
         // Look for service files
         let service_files = find_service_files(&install_path);
@@ -128,16 +127,7 @@ async fn list_services() -> Result<()> {
 
 async fn start_service(name: &str) -> Result<()> {
     let paths = Paths::default();
-    let installed = InstalledPackages::load(&paths)?;
-
-    let pkg = installed
-        .get(name)
-        .ok_or_else(|| anyhow::anyhow!("Formula '{}' is not installed", name))?;
-
-    let install_path = paths
-        .cellar
-        .join(name)
-        .join(stout_state::version_string(&pkg.version, pkg.revision));
+    let (_, install_path) = resolve_keg(&paths, name)?;
     let service_files = find_service_files(&install_path);
 
     if service_files.is_empty() {
@@ -204,16 +194,7 @@ async fn start_service(name: &str) -> Result<()> {
 
 async fn stop_service(name: &str) -> Result<()> {
     let paths = Paths::default();
-    let installed = InstalledPackages::load(&paths)?;
-
-    let pkg = installed
-        .get(name)
-        .ok_or_else(|| anyhow::anyhow!("Formula '{}' is not installed", name))?;
-
-    let install_path = paths
-        .cellar
-        .join(name)
-        .join(stout_state::version_string(&pkg.version, pkg.revision));
+    let (_, install_path) = resolve_keg(&paths, name)?;
     let service_files = find_service_files(&install_path);
 
     if service_files.is_empty() {
@@ -270,16 +251,7 @@ async fn restart_service(name: &str) -> Result<()> {
 async fn run_service(name: &str) -> Result<()> {
     // Run foreground without registering
     let paths = Paths::default();
-    let installed = InstalledPackages::load(&paths)?;
-
-    let pkg = installed
-        .get(name)
-        .ok_or_else(|| anyhow::anyhow!("Formula '{}' is not installed", name))?;
-
-    let install_path = paths
-        .cellar
-        .join(name)
-        .join(stout_state::version_string(&pkg.version, pkg.revision));
+    let (_, install_path) = resolve_keg(&paths, name)?;
     let service_files = find_service_files(&install_path);
 
     if service_files.is_empty() {
@@ -333,16 +305,7 @@ async fn run_service(name: &str) -> Result<()> {
 
 async fn info_service(name: &str) -> Result<()> {
     let paths = Paths::default();
-    let installed = InstalledPackages::load(&paths)?;
-
-    let pkg = installed
-        .get(name)
-        .ok_or_else(|| anyhow::anyhow!("Formula '{}' is not installed", name))?;
-
-    let install_path = paths
-        .cellar
-        .join(name)
-        .join(stout_state::version_string(&pkg.version, pkg.revision));
+    let (pkg, install_path) = resolve_keg(&paths, name)?;
     let service_files = find_service_files(&install_path);
 
     crate::output::say(format!(

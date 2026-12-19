@@ -189,23 +189,39 @@ async fn run_verify(bottle: PathBuf) -> Result<()> {
         bottle.display()
     );
 
-    // Calculate SHA256
-    let hash = stout_util::sha256_file(&bottle)?;
+    // Hash the file while the archive is read so a (potentially large)
+    // bottle is never read twice just to compute its checksum.
+    let file = std::fs::File::open(&bottle)?;
+    let mut reader = HashingReader {
+        inner: file,
+        hasher: sha2::Sha256::new(),
+    };
+    let decoder = GzDecoder::new(&mut reader);
+    let mut archive = Archive::new(decoder);
+
+    let mut errors = 0;
+    for entry in archive.entries()? {
+        match entry {
+            // Drain the payload so the gzip CRC and every byte are consumed
+            // (and hashed) rather than only the tar headers.
+            Ok(mut entry) => {
+                if std::io::copy(&mut entry, &mut std::io::sink()).is_err() {
+                    errors += 1;
+                }
+            }
+            Err(_) => errors += 1,
+        }
+    }
+    drop(archive);
+    // Include any bytes after the gzip member in the digest.
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    use sha2::Digest;
+    let hash = hex::encode(reader.hasher.finalize());
 
     crate::outln!("  SHA256: {}", hash);
 
     // Verify archive integrity
     crate::outprint!("  Archive integrity: ");
-    let file = std::fs::File::open(&bottle)?;
-    let decoder = GzDecoder::new(file);
-    let mut archive = Archive::new(decoder);
-
-    let mut errors = 0;
-    for entry in archive.entries()? {
-        if entry.is_err() {
-            errors += 1;
-        }
-    }
 
     if errors == 0 {
         crate::outln!("{}", style("OK").green());
@@ -224,4 +240,20 @@ async fn run_verify(bottle: PathBuf) -> Result<()> {
 
 fn detect_platform() -> String {
     super::detect_platform()
+}
+
+/// A reader that feeds every byte it returns into a SHA-256 hasher, so a file
+/// can be hashed and parsed in a single pass.
+struct HashingReader<R> {
+    inner: R,
+    hasher: sha2::Sha256,
+}
+
+impl<R: std::io::Read> std::io::Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        let n = self.inner.read(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
 }

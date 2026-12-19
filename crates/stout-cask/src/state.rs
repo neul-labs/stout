@@ -62,10 +62,49 @@ pub struct InstalledCasks {
     pub casks: HashMap<String, InstalledCask>,
 }
 
+impl stout_state::StateData for InstalledCasks {
+    type Context = Paths;
+
+    fn reconcile(&mut self, paths: &Paths) {
+        self.reconcile_with_caskroom(paths);
+    }
+
+    /// Write provenance into the Caskroom before the cache file, so that if
+    /// the cache write fails the authoritative copy is still on disk and
+    /// `load` can rebuild it.
+    fn persist_extra(&self, paths: &Paths) -> stout_state::Result<()> {
+        for (token, cask) in &self.casks {
+            caskroom::register_cask_in_caskroom(&paths.prefix, token, &cask.version).map_err(
+                |e| {
+                    stout_state::Error::State(format!(
+                        "Failed to register {} in Caskroom: {}",
+                        token, e
+                    ))
+                },
+            )?;
+            let json = serde_json::to_string_pretty(cask).map_err(|e| {
+                stout_state::Error::State(format!("Failed to serialize {}: {}", token, e))
+            })?;
+            caskroom::write_install_metadata(&paths.prefix, token, &cask.version, &json).map_err(
+                |e| stout_state::Error::State(format!("Failed to write Caskroom metadata: {}", e)),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 impl InstalledCasks {
     /// Path of the cache/overlay file inside the stout state directory.
     fn state_file(paths: &Paths) -> PathBuf {
         paths.stout_dir.join("casks.json")
+    }
+
+    fn file(paths: &Paths) -> stout_state::StateFile<Self> {
+        stout_state::StateFile::new(
+            Self::state_file(paths),
+            stout_state::Format::Json,
+            stout_state::Privacy::Shared,
+        )
     }
 
     /// Load the cache/overlay file without consulting the Caskroom.
@@ -89,9 +128,9 @@ impl InstalledCasks {
     /// fallback for entries created before metadata was recorded. Entries
     /// whose Caskroom directory has disappeared are dropped.
     pub fn load(paths: &Paths) -> Result<Self> {
-        let mut casks = Self::load_file(&Self::state_file(paths))?;
-        casks.reconcile_with_caskroom(paths);
-        Ok(casks)
+        Self::file(paths)
+            .load(paths)
+            .map_err(|e| Error::State(e.to_string()))
     }
 
     fn reconcile_with_caskroom(&mut self, paths: &Paths) {
@@ -171,30 +210,9 @@ impl InstalledCasks {
     /// (or `load_locked`/`save_locked`) instead, because `load` + `save` can
     /// still lose a concurrent update.
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        let file_path = Self::state_file(paths);
-        let guard = lock(&file_path)?;
-        self.save_locked(paths, &guard)
-    }
-
-    /// Write without acquiring the lock (the caller must hold it).
-    fn save_unlocked(&self, paths: &Paths) -> Result<()> {
-        // Write the Caskroom metadata first: if the cache write then fails, the
-        // authoritative copy is still on disk and `load` can rebuild it.
-        for (token, cask) in &self.casks {
-            caskroom::register_cask_in_caskroom(&paths.prefix, token, &cask.version).map_err(
-                |e| Error::State(format!("Failed to register {} in Caskroom: {}", token, e)),
-            )?;
-            let json = serde_json::to_string_pretty(cask)
-                .map_err(|e| Error::State(format!("Failed to serialize {}: {}", token, e)))?;
-            caskroom::write_install_metadata(&paths.prefix, token, &cask.version, &json)
-                .map_err(|e| Error::State(format!("Failed to write Caskroom metadata: {}", e)))?;
-        }
-
-        let contents = serde_json::to_string_pretty(self)
-            .map_err(|e| Error::State(format!("Failed to serialize casks: {}", e)))?;
-        stout_state::write_atomic(Self::state_file(paths), contents)
-            .map_err(|e| Error::State(format!("Failed to write casks file: {}", e)))?;
-        Ok(())
+        Self::file(paths)
+            .save(self, paths)
+            .map_err(|e| Error::State(e.to_string()))
     }
 
     /// Load the cask state (including the Caskroom reconciliation `load`
@@ -204,10 +222,9 @@ impl InstalledCasks {
     /// Keep the returned [`StateLock`](stout_state::StateLock) alive for the
     /// whole read-modify-write and finish with [`save_locked`](Self::save_locked).
     pub fn load_locked(paths: &Paths) -> Result<(stout_state::StateLock, Self)> {
-        let file_path = Self::state_file(paths);
-        let guard = lock(&file_path)?;
-        let state = Self::load(paths)?;
-        Ok((guard, state))
+        Self::file(paths)
+            .load_locked(paths)
+            .map_err(|e| Error::State(e.to_string()))
     }
 
     /// Persist the cask state without re-acquiring the lock.
@@ -215,9 +232,9 @@ impl InstalledCasks {
     /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
     /// for the same paths.
     pub fn save_locked(&self, paths: &Paths, lock: &stout_state::StateLock) -> Result<()> {
-        lock.ensure_guards(Self::state_file(paths))
-            .map_err(|e| Error::State(e.to_string()))?;
-        self.save_unlocked(paths)
+        Self::file(paths)
+            .save_locked(self, lock, paths)
+            .map_err(|e| Error::State(e.to_string()))
     }
 
     /// Atomically load, mutate and save the cask state while holding the state
@@ -231,11 +248,9 @@ impl InstalledCasks {
     where
         F: FnOnce(&mut Self),
     {
-        Self::update_with(paths, |state| {
-            f(state);
-            Ok(())
-        })
-        .map(|(state, ())| state)
+        Self::file(paths)
+            .update(paths, f)
+            .map_err(|e| Error::State(e.to_string()))
     }
 
     /// Fallible variant of [`update`](Self::update): the closure may fail (and
@@ -245,22 +260,19 @@ impl InstalledCasks {
     where
         F: FnOnce(&mut Self) -> Result<T>,
     {
-        let file_path = Self::state_file(paths);
-        let guard = lock(&file_path)?;
-        let mut state = Self::load(paths)?;
-        let out = f(&mut state)?;
-        state.save_locked(paths, &guard)?;
-        Ok((state, out))
+        Self::file(paths)
+            .update_with(paths, |state| {
+                f(state).map_err(|e| stout_state::Error::State(e.to_string()))
+            })
+            .map_err(|e| Error::State(e.to_string()))
     }
 
     /// Async counterpart of [`load_locked`](Self::load_locked).
     pub async fn load_locked_async(paths: &Paths) -> Result<(stout_state::StateLock, Self)> {
-        let file_path = Self::state_file(paths);
-        let guard = stout_state::StateLock::acquire_async(&file_path)
+        Self::file(paths)
+            .load_locked_async(paths)
             .await
-            .map_err(|e| Error::State(format!("Failed to lock casks file: {}", e)))?;
-        let state = Self::load(paths)?;
-        Ok((guard, state))
+            .map_err(|e| Error::State(e.to_string()))
     }
 
     /// Async counterpart of [`update`](Self::update).
@@ -268,12 +280,10 @@ impl InstalledCasks {
     where
         F: FnOnce(&mut Self),
     {
-        Self::update_with_async(paths, |state| {
-            f(state);
-            Ok(())
-        })
-        .await
-        .map(|(state, ())| state)
+        Self::file(paths)
+            .update_async(paths, f)
+            .await
+            .map_err(|e| Error::State(e.to_string()))
     }
 
     /// Async counterpart of [`update_with`](Self::update_with).
@@ -281,16 +291,12 @@ impl InstalledCasks {
     where
         F: FnOnce(&mut Self) -> Result<T>,
     {
-        let file_path = Self::state_file(paths);
-        stout_state::StateLock::acquire_async(&file_path)
-            .await
-            .map_err(|e| Error::State(format!("Failed to lock casks file: {}", e)))
-            .and_then(|guard| {
-                let mut state = Self::load(paths)?;
-                let out = f(&mut state)?;
-                state.save_locked(paths, &guard)?;
-                Ok((state, out))
+        Self::file(paths)
+            .update_with_async(paths, |state| {
+                f(state).map_err(|e| stout_state::Error::State(e.to_string()))
             })
+            .await
+            .map_err(|e| Error::State(e.to_string()))
     }
 
     /// Add an installed cask
@@ -348,13 +354,6 @@ mod tests {
         let now = now_timestamp();
         assert!(stout_state::timestamp::is_iso8601_utc(&now), "{now}");
     }
-}
-
-/// Acquire the state lock for a cask state file, mapping the error into this
-/// crate's error type.
-fn lock(path: &Path) -> Result<stout_state::StateLock> {
-    stout_state::StateLock::acquire(path)
-        .map_err(|e| Error::State(format!("Failed to lock casks file: {}", e)))
 }
 
 #[cfg(test)]

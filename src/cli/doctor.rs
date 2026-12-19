@@ -562,46 +562,25 @@ pub async fn run(args: Args) -> Result<()> {
     crate::outprint!("  Checking for Homebrew drift... ");
     std::io::stdout().flush().ok();
     match &cellar_scan {
-        Some(Ok(cellar_packages)) => {
+        Some(Ok(_)) => {
             match InstalledPackages::load(&paths) {
-                Ok(installed) => {
-                    let cellar_names: std::collections::HashSet<&str> =
-                        cellar_packages.iter().map(|p| p.name.as_str()).collect();
-
-                    let mut added = 0usize;
-                    let mut removed = 0usize;
-                    let mut changed = 0usize;
-
-                    for pkg in cellar_packages {
-                        match installed.get(&pkg.name) {
-                            None => added += 1,
-                            // `pkg.version` is the Cellar directory name, which may
-                            // carry a `_N` revision suffix; compare the composed
-                            // version so a revisioned keg is not reported as drift.
-                            Some(state_pkg)
-                                if stout_state::version_string(
-                                    &state_pkg.version,
-                                    state_pkg.revision,
-                                ) != pkg.version =>
-                            {
-                                changed += 1
-                            }
-                            _ => {}
-                        }
+                Ok(installed) => match crate::cli::sync::detect_drift(&installed, &paths) {
+                    Err(e) => {
+                        crate::outln!("{}", style("✗").red());
+                        crate::outln!(
+                            "    {}",
+                            style(format!("Error detecting drift: {}", e)).red()
+                        );
+                        issues += 1;
                     }
-
-                    for (name, _) in installed.iter() {
-                        if !cellar_names.contains(name.as_str()) {
-                            removed += 1;
-                        }
-                    }
-
-                    let total_drift = added + removed + changed;
-                    if total_drift == 0 {
+                    Ok(changes) if changes.is_empty() => {
                         crate::outln!("{}", style("✓").green());
-                    } else if args.fix {
+                    }
+                    Ok(changes) if args.fix => {
                         crate::outln!();
-                        match crate::cli::sync::fix_drift(&paths).await {
+                        // Apply the very list that was just detected so the
+                        // reported drift and the applied changes agree.
+                        match crate::cli::sync::apply_drift_changes(&paths, &changes).await {
                             Ok(descriptions) if !descriptions.is_empty() => {
                                 for desc in &descriptions {
                                     crate::outln!("    {} {}", style("✓").green(), desc);
@@ -615,7 +594,22 @@ pub async fn run(args: Args) -> Result<()> {
                                 issues += 1;
                             }
                         }
-                    } else {
+                    }
+                    Ok(changes) => {
+                        use crate::cli::sync::DriftChange;
+
+                        let (mut added, mut removed, mut changed) = (0usize, 0usize, 0usize);
+                        for change in &changes {
+                            match change {
+                                DriftChange::FormulaAdded { .. }
+                                | DriftChange::CaskAdded { .. } => added += 1,
+                                DriftChange::FormulaRemoved { .. }
+                                | DriftChange::CaskRemoved { .. } => removed += 1,
+                                DriftChange::FormulaVersionChanged { .. }
+                                | DriftChange::CaskVersionChanged { .. } => changed += 1,
+                            }
+                        }
+                        let total_drift = changes.len();
                         crate::outln!("{}", style(format!("{} drifted", total_drift)).yellow());
                         if added > 0 {
                             crate::outln!(
@@ -644,7 +638,7 @@ pub async fn run(args: Args) -> Result<()> {
                         );
                         issues += 1;
                     }
-                }
+                },
                 Err(e) => {
                     crate::outln!("{}", style("✗").red());
                     crate::outln!(

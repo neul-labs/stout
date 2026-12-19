@@ -31,6 +31,7 @@ mod installed;
 mod io;
 mod lockfile;
 mod paths;
+mod state_file;
 mod tap;
 pub mod timestamp;
 mod time;
@@ -58,6 +59,7 @@ pub use io::{
 };
 pub use lockfile::{LockedPackage, Lockfile};
 pub use paths::{detect_homebrew_prefix, is_safe_component, Paths};
+pub use state_file::{Format, Missing, Privacy, StateData, StateFile};
 pub use tap::{Tap, TapManager};
 pub use time::{now_rfc3339, now_timestamp, now_unix_secs, rfc3339_from_unix};
 pub use version::{

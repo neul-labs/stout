@@ -47,7 +47,31 @@ pub struct LockedPackage {
     pub dependencies: Vec<String>,
 }
 
+impl crate::state_file::StateData for Lockfile {
+    type Context = ();
+
+    fn validate(&self) -> Result<()> {
+        Lockfile::validate(self)
+    }
+}
+
 impl Lockfile {
+    fn file(
+        path: &Path,
+        missing: crate::state_file::Missing,
+    ) -> crate::state_file::StateFile<Self> {
+        let format = crate::state_file::Format::Toml;
+        let privacy = crate::state_file::Privacy::Shared;
+        match missing {
+            crate::state_file::Missing::Default => {
+                crate::state_file::StateFile::new(path.to_path_buf(), format, privacy)
+            }
+            crate::state_file::Missing::Error => {
+                crate::state_file::StateFile::required(path.to_path_buf(), format, privacy)
+            }
+        }
+    }
+
     /// Create a new empty lockfile
     pub fn new() -> Self {
         let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
@@ -64,10 +88,7 @@ impl Lockfile {
 
     /// Load a lockfile from disk
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let contents = std::fs::read_to_string(path)?;
-        let lockfile: Lockfile = toml::from_str(&contents)?;
-        lockfile.validate()?;
-        Ok(lockfile)
+        Self::file(path.as_ref(), crate::state_file::Missing::Error).load(&())
     }
 
     /// Reject lockfiles this build cannot represent faithfully.
@@ -91,12 +112,7 @@ impl Lockfile {
     /// Load a lockfile, falling back to [`Lockfile::new`] when it does not
     /// exist yet.
     pub fn load_or_new(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        if path.exists() {
-            Self::load(path)
-        } else {
-            Ok(Self::new())
-        }
+        Self::file(path.as_ref(), crate::state_file::Missing::Default).load(&())
     }
 
     /// Save the lockfile to disk.
@@ -104,14 +120,7 @@ impl Lockfile {
     /// Acquires the state lock for the duration of the write only. Use
     /// [`Lockfile::update`] for an atomic read-modify-write.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        crate::io::with_state_lock(path, |lock| self.save_locked(path, lock))
-    }
-
-    /// Write the lockfile without acquiring the lock (the caller must hold it).
-    fn save_unlocked(&self, path: &Path) -> Result<()> {
-        let contents = toml::to_string_pretty(self)?;
-        crate::io::write_atomic(path, contents)
+        Self::file(path.as_ref(), crate::state_file::Missing::Default).save(self, &())
     }
 
     /// Load the lockfile while holding the state lock, returning the guard
@@ -120,10 +129,7 @@ impl Lockfile {
     /// Keep the returned [`StateLock`](crate::io::StateLock) alive for the whole
     /// read-modify-write and finish with [`save_locked`](Self::save_locked).
     pub fn load_locked(path: impl AsRef<Path>) -> Result<(crate::io::StateLock, Self)> {
-        let path = path.as_ref();
-        let lock = crate::io::StateLock::acquire(path)?;
-        let state = Self::load_or_new(path)?;
-        Ok((lock, state))
+        Self::file(path.as_ref(), crate::state_file::Missing::Default).load_locked(&())
     }
 
     /// Persist the lockfile without re-acquiring the lock.
@@ -131,8 +137,7 @@ impl Lockfile {
     /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
     /// for the same path.
     pub fn save_locked(&self, path: impl AsRef<Path>, lock: &crate::io::StateLock) -> Result<()> {
-        lock.ensure_guards(path.as_ref())?;
-        self.save_unlocked(path.as_ref())
+        Self::file(path.as_ref(), crate::state_file::Missing::Default).save_locked(self, lock, &())
     }
 
     /// Atomically load, mutate and save the lockfile while holding the state
@@ -143,11 +148,7 @@ impl Lockfile {
     where
         F: FnOnce(&mut Self),
     {
-        Self::update_with(path, |state| {
-            f(state);
-            Ok(())
-        })
-        .map(|(state, ())| state)
+        Self::file(path.as_ref(), crate::state_file::Missing::Default).update(&(), f)
     }
 
     /// Fallible variant of [`update`](Self::update): the closure may fail (and
@@ -157,21 +158,14 @@ impl Lockfile {
     where
         F: FnOnce(&mut Self) -> Result<T>,
     {
-        let path = path.as_ref();
-        crate::io::with_state_lock(path, |lock| {
-            let mut state = Self::load_or_new(path)?;
-            let out = f(&mut state)?;
-            state.save_locked(path, lock)?;
-            Ok((state, out))
-        })
+        Self::file(path.as_ref(), crate::state_file::Missing::Default).update_with(&(), f)
     }
 
     /// Async counterpart of [`load_locked`](Self::load_locked).
     pub async fn load_locked_async(path: impl AsRef<Path>) -> Result<(crate::io::StateLock, Self)> {
-        let path = path.as_ref();
-        let lock = crate::io::StateLock::acquire_async(path).await?;
-        let state = Self::load_or_new(path)?;
-        Ok((lock, state))
+        Self::file(path.as_ref(), crate::state_file::Missing::Default)
+            .load_locked_async(&())
+            .await
     }
 
     /// Async counterpart of [`update`](Self::update).
@@ -179,12 +173,9 @@ impl Lockfile {
     where
         F: FnOnce(&mut Self),
     {
-        Self::update_with_async(path, |state| {
-            f(state);
-            Ok(())
-        })
-        .await
-        .map(|(state, ())| state)
+        Self::file(path.as_ref(), crate::state_file::Missing::Default)
+            .update_async(&(), f)
+            .await
     }
 
     /// Async counterpart of [`update_with`](Self::update_with).
@@ -192,14 +183,9 @@ impl Lockfile {
     where
         F: FnOnce(&mut Self) -> Result<T>,
     {
-        let path = path.as_ref().to_path_buf();
-        crate::io::with_state_lock_async(&path, |lock| {
-            let mut state = Self::load_or_new(&path)?;
-            let out = f(&mut state)?;
-            state.save_locked(&path, lock)?;
-            Ok((state, out))
-        })
-        .await
+        Self::file(path.as_ref(), crate::state_file::Missing::Default)
+            .update_with_async(&(), f)
+            .await
     }
 
     /// Add or update a package

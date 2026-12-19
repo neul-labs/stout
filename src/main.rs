@@ -3,7 +3,7 @@
 mod cli;
 mod output;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use cli::Cli;
 use tracing_subscriber::EnvFilter;
@@ -174,6 +174,27 @@ async fn run(cli: Cli) -> Result<()> {
             );
         }
     }
+
+    // Serialise commands that mutate the installation prefix. The per-file
+    // state locks only cover a single TOML load -> mutate -> save; destructive
+    // work (keg extraction, linking, removal, cask artifact installs) happens
+    // outside them, so without this two processes could interleave writes in
+    // the same `<cellar>/<name>/<version>`.
+    let _operation_lock = if cli.command.locks_prefix() {
+        let paths = stout_state::Paths::default();
+        Some(
+            stout_state::StateLock::acquire_async(paths.operation_lock())
+                .await
+                .with_context(|| {
+                    format!(
+                        "another stout operation is modifying {}",
+                        paths.prefix.display()
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
 
     cli.command.run().await
 }

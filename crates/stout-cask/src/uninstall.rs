@@ -10,6 +10,7 @@
 use crate::error::{Error, Result};
 use crate::install::derive_installed_artifacts_for_uninstall;
 use crate::state::{InstalledArtifact, InstalledCasks};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use stout_index::Cask;
 use tracing::debug;
@@ -221,17 +222,61 @@ enum Removal {
     Left(String),
 }
 
+/// Subdirectories of `/Library` a cask may own files in.
+///
+/// The whole of `/Library` used to be allowed, which includes keychains, TCC
+/// state and other system-critical stores. Removal is limited to the
+/// directories casks actually install payloads into.
+const SYSTEM_REMOVAL_SUBDIRS: &[&str] = &[
+    "Application Support",
+    "Audio/Plug-Ins",
+    "Caches",
+    "ColorSync/Profiles",
+    "Extensions",
+    "Frameworks",
+    "Internet Plug-Ins",
+    "LaunchAgents",
+    "LaunchDaemons",
+    "Logs",
+    "Preferences",
+    "PrivilegedHelperTools",
+    "QuickLook",
+    "Receipts",
+    "ScriptingAdditions",
+    "Spotlight",
+];
+
+/// Home-directory locations a cask may own files in.
+///
+/// `~/Library` as a whole is not allowed: it contains keychains, messages and
+/// other user data no cask has any business deleting.
+const HOME_REMOVAL_SUBDIRS: &[&str] = &[
+    "Library/Application Support",
+    "Library/Caches",
+    "Library/Containers",
+    "Library/Group Containers",
+    "Library/LaunchAgents",
+    "Library/Logs",
+    "Library/Preferences",
+    "Library/Saved Application State",
+    "Library/WebKit",
+    "Applications",
+    "bin",
+    ".local/bin",
+    ".local/share",
+];
+
 /// Roots from which stout is allowed to remove files during uninstall.
 fn removal_roots(prefix: &Path) -> Vec<PathBuf> {
-    let mut roots = vec![
-        prefix.to_path_buf(),
-        PathBuf::from("/Applications"),
-        PathBuf::from("/Library"),
-        PathBuf::from("/usr/local"),
-        PathBuf::from("/opt/homebrew"),
-        PathBuf::from("/home/linuxbrew/.linuxbrew"),
-    ];
-    roots.extend(crate::home_artifact_roots());
+    let mut roots = vec![prefix.to_path_buf(), PathBuf::from("/Applications")];
+    roots.extend(
+        SYSTEM_REMOVAL_SUBDIRS
+            .iter()
+            .map(|sub| Path::new("/Library").join(sub)),
+    );
+    if let Some(home) = dirs::home_dir() {
+        roots.extend(HOME_REMOVAL_SUBDIRS.iter().map(|sub| home.join(sub)));
+    }
     roots
 }
 
@@ -267,12 +312,29 @@ fn check_removable(path: &Path, prefix: &Path) -> std::result::Result<(), String
     Ok(())
 }
 
+/// Whether a removal target is vouched for by this cask's definition.
+///
+/// The install metadata is user-writable, so only paths inside stout's prefix,
+/// paths derived from the definition, or (for PKG casks) bundles under the app
+/// directory may be removed. This is also what gates `sudo` escalation.
+fn is_proven_removal_path(
+    path: &Path,
+    prefix: &Path,
+    appdir: &Path,
+    trusted: &HashSet<PathBuf>,
+    has_pkg_artifact: bool,
+) -> bool {
+    path.starts_with(prefix)
+        || trusted.contains(path)
+        || (has_pkg_artifact && path.starts_with(appdir))
+}
+
 /// Remove a file or directory only if it lives strictly inside a managed root.
 ///
 /// A refused path is reported, never silently dropped: printing success while
 /// the application is still installed is the bug this function exists to
 /// prevent.
-fn remove_path_safely(path: &Path, prefix: &Path) -> Removal {
+fn remove_path_safely(path: &Path, prefix: &Path, allow_sudo: bool) -> Removal {
     // Check containment before touching the filesystem: a refused path must not
     // even be stat'ed, and the reason must survive the path being absent.
     if let Err(reason) = check_removable(path, prefix) {
@@ -287,14 +349,18 @@ fn remove_path_safely(path: &Path, prefix: &Path) -> Removal {
         }
     };
 
-    remove_tree(path, &metadata)
+    remove_tree(path, &metadata, allow_sudo)
 }
 
 /// Delete `path`, escalating to `sudo` when the filesystem refuses.
 ///
 /// PKG payloads land in root-owned locations (`/Library/Application Support`,
 /// `/Library/Logs`, ...), so a plain `remove_dir_all` fails there.
-fn remove_tree(path: &Path, metadata: &std::fs::Metadata) -> Removal {
+///
+/// `allow_sudo` is derived from the cask definition: a path recorded in the
+/// user-writable install metadata but not vouched for by that definition is
+/// never removed as root.
+fn remove_tree(path: &Path, metadata: &std::fs::Metadata, allow_sudo: bool) -> Removal {
     let result = if metadata.file_type().is_dir() {
         std::fs::remove_dir_all(path)
     } else {
@@ -306,15 +372,49 @@ fn remove_tree(path: &Path, metadata: &std::fs::Metadata) -> Removal {
             debug!("Removed {}", path.display());
             Removal::Removed
         }
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => match sudo_remove(path) {
-            Ok(()) => {
-                debug!("Removed {} (sudo)", path.display());
-                Removal::Removed
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            if !allow_sudo {
+                return Removal::Left(
+                    "permission denied; refusing to sudo-remove a path not proven \
+                     installed by this cask"
+                        .to_string(),
+                );
             }
-            Err(reason) => Removal::Left(reason),
-        },
+            if !confirm_sudo_removal(path) {
+                return Removal::Left(
+                    "removal needs root privileges and was not confirmed".to_string(),
+                );
+            }
+            match sudo_remove(path) {
+                Ok(()) => {
+                    debug!("Removed {} (sudo)", path.display());
+                    Removal::Removed
+                }
+                Err(reason) => Removal::Left(reason),
+            }
+        }
         Err(e) => Removal::Left(format!("cannot remove: {}", e)),
     }
+}
+
+/// Ask before removing a path as root.
+///
+/// Any path outside the stout prefix is presented explicitly: a cask
+/// definition or tampered install metadata must not be able to turn a plain
+/// `stout uninstall` into a silent `sudo rm -rf`.
+fn confirm_sudo_removal(path: &Path) -> bool {
+    use std::io::{BufRead, IsTerminal, Write};
+
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    eprint!("Remove {} as root? [y/N] ", path.display());
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    if std::io::stdin().lock().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// `sudo rm -rf -- <path>`, used only after a permission-denied failure.
@@ -462,6 +562,47 @@ pub async fn uninstall_cask(
         None => UninstallDirectives::default(),
     };
 
+    // Build the set of paths the cask definition proves it owns. The recorded
+    // metadata lives in a user-writable `stout-install.json`, so it must not be
+    // able to direct removals at locations the definition does not vouch for.
+    let derived_artifacts = definition
+        .map(|cask| derive_installed_artifacts_for_uninstall(cask, &paths.prefix, &appdir))
+        .unwrap_or_default();
+    let has_pkg_artifact = definition
+        .map(|cask| {
+            cask.artifacts
+                .iter()
+                .any(|artifact| artifact.artifact_type == "pkg")
+        })
+        .unwrap_or(false);
+    let mut trusted: HashSet<PathBuf> = derived_artifacts
+        .iter()
+        .map(|artifact| artifact.installed_path.clone())
+        .collect();
+    // Only paths recorded at install time are provenance for a `sudo` removal.
+    // The live cask definition is deliberately excluded: a compromised tap can
+    // rewrite its `uninstall:` stanza after the fact.
+    trusted.extend(
+        installed
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.artifact_type == "uninstall")
+            .map(|artifact| artifact.installed_path.clone()),
+    );
+    if let Some(cask) = definition {
+        trusted.extend(
+            collect_zap_artifacts(cask)
+                .into_iter()
+                .map(|artifact| artifact.installed_path),
+        );
+    }
+    // PKG casks often declare no `app` artifact; the concrete bundle names are
+    // discovered from the app directory at install time. Trust appdir entries
+    // for those casks, since the definition proves a PKG payload was installed.
+    let is_trusted = |path: &Path| {
+        is_proven_removal_path(path, &paths.prefix, &appdir, &trusted, has_pkg_artifact)
+    };
+
     let mut report = UninstallReport {
         skipped: directives.skipped.clone(),
         ..UninstallReport::default()
@@ -477,12 +618,9 @@ pub async fn uninstall_cask(
         .iter()
         .any(|artifact| artifact.artifact_type != "zap");
     if !has_install_artifacts {
-        if let Some(cask) = definition {
-            let derived = derive_installed_artifacts_for_uninstall(cask, &paths.prefix, &appdir);
-            if !derived.is_empty() {
-                primary_path = derived[0].installed_path.clone();
-                artifacts.extend(derived);
-            }
+        if !derived_artifacts.is_empty() {
+            primary_path = derived_artifacts[0].installed_path.clone();
+            artifacts.extend(derived_artifacts.iter().cloned());
         }
     }
 
@@ -518,7 +656,17 @@ pub async fn uninstall_cask(
         // Always remove the real artifacts; zap (preferences/caches) only when
         // explicitly requested. `--zap` is a superset, not an exclusive filter.
         if !is_zap || zap {
-            targets.push(artifact.installed_path.clone());
+            let path = &artifact.installed_path;
+            if is_trusted(path) {
+                targets.push(path.clone());
+            } else {
+                // The metadata file is user-writable; never let it remove a
+                // path the cask definition does not vouch for.
+                report.left_behind.push((
+                    path.clone(),
+                    "not verified against cask definition".to_string(),
+                ));
+            }
         }
     }
 
@@ -528,21 +676,23 @@ pub async fn uninstall_cask(
     if !preexisting.contains(&primary_path)
         && !primary_path.as_os_str().is_empty()
         && check_removable(&primary_path, &paths.prefix).is_ok()
+        && is_trusted(&primary_path)
     {
         targets.push(primary_path.clone());
     }
 
-    // `delete` paths from the uninstall stanza. These are exactly the files a
-    // PKG-based cask knows it created, and they are removed on a plain
-    // uninstall (not only with `--zap`).
-    targets.extend(directives.delete.iter().cloned());
+    // `delete` paths from the uninstall stanza are only honoured when the
+    // install recorded that this cask created them. The stanza itself is not
+    // provenance: a third-party or compromised tap can add new paths to an
+    // already-installed cask's definition.
 
     // De-duplicate while preserving order.
     targets.sort();
     targets.dedup();
 
     for target in targets {
-        let outcome = remove_path_safely(&target, &paths.prefix);
+        let allow_sudo = is_trusted(&target);
+        let outcome = remove_path_safely(&target, &paths.prefix, allow_sudo);
         record(&mut report, target, outcome);
     }
     for target in &directives.trash {
@@ -884,7 +1034,8 @@ fn expand_zap_path(source: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
     use stout_index::{Cask, CaskArtifact, CaskDependsOn, CaskSha256};
 
     fn cask(artifacts: Vec<CaskArtifact>) -> Cask {
@@ -985,25 +1136,94 @@ mod tests {
     }
 
     #[test]
+    fn proven_removal_path_rejects_planted_metadata_targets() {
+        let prefix = Path::new("/opt/homebrew");
+        let appdir = Path::new("/Applications");
+        let mut trusted = HashSet::new();
+        trusted.insert(PathBuf::from("/Applications/Firefox.app"));
+
+        // Derived app path: proven.
+        assert!(is_proven_removal_path(
+            Path::new("/Applications/Firefox.app"),
+            prefix,
+            appdir,
+            &trusted,
+            false
+        ));
+        // Anything stout owns under the prefix: proven.
+        assert!(is_proven_removal_path(
+            Path::new("/opt/homebrew/bin/jq"),
+            prefix,
+            appdir,
+            &trusted,
+            false
+        ));
+        // A root-owned location planted in user-writable metadata: never.
+        assert!(!is_proven_removal_path(
+            Path::new("/Library/LaunchDaemons/com.evil.plist"),
+            prefix,
+            appdir,
+            &trusted,
+            false
+        ));
+        // A PKG cask may install bundles into the app directory...
+        assert!(is_proven_removal_path(
+            Path::new("/Applications/Microsoft Teams.app"),
+            prefix,
+            appdir,
+            &trusted,
+            true
+        ));
+        // ...but still not arbitrary /Library payloads from metadata.
+        assert!(!is_proven_removal_path(
+            Path::new("/Library/LaunchDaemons/com.evil.plist"),
+            prefix,
+            appdir,
+            &trusted,
+            true
+        ));
+    }
+
+    #[test]
+    fn removal_roots_are_enumerated() {
+        let prefix = Path::new("/opt/homebrew");
+
+        // Broad directories that contain user or system secrets are not roots.
+        assert!(check_removable(Path::new("/Library/Keychains/login.keychain"), prefix).is_err());
+        assert!(check_removable(Path::new("/Library"), prefix).is_err());
+        // Enumerated payload directories still work.
+        assert!(check_removable(Path::new("/Library/Logs/Microsoft/Teams"), prefix).is_ok());
+        assert!(check_removable(Path::new("/Applications/Foo.app"), prefix).is_ok());
+
+        if let Some(home) = dirs::home_dir() {
+            assert!(check_removable(&home.join("Library/Keychains/login.keychain"), prefix).is_err());
+            assert!(check_removable(&home.join("Library/Caches/Foo"), prefix).is_ok());
+            assert!(check_removable(&home.join(".ssh/id_ed25519"), prefix).is_err());
+        }
+    }
+
+    #[test]
     fn remove_path_safely_refuses_unmanaged_locations() {
         // A path outside every managed root must not be touched.
         assert!(matches!(
             remove_path_safely(
                 Path::new("/definitely/not/managed"),
-                Path::new("/opt/homebrew")
+                Path::new("/opt/homebrew"),
+                false
             ),
             Removal::Left(_)
         ));
         // Managed roots themselves must not be removed.
         assert!(matches!(
-            remove_path_safely(Path::new("/Applications"), Path::new("/opt/homebrew")),
+            remove_path_safely(Path::new("/Applications"), Path::new("/opt/homebrew"), false),
             Removal::Left(_)
         ));
         // A missing path is not an error.
         assert!(matches!(
             remove_path_safely(
                 Path::new("/Applications/Definitely Not Installed.app"),
-                Path::new("/opt/homebrew")
+                Path::new("/opt/homebrew"),
+                false
             ),
             Removal::Missing
         ));
@@ -1181,7 +1401,9 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn uninstall_runs_delete_directives_from_the_definition() {
+    async fn uninstall_removes_recorded_delete_paths_not_live_definition_ones() {
+        use crate::state::InstalledCask;
+
         let tmp = tempfile::tempdir().unwrap();
         let paths = stout_state::Paths::new(tmp.path().join("stout"), tmp.path().join("prefix"));
         let token = "stout-test-pkg";
@@ -1199,13 +1421,41 @@ mod tests {
         std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
         std::fs::write(&payload, b"payload").unwrap();
 
+        // A path the live definition names, but that install never recorded.
+        let unrecorded = paths.prefix.join("Library/Application Support/Teams/Injected");
+        std::fs::write(&unrecorded, b"attacker").unwrap();
+
+        // Provenance recorded at install time: only `payload` was created.
+        InstalledCasks::update(&paths, |state| {
+            state.add(
+                token,
+                InstalledCask {
+                    version: "1.0".to_string(),
+                    installed_at: "0".to_string(),
+                    artifact_path: payload.clone(),
+                    auto_updates: false,
+                    artifacts: vec![InstalledArtifact {
+                        artifact_type: "uninstall".to_string(),
+                        source: String::new(),
+                        installed_path: payload.clone(),
+                        preexisting: false,
+                    }],
+                    pkg_receipts: vec![],
+                },
+            );
+        })
+        .unwrap();
+
         let definition = cask(vec![
             artifact("pkg", "Teams.pkg"),
             CaskArtifact {
                 artifact_type: "uninstall".to_string(),
                 source: None,
                 stanza: Some(vec![serde_json::json!({
-                    "delete": [payload.to_string_lossy().to_string()],
+                    "delete": [
+                        payload.to_string_lossy().to_string(),
+                        unrecorded.to_string_lossy().to_string(),
+                    ],
                     "pkgutil": ["com.example.teams.definitely.not.installed"],
                 })]),
             },
@@ -1215,8 +1465,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(!payload.exists(), "delete directive path should be removed");
+        assert!(!payload.exists(), "recorded delete path should be removed");
         assert!(report.removed.contains(&payload));
+        assert!(
+            unrecorded.exists(),
+            "a delete path added after install must not be removed"
+        );
         // The receipt does not exist on this machine, so forgetting it is a
         // no-op rather than a failure (and never asks for sudo).
         assert!(report.failed_receipts.is_empty());

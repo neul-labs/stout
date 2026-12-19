@@ -10,7 +10,10 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use stout_util::extract::{extract_tar, ExtractError, ExtractHook, ExtractLimits, ExtractOptions};
+use stout_util::extract::{
+    extract_tar, reject_symlinked_ancestor, remove_existing, ExtractError, ExtractHook,
+    ExtractLimits, ExtractOptions,
+};
 use stout_util::path::ensure_within_root;
 use stout_util::{tool_command, trusted_tool_path};
 use tracing::{debug, info, warn};
@@ -49,45 +52,6 @@ fn allowed_symlink_root(cellar: &Path) -> PathBuf {
     }
 }
 
-/// Refuse to operate if `base`/`component[0]`/.../`component[n]` traverses a
-/// symlink. This prevents pre-existing symlinks in the cellar from redirecting
-/// an operation outside the trusted tree.
-fn reject_symlinked_ancestor(base: &Path, components: &[&str]) -> Result<()> {
-    let mut current = base.to_path_buf();
-    for component in components {
-        current.push(component);
-        match current.symlink_metadata() {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(Error::InvalidName(format!(
-                    "refusing to operate through symlinked path: {}",
-                    current.display()
-                )));
-            }
-            // Not existing is fine: the caller is about to create it.
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            // Any other stat failure means we cannot prove the path is not a
-            // symlink. Refuse rather than proceeding through an unknown path.
-            Err(e) => return Err(Error::Io(e)),
-        }
-    }
-    Ok(())
-}
-
-/// Remove an existing file/directory/symlink at `dest` if present.
-///
-/// Uses `symlink_metadata` so that symlinks are removed as links rather than
-/// being followed (which could delete the link's target).
-fn remove_existing(dest: &Path) -> Result<()> {
-    if let Ok(meta) = dest.symlink_metadata() {
-        if meta.file_type().is_dir() {
-            std::fs::remove_dir_all(dest)?;
-        } else {
-            std::fs::remove_file(dest)?;
-        }
-    }
-    Ok(())
-}
 
 /// Roll back a keg if extraction fails.
 ///
@@ -306,8 +270,7 @@ impl ExtractHook for BottleHook<'_> {
             }
 
             // Never install through a symlinked `name`/`version` path.
-            reject_symlinked_ancestor(self.cellar, &[&pkg_name, &version])
-                .map_err(|e| ExtractError::UnsafePath(e.to_string()))?;
+            reject_symlinked_ancestor(self.cellar, &[&pkg_name, &version])?;
 
             let dest_path = self.cellar.join(&*pkg_name).join(&*version);
 
@@ -319,8 +282,7 @@ impl ExtractHook for BottleHook<'_> {
                     version,
                     std::process::id()
                 ));
-                remove_existing(&backup)
-                    .map_err(|e| ExtractError::Io(std::io::Error::other(e.to_string())))?;
+                remove_existing(&backup)?;
                 debug!(
                     "Moving existing keg aside: {} -> {}",
                     dest_path.display(),
@@ -921,7 +883,8 @@ pub fn remove_package(cellar: impl AsRef<Path>, name: &str, version: &str) -> Re
         return Err(Error::InvalidName(format!("{}/{}", name, version)));
     }
 
-    reject_symlinked_ancestor(cellar.as_ref(), &[name, version])?;
+    reject_symlinked_ancestor(cellar.as_ref(), &[name, version])
+        .map_err(|e| Error::InvalidName(e.to_string()))?;
 
     let package_path = cellar.as_ref().join(name).join(version);
 
