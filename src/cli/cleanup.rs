@@ -7,7 +7,6 @@ use anyhow::{Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use std::path::Path;
-use stout_cask::InstalledCasks;
 use stout_fetch::DownloadCache;
 use stout_install::cellar::scan_cellar_package;
 use stout_state::{version_string, InstalledPackages, Paths};
@@ -22,12 +21,12 @@ pub struct Args {
     /// Specific formulas/casks to clean up (default: all)
     pub formulas: Vec<String>,
 
-    /// Remove all cache files older than specified days (use 0 for all)
+    /// Remove all cache files older than specified days (0 removes everything)
     #[arg(long, value_name = "DAYS")]
     pub prune: Option<u64>,
 
-    /// Scrub cache, removing downloads even for latest versions
-    /// (still keeps downloads for installed packages)
+    /// Scrub cache, removing all downloads and cask artifacts,
+    /// including those for installed packages
     #[arg(long, short = 's')]
     pub scrub: bool,
 
@@ -62,8 +61,9 @@ pub async fn run(args: Args) -> Result<()> {
         let cache = DownloadCache::new(&paths.stout_dir);
 
         if max_age_days == 0 || args.scrub {
-            // Remove all downloads (--prune=0 or --scrub)
-            let freed = clean_all_downloads(&paths, &installed, args.dry_run)?;
+            // Remove all downloads (--prune=0 or --scrub), including those for
+            // installed packages: both flags mean "wipe the cache".
+            let freed = clean_all_downloads(&paths, args.dry_run)?;
             total_freed += freed.0;
             items_removed += freed.1;
         } else {
@@ -88,12 +88,10 @@ pub async fn run(args: Args) -> Result<()> {
         }
 
         // Clean cask artifact cache
-        let cask_state_path = paths.stout_dir.join("casks.json");
-        let installed_casks = InstalledCasks::load(&cask_state_path).unwrap_or_default();
         let cask_cache_dir = paths.stout_dir.join("cache").join("casks");
 
         if max_age_days == 0 || args.scrub {
-            let freed = clean_all_cask_artifacts(&cask_cache_dir, &installed_casks, args.dry_run)?;
+            let freed = clean_all_cask_artifacts(&cask_cache_dir, args.dry_run)?;
             total_freed += freed.0;
             items_removed += freed.1;
         } else if args.dry_run {
@@ -150,15 +148,8 @@ pub async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-/// Clean all downloaded bottles.
-///
-/// Downloads for installed packages are always kept, even under `--scrub`
-/// (matching Homebrew).
-fn clean_all_downloads(
-    paths: &Paths,
-    installed: &InstalledPackages,
-    dry_run: bool,
-) -> Result<(u64, usize)> {
+/// Clean all downloaded bottles, including those for installed packages.
+fn clean_all_downloads(paths: &Paths, dry_run: bool) -> Result<(u64, usize)> {
     let downloads_dir = paths.stout_dir.join("downloads");
     if !downloads_dir.exists() {
         return Ok((0, 0));
@@ -171,17 +162,6 @@ fn clean_all_downloads(
         let entry = entry?;
         if entry.file_type()?.is_file() {
             let filename = entry.file_name().to_string_lossy().to_string();
-
-            // Never remove downloads for installed packages.
-            // Filename format: name-version-platform.tar.gz
-            // Since package names can contain hyphens, check each installed package
-            let is_for_installed = installed
-                .names()
-                .any(|pkg_name| is_download_for_package(&filename, pkg_name));
-            if is_for_installed {
-                continue;
-            }
-
             let size = entry.metadata()?.len();
             total_size += size;
             count += 1;
@@ -206,25 +186,6 @@ fn clean_all_downloads(
     }
 
     Ok((total_size, count))
-}
-
-/// Check if a download filename is for a specific package
-/// Filename format: name-version-platform.tar.gz
-/// Package names can contain hyphens, so we check if the filename starts with "name-"
-fn is_download_for_package(filename: &str, pkg_name: &str) -> bool {
-    // Remove .tar.gz extension if present
-    let base_name = filename.strip_suffix(".tar.gz").unwrap_or(filename);
-
-    // Check if the filename starts with "package-" (with hyphen to avoid partial matches)
-    base_name.starts_with(&format!("{}-", pkg_name))
-}
-
-/// Check if a cask artifact filename is for a specific cask
-/// Filename format: name.<ext> (e.g. firefox.dmg, slack.zip)
-/// Cask names can contain hyphens, so we check if the filename starts with "name."
-fn is_cask_artifact_for_cask(filename: &str, cask_name: &str) -> bool {
-    // Check if the filename starts with "cask." (with dot to avoid partial matches)
-    filename.starts_with(&format!("{}.", cask_name))
 }
 
 /// Preview what old downloads would be removed
@@ -265,15 +226,8 @@ fn preview_old_downloads(paths: &Paths, max_age_secs: u64) -> Result<(u64, usize
     Ok((total_size, count))
 }
 
-/// Clean all cask artifact downloads.
-///
-/// Artifacts for installed casks are always kept, even under `--scrub`
-/// (matching Homebrew).
-fn clean_all_cask_artifacts(
-    cache_dir: &Path,
-    installed_casks: &InstalledCasks,
-    dry_run: bool,
-) -> Result<(u64, usize)> {
+/// Clean all cask artifact downloads, including those for installed casks.
+fn clean_all_cask_artifacts(cache_dir: &Path, dry_run: bool) -> Result<(u64, usize)> {
     if !cache_dir.exists() {
         return Ok((0, 0));
     }
@@ -288,16 +242,6 @@ fn clean_all_cask_artifacts(
         }
 
         let filename = entry.file_name().to_string_lossy().to_string();
-
-        // Never remove artifacts for installed casks.
-        // Filename format: name.<ext> (e.g. firefox.dmg, slack.zip)
-        let is_for_installed = installed_casks
-            .tokens()
-            .any(|cask_name| is_cask_artifact_for_cask(&filename, cask_name));
-        if is_for_installed {
-            continue;
-        }
-
         let size = entry.metadata()?.len();
         total_size += size;
         count += 1;
@@ -806,5 +750,50 @@ mod tests {
         assert_eq!(count, 1);
         assert!(pkg.join("1.0").exists());
         assert!(pkg.join("2.0").exists());
+    }
+
+    /// `--scrub`/`--prune 0` is a full cache wipe: downloads for installed
+    /// formulae must be removed too.
+    #[test]
+    fn cleanup_scrub_removes_downloads_for_installed_packages() {
+        let tp = temp_paths("scrub-downloads");
+        let paths = &tp.paths;
+        let downloads = paths.stout_dir.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let bottle = downloads.join("foo-1.0-arm64_sonoma.tar.gz");
+        std::fs::write(&bottle, b"bottle").unwrap();
+
+        let mut installed = InstalledPackages::default();
+        installed.add("foo", "1.0", 0, true);
+        installed.save(paths).unwrap();
+
+        let (freed, count) = clean_all_downloads(paths, false).unwrap();
+
+        assert_eq!(count, 1);
+        assert_eq!(freed, 6);
+        assert!(!bottle.exists());
+    }
+
+    /// `--scrub`/`--prune 0` is a full cache wipe: cask artifacts for installed
+    /// casks must be removed too.
+    #[test]
+    fn cleanup_scrub_removes_artifacts_for_installed_casks() {
+        let tp = temp_paths("scrub-casks");
+        let paths = &tp.paths;
+        let cache_dir = paths.stout_dir.join("cache").join("casks");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let dmg = cache_dir.join("firefox.dmg");
+        std::fs::write(&dmg, b"dmg").unwrap();
+        std::fs::write(
+            paths.stout_dir.join("casks.json"),
+            r#"{"casks":{"firefox":{}}}"#,
+        )
+        .unwrap();
+
+        let (freed, count) = clean_all_cask_artifacts(&cache_dir, false).unwrap();
+
+        assert_eq!(count, 1);
+        assert_eq!(freed, 3);
+        assert!(!dmg.exists());
     }
 }

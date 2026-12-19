@@ -98,10 +98,22 @@ pub fn write_zstd_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Calculate the SHA256 hash of a file.
+///
+/// Streams the file through a fixed-size buffer so multi-gigabyte bottles never
+/// have to be resident in memory.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path)?;
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 

@@ -315,7 +315,15 @@ impl DownloadClient {
         let mut hasher = Sha256::new();
         let mut downloaded: u64 = 0;
 
-        while let Some(chunk) = stream.next().await {
+        loop {
+            // Bound the gap between chunks so a stalled connection cannot
+            // occupy a download slot for the full 1-hour client timeout.
+            let next = tokio::time::timeout(std::time::Duration::from_secs(120), stream.next())
+                .await
+                .map_err(|_| {
+                    Error::DownloadFailed(format!("download stalled for 120s: {}", url))
+                })?;
+            let Some(chunk) = next else { break };
             let chunk = chunk?;
             downloaded += chunk.len() as u64;
             if downloaded > MAX_DOWNLOAD_SIZE {

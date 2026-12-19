@@ -539,8 +539,9 @@ Arguments:
   [FORMULAS]...  Specific formulas to clean up (default: all)
 
 Options:
-  --prune=<DAYS>   Remove downloads older than DAYS (default: 120)
-  -s, --scrub      Scrub the cache, including downloads for latest versions
+  --prune=<DAYS>   Remove downloads older than DAYS (0 removes everything)
+  -s, --scrub      Remove all cached downloads and cask artifacts, including
+                   those for installed packages
   -n, --dry-run    Show what would be removed without removing
   --prune-prefix   Remove old versions from the Cellar
 ```

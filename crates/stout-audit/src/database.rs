@@ -6,12 +6,36 @@ use crate::version::version_affected;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 /// SQLite database file magic header.
 const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
+
+/// Maximum compressed and decompressed vulnerability database size. The real
+/// database is far smaller; these caps stop a hostile mirror or a zstd bomb
+/// from exhausting memory or disk.
+const MAX_VULN_DB_COMPRESSED: u64 = 512 * 1024 * 1024;
+const MAX_VULN_DB_DECOMPRESSED: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Decompress a zstd file, rejecting output larger than
+/// [`MAX_VULN_DB_DECOMPRESSED`].
+fn decode_zstd_capped(path: &Path) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let decoder = zstd::Decoder::new(file).map_err(|e| Error::Decompress(e.to_string()))?;
+    let mut out = Vec::new();
+    decoder
+        .take(MAX_VULN_DB_DECOMPRESSED + 1)
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > MAX_VULN_DB_DECOMPRESSED {
+        return Err(Error::Decompress(format!(
+            "database exceeds the {} byte decompressed limit",
+            MAX_VULN_DB_DECOMPRESSED
+        )));
+    }
+    Ok(out)
+}
 
 /// Compute the hex-encoded SHA-256 of a byte slice.
 #[cfg(test)]
@@ -164,10 +188,8 @@ impl VulnDatabase {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Decompress the database
-        let compressed = std::fs::read(compressed_path)?;
-        let decompressed = zstd::decode_all(compressed.as_slice())
-            .map_err(|e| Error::Decompress(e.to_string()))?;
+        // Decompress the database (size-capped against bomb inputs)
+        let decompressed = decode_zstd_capped(compressed_path)?;
         verify_sqlite_bytes(&decompressed)?;
 
         atomic_write(&db_path, &decompressed)?;
@@ -196,16 +218,29 @@ impl VulnDatabase {
             .unwrap_or_else(|_| reqwest::Client::new());
         let mut response = client.get(&db_url).send().await?;
         if !response.status().is_success() {
-            return Err(Error::Network(
-                response.error_for_status().unwrap_err(),
-            ));
+            return Err(Error::Network(response.error_for_status().unwrap_err()));
+        }
+
+        if response.content_length().unwrap_or(0) > MAX_VULN_DB_COMPRESSED {
+            return Err(Error::Decompress(format!(
+                "database download declares more than the {} byte limit",
+                MAX_VULN_DB_COMPRESSED
+            )));
         }
 
         let tmp = tempfile::NamedTempFile::new_in(&config.cache_dir)?;
         let mut hasher = Sha256::new();
+        let mut downloaded = 0u64;
         {
             let mut file = tmp.as_file();
             while let Some(chunk) = response.chunk().await? {
+                downloaded += chunk.len() as u64;
+                if downloaded > MAX_VULN_DB_COMPRESSED {
+                    return Err(Error::Decompress(format!(
+                        "database download exceeds the {} byte limit",
+                        MAX_VULN_DB_COMPRESSED
+                    )));
+                }
                 hasher.update(&chunk);
                 file.write_all(&chunk)?;
             }
@@ -232,10 +267,8 @@ impl VulnDatabase {
             }
         }
 
-        // Decompress from the downloaded file.
-        let compressed = std::fs::read(tmp.path())?;
-        let decompressed =
-            zstd::decode_all(compressed.as_slice()).map_err(|e| Error::Decompress(e.to_string()))?;
+        // Decompress from the downloaded file (size-capped).
+        let decompressed = decode_zstd_capped(tmp.path())?;
         verify_sqlite_bytes(&decompressed)?;
 
         // Write the database atomically so a crash never leaves a partial file.

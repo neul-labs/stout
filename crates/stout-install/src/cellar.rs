@@ -164,11 +164,7 @@ pub fn scan_cellar_package(cellar: &Path, name: &str) -> Result<Option<CellarPac
 
 /// Reject package names that could escape the Cellar directory.
 fn is_safe_package_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
-        && name != ".."
+    crate::extract::is_safe_component(name)
 }
 
 /// Scan version subdirectories for a single package, picking the best version.

@@ -5,7 +5,6 @@ use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tracing::debug;
 
@@ -80,23 +79,30 @@ pub async fn download_cask_artifact(
         )));
     }
 
+    const MAX_CASK_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
     let total_size = response.content_length().unwrap_or(0);
+    if total_size > MAX_CASK_DOWNLOAD_BYTES {
+        return Err(Error::DownloadFailed(format!(
+            "{}: declared size {} exceeds the {} byte limit",
+            token, total_size, MAX_CASK_DOWNLOAD_BYTES
+        )));
+    }
 
     // Ensure parent directory exists
     if let Some(parent) = dest_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    // Temporary sibling path used for the atomic write. Appending `.part`
-    // (rather than replacing the extension) keeps the real network extension
-    // intact for magic-based detection after the rename.
-    let tmp_path = {
-        let mut os = dest_path.clone().into_os_string();
-        os.push(".part");
-        PathBuf::from(os)
-    };
-    // Clear any stale partial file from an earlier failed attempt.
-    let _ = tokio::fs::remove_file(&tmp_path).await;
+    // A unique temp file in the destination directory prevents two concurrent
+    // downloads from unlinking each other's partial data (and then verifying
+    // one file while publishing another). `tempfile` also guarantees 0600 and
+    // automatic cleanup on every error path.
+    let tmp = tempfile::Builder::new()
+        .prefix(".stout-download-")
+        .suffix(".part")
+        .tempfile_in(dest_dir)?;
+    let (std_file, tmp_path) = tmp.into_parts();
 
     // Create progress bar
     let pb = ProgressBar::new(total_size);
@@ -110,7 +116,7 @@ pub async fn download_cask_artifact(
     // Perform the streaming download into the temp file. Any error removes the
     // partial file before it is surfaced.
     let result: Result<()> = async {
-        let mut file = File::create(&tmp_path).await?;
+        let mut file = tokio::fs::File::from_std(std_file);
         let mut hasher = Sha256::new();
         let mut downloaded = 0u64;
 
@@ -132,9 +138,15 @@ pub async fn download_cask_artifact(
                 })?
         {
             let chunk = chunk.map_err(Error::Http)?;
+            downloaded += chunk.len() as u64;
+            if downloaded > MAX_CASK_DOWNLOAD_BYTES {
+                return Err(Error::DownloadFailed(format!(
+                    "{}: download exceeds the {} byte limit",
+                    token, MAX_CASK_DOWNLOAD_BYTES
+                )));
+            }
             file.write_all(&chunk).await?;
             hasher.update(&chunk);
-            downloaded += chunk.len() as u64;
             if last_draw.elapsed() >= DRAW_INTERVAL {
                 pb.set_position(downloaded);
                 last_draw = std::time::Instant::now();
@@ -164,17 +176,14 @@ pub async fn download_cask_artifact(
 
     pb.finish_and_clear();
 
-    if let Err(e) = result {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(e);
-    }
+    // On error, `tmp_path` is a TempPath and removes the partial file on drop.
+    result?;
 
     // Atomically publish the completed download.
-    tokio::fs::rename(&tmp_path, &dest_path).await.map_err(|e| {
+    tmp_path.persist(&dest_path).map_err(|e| {
         Error::InstallFailed(format!(
-            "Failed to finalize download {}: {}",
-            dest_path.display(),
-            e
+            "Failed to move downloaded artifact into place: {}",
+            e.error
         ))
     })?;
 

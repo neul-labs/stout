@@ -536,17 +536,36 @@ impl SourceIndex {
     }
 
     async fn fetch_zstd_json(&self, url: &str) -> Result<Vec<u8>> {
+        const MAX_JSON_COMPRESSED: u64 = 32 * 1024 * 1024;
+        const MAX_JSON_DECOMPRESSED: u64 = 64 * 1024 * 1024;
+
         debug!("Fetching {}", url);
 
-        let response = self.client.get(url).send().await?;
+        let mut response = self.client.get(url).send().await?;
         if !response.status().is_success() {
             return Err(Error::Network(response.error_for_status().unwrap_err()));
         }
 
-        let compressed = response.bytes().await?;
-        let mut decoder = zstd::Decoder::new(std::io::Cursor::new(compressed))?;
+        let mut compressed = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if compressed.len() as u64 + chunk.len() as u64 > MAX_JSON_COMPRESSED {
+                return Err(Error::Manifest(format!(
+                    "{url}: compressed JSON exceeds the {MAX_JSON_COMPRESSED} byte limit"
+                )));
+            }
+            compressed.extend_from_slice(&chunk);
+        }
+
+        let decoder = zstd::Decoder::new(std::io::Cursor::new(compressed))?;
         let mut out = Vec::new();
-        decoder.read_to_end(&mut out)?;
+        decoder
+            .take(MAX_JSON_DECOMPRESSED + 1)
+            .read_to_end(&mut out)?;
+        if out.len() as u64 > MAX_JSON_DECOMPRESSED {
+            return Err(Error::Manifest(format!(
+                "{url}: decompressed JSON exceeds the {MAX_JSON_DECOMPRESSED} byte limit"
+            )));
+        }
         Ok(out)
     }
 
@@ -566,7 +585,18 @@ impl SourceIndex {
             return Ok(None);
         }
 
-        let manifest: stout_index::Manifest = response.json().await.map_err(|e| {
+        const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() as u64 + chunk.len() as u64 > MAX_MANIFEST_BYTES {
+                return Err(Error::Manifest(format!(
+                    "{url}: manifest exceeds the {MAX_MANIFEST_BYTES} byte limit"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let manifest: stout_index::Manifest = serde_json::from_slice(&body).map_err(|e| {
             Error::Manifest(format!("failed to parse source manifest at {url}: {e}"))
         })?;
 
