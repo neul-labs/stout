@@ -1,12 +1,13 @@
 //! macOS-specific cask installation
 
+use crate::archive::{extract_archive, find_file_recursive, token_temp_dir};
+use crate::artifacts::{expand_vars, extract_target_from_stanza, infer_share_target};
 use crate::download::ArtifactType;
 use crate::error::{Error, Result};
 use crate::install::{ArtifactInstall, CaskInstallOptions};
 use crate::state::InstalledArtifact;
 use crate::{
-    is_within, remove_temp_dir, validate_archive_members, validate_token, verify_extracted_tree,
-    verify_extracted_tree_allowing, TempDirGuard,
+    is_within, remove_temp_dir, validate_token, verify_extracted_tree_allowing, TempDirGuard,
 };
 use console::style;
 use std::collections::HashSet;
@@ -109,109 +110,6 @@ fn confine_dest(dest: &Path, allowed: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// Build a unique per-token temp directory, validating the token first.
-///
-/// The directory name is random rather than `stout-<token>` so another local
-/// user cannot pre-create it (as a symlink or with planted contents) and
-/// influence what gets installed. Callers wrap the returned path in
-/// [`TempDirGuard`] for cleanup.
-fn token_temp_dir(token: &str) -> Result<PathBuf> {
-    validate_token(token)?;
-    let base = std::env::temp_dir();
-    let path = tempfile::Builder::new()
-        .prefix(&format!("stout-{}-", token))
-        .tempdir_in(&base)?
-        .keep();
-    if !is_within(&path, &base) || path == base {
-        let _ = remove_temp_dir(&path);
-        return Err(Error::InvalidInput(format!(
-            "unsafe temp directory for token '{}'",
-            token
-        )));
-    }
-    Ok(path)
-}
-
-/// Expand `$HOMEBREW_PREFIX` / `${HOMEBREW_PREFIX}` / `#{HOMEBREW_PREFIX}`, `$HOME`
-/// and `#{appdir}` (the configured application directory).
-fn expand_vars(s: &str, prefix: &Path, appdir: &Path) -> String {
-    let mut out = s.to_string();
-    let prefix_str = prefix.to_string_lossy().to_string();
-    for pat in [
-        "$HOMEBREW_PREFIX",
-        "${HOMEBREW_PREFIX}",
-        "#{HOMEBREW_PREFIX}",
-    ] {
-        out = out.replace(pat, &prefix_str);
-    }
-    if out.contains("$HOME") || out.contains("${HOME}") || out.contains("#{HOME}") {
-        if let Some(home) = dirs::home_dir() {
-            let home_str = home.to_string_lossy().to_string();
-            for pat in ["$HOME", "${HOME}", "#{HOME}"] {
-                out = out.replace(pat, &home_str);
-            }
-        }
-    }
-    // `#{appdir}` must resolve to the configured application directory, not a
-    // hardcoded /Applications, so generic artifacts land in the right place
-    // under a custom appdir.
-    out = out.replace("#{appdir}", &appdir.to_string_lossy());
-    // staged_path is the extraction dir — empty for expanded targets
-    out = out.replace("#{staged_path}", "");
-    // Clean double slashes
-    while out.contains("//") {
-        out = out.replace("//", "/");
-    }
-    out
-}
-
-fn extract_target_from_stanza(stanza: &Option<Vec<serde_json::Value>>) -> Option<String> {
-    let vals = stanza.as_ref()?;
-    for v in vals {
-        if let Some(obj) = v.as_object() {
-            if let Some(t) = obj.get("target").and_then(|x| x.as_str()) {
-                return Some(t.to_string());
-            }
-        }
-        // Also handle case where stanza is array of strings? not needed
-    }
-    None
-}
-
-/// Infer the generic artifact target from binary sources that share a common
-/// prefix like `$HOMEBREW_PREFIX/share/.../latest/bin/X`.
-fn infer_share_target(cask: &Cask, prefix: &Path, appdir: &Path) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for artifact in &cask.artifacts {
-        if artifact.artifact_type != "binary" {
-            continue;
-        }
-        if let Some(src) = &artifact.source {
-            if src.contains("share/") || src.contains("/share") {
-                let expanded = expand_vars(src, prefix, appdir);
-                let p = PathBuf::from(&expanded);
-                // Expect pattern .../bin/<file> → target is grandparent of bin
-                if let Some(parent) = p.parent() {
-                    if parent.file_name().map(|n| n == "bin").unwrap_or(false) {
-                        if let Some(grand) = parent.parent() {
-                            candidates.push(grand.to_path_buf());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if candidates.is_empty() {
-        return None;
-    }
-    // Check all candidates agree; otherwise pick first
-    let first = &candidates[0];
-    if candidates.iter().all(|c| c == first) {
-        return Some(first.clone());
-    }
-    // Fallback: longest common prefix among candidates (parent dirs)
-    Some(first.clone())
-}
 
 /// Synchronous version for use with spawn_blocking.
 ///
@@ -557,32 +455,9 @@ fn install_from_zip_sync(
     // Use RAII guard for automatic cleanup
     let _guard = TempDirGuard(temp_dir.clone());
 
-    // Extract ZIP
+    // Extract ZIP (validates member names and the extracted tree).
     debug!("Extracting ZIP for {}...", token);
-
-    // Reject hostile member names before extracting anything.
-    validate_archive_members("unzip", &["-Z1"], zip_path, &temp_dir)?;
-
-    let output = stout_util::tool_command("unzip")
-        .args(["-q", "-o"])
-        .arg(zip_path)
-        .args(["-d"])
-        .arg(&temp_dir)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| Error::CommandFailed {
-            cmd: "unzip".to_string(),
-            message: e.to_string(),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::InstallFailed(format!("Unzip failed: {}", stderr)));
-    }
-
-    // Refuse symlinks that point outside the extraction directory.
-    verify_extracted_tree(&temp_dir)?;
-
+    extract_archive(zip_path, ArtifactType::Zip, &temp_dir)?;
     debug!("ZIP extracted, installing artifacts for {}...", token);
 
     // Install based on cask artifacts metadata
@@ -1194,116 +1069,18 @@ pub(crate) fn derive_installed_artifacts_with(
     home: Option<PathBuf>,
     home_fallback_only_if_missing: bool,
 ) -> Vec<InstalledArtifact> {
-    fn record(out: &mut Vec<InstalledArtifact>, artifact_type: &str, source: &str, path: PathBuf) {
-        out.push(InstalledArtifact {
-            artifact_type: artifact_type.to_string(),
-            source: source.to_string(),
-            installed_path: path,
-            preexisting: false,
-        });
-    }
-
-    fn source_name(source: &str) -> Option<String> {
-        Path::new(source)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.to_string())
-    }
-
-    let mut out = Vec::new();
-    let bindir = prefix.join("bin");
-
-    for artifact in &cask.artifacts {
-        let Some(source) = artifact.source.as_deref() else {
-            continue;
-        };
-        let name = source_name(source);
-        match artifact.artifact_type.as_str() {
-            "app" => {
-                if let Some(name) = name {
-                    let app_path = appdir.join(&name);
-                    let app_exists = app_path.exists();
-                    record(&mut out, "app", source, app_path.clone());
-                    // Homebrew falls back to ~/Applications when /Applications
-                    // is not writable. When deriving uninstall targets, only
-                    // consider that fallback if the primary path is absent:
-                    // otherwise a same-named but unrelated bundle in
-                    // ~/Applications would be deleted too.
-                    if let Some(home) = &home {
-                        let home_app = home.join("Applications").join(&name);
-                        if home_app != app_path
-                            && (!home_fallback_only_if_missing || !app_exists)
-                            && home_app.exists()
-                        {
-                            record(&mut out, "app", source, home_app);
-                        }
-                    }
-                }
-            }
-            "binary" => {
-                if let Some(name) = name {
-                    record(&mut out, "binary", source, bindir.join(name));
-                }
-            }
-            "font" => {
-                if let (Some(home), Some(name)) = (&home, name) {
-                    record(
-                        &mut out,
-                        "font",
-                        source,
-                        home.join("Library/Fonts").join(name),
-                    );
-                }
-            }
-            "prefpane" | "qlplugin" | "mdimporter" | "dictionary" | "colorpicker"
-            | "input_method" | "internet_plugin" | "audio_unit_plugin" | "vst_plugin"
-            | "vst3_plugin" | "screen_saver" | "service" | "keyboard_layout" => {
-                let subdir = match artifact.artifact_type.as_str() {
-                    "prefpane" => "Library/PreferencePanes",
-                    "qlplugin" => "Library/QuickLook",
-                    "mdimporter" => "Library/Spotlight",
-                    "dictionary" => "Library/Dictionaries",
-                    "colorpicker" => "Library/ColorPickers",
-                    "input_method" => "Library/Input Methods",
-                    "internet_plugin" => "Library/Internet Plug-Ins",
-                    "audio_unit_plugin" => "Library/Audio/Plug-Ins/Components",
-                    "vst_plugin" => "Library/Audio/Plug-Ins/VST",
-                    "vst3_plugin" => "Library/Audio/Plug-Ins/VST3",
-                    "screen_saver" => "Library/Screen Savers",
-                    "service" => "Library/Services",
-                    "keyboard_layout" => "Library/Keyboard Layouts",
-                    _ => unreachable!(),
-                };
-                if let (Some(home), Some(name)) = (&home, name) {
-                    record(
-                        &mut out,
-                        &artifact.artifact_type,
-                        source,
-                        home.join(subdir).join(name),
-                    );
-                }
-            }
-            "artifact" | "suite" => {
-                let target = extract_target_from_stanza(&artifact.stanza).or_else(|| {
-                    infer_share_target(cask, prefix, appdir)
-                        .map(|path| path.to_string_lossy().to_string())
-                });
-                if let Some(target) = target {
-                    let dest = PathBuf::from(expand_vars(&target, prefix, appdir));
-                    record(&mut out, &artifact.artifact_type, source, dest);
-                }
-            }
-            "pkg" => {
-                warn!(
-                    "cannot derive installed files for pkg artifact '{}' without stout metadata",
-                    source
-                );
-            }
-            _ => {}
-        }
-    }
-
-    out
+    crate::artifacts::derive_installed_artifacts(
+        cask,
+        &crate::artifacts::Destinations {
+            prefix: prefix.to_path_buf(),
+            bin_dir: prefix.join("bin"),
+            appdir: appdir.to_path_buf(),
+            home,
+            home_fallback_only_if_missing,
+            canonical: Vec::new(),
+            derive_stanzas: true,
+        },
+    )
 }
 
 /// Install from tar.gz, tar.bz2, or tar.xz (synchronous)
@@ -1325,37 +1102,9 @@ fn install_from_archive_sync(
     // Use RAII guard for automatic cleanup
     let _guard = TempDirGuard(temp_dir.clone());
 
-    // Extract archive
+    // Extract archive (validates member names and the extracted tree).
     debug!("Extracting archive for {}...", token);
-
-    if artifact_type == ArtifactType::TarGz {
-        // In-process, symlink-aware extraction (see
-        // `extract_tar_gz_safely`); `Archive::unpack` alone does not validate
-        // symlink targets.
-        crate::extract_tar_gz_safely(archive_path, &temp_dir)?;
-        verify_extracted_tree(&temp_dir)?;
-    } else {
-        // tar.bz2: validate member names before extracting, then verify the
-        // extracted tree afterwards.
-        validate_archive_members("tar", &["-tf"], archive_path, &temp_dir)?;
-        let output = stout_util::tool_command("tar")
-            .args(["-xf"])
-            .arg(archive_path)
-            .args(["-C"])
-            .arg(&temp_dir)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| Error::CommandFailed {
-                cmd: "tar".to_string(),
-                message: e.to_string(),
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(Error::InstallFailed(format!("Extract failed: {}", stderr)));
-        }
-        verify_extracted_tree(&temp_dir)?;
-    }
+    extract_archive(archive_path, artifact_type, &temp_dir)?;
 
     // Install based on cask artifacts metadata
     install_cask_artifacts(cask, &temp_dir, options)
@@ -1800,19 +1549,6 @@ fn strip_cask_source_prefix<'a>(source: &'a str, token: &str, version: &str) -> 
         return &source[pos + marker.len()..];
     }
     source
-}
-
-/// Recursively find a file by name somewhere under `dir`
-fn find_file_recursive(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
-    for entry in walkdir::WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if entry.file_type().is_file() && entry.file_name().to_string_lossy() == name {
-            return Ok(Some(entry.path().to_path_buf()));
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]

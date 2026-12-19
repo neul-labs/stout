@@ -1,6 +1,8 @@
 //! Small helpers shared between CLI commands.
 
 use anyhow::{Context, Result};
+use std::path::PathBuf;
+use stout_state::{InstalledPackage, InstalledPackages, PackageHistory, Paths};
 
 /// Get the remote HEAD SHA without cloning (uses `git ls-remote`).
 pub(crate) fn get_remote_head_sha(url: &str, branch: &Option<String>) -> Result<String> {
@@ -48,21 +50,57 @@ pub(crate) fn get_remote_head_sha(url: &str, branch: &Option<String>) -> Result<
     Ok(sha.to_string())
 }
 
-/// Format bytes as a human-readable string.
-pub(crate) fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
+/// Cellar directory for an installed package.
+pub(crate) fn keg_path(paths: &Paths, name: &str, pkg: &InstalledPackage) -> PathBuf {
+    paths
+        .cellar
+        .join(name)
+        .join(stout_state::version_string(&pkg.version, pkg.revision))
+}
 
-    if bytes >= GB {
-        format!("{:.2} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.2} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.2} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{} bytes", bytes)
-    }
+/// Load installed state and resolve the package and its Cellar directory.
+pub(crate) fn resolve_keg(paths: &Paths, name: &str) -> Result<(InstalledPackage, PathBuf)> {
+    let installed = InstalledPackages::load(paths)?;
+    let pkg = installed
+        .get(name)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Formula '{}' is not installed", name))?;
+    let path = keg_path(paths, name, &pkg);
+    Ok((pkg, path))
+}
+
+/// Record an upgrade/downgrade in the package history under the state lock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_version_change(
+    paths: &Paths,
+    formula: &str,
+    new_version: &str,
+    new_revision: u32,
+    old_version: &str,
+    old_revision: u32,
+    upgrade: bool,
+) -> Result<()> {
+    PackageHistory::update_async(paths, |history| {
+        if upgrade {
+            history.record_upgrade(
+                formula,
+                new_version,
+                new_revision,
+                old_version,
+                old_revision,
+            );
+        } else {
+            history.record_downgrade(
+                formula,
+                new_version,
+                new_revision,
+                old_version,
+                old_revision,
+            );
+        }
+    })
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]

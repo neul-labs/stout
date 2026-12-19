@@ -9,6 +9,7 @@ pub mod cleanup;
 pub mod completions;
 pub mod config;
 pub mod create;
+pub mod depgraph;
 pub mod deps;
 pub mod doctor;
 pub mod first_run;
@@ -168,6 +169,36 @@ macro_rules! define_commands {
                 match self { $( $(#[cfg($($cfg)*)])? Self::$variant(_) => $mutates, )* }
             }
 
+            /// Whether this command mutates the installation prefix (kegs,
+            /// symlinks, app bundles) and must hold the prefix-wide mutation
+            /// lock for its whole run.
+            ///
+            /// This is narrower than [`Self::mutates_state`]: long-running
+            /// commands such as `mirror serve` and state-only edits do not
+            /// take the lock. Commands that delegate to the installer
+            /// (`bundle install`, `snapshot restore`, `doctor --fix`) are
+            /// included so the delegated work is still serialised.
+            pub fn locks_prefix(&self) -> bool {
+                matches!(
+                    self,
+                    Self::Install(_)
+                        | Self::Uninstall(_)
+                        | Self::Reinstall(_)
+                        | Self::Upgrade(_)
+                        | Self::Autoremove(_)
+                        | Self::Cleanup(_)
+                        | Self::Rollback(_)
+                        | Self::Switch(_)
+                        | Self::Link(_)
+                        | Self::Unlink(_)
+                        | Self::Sync(_)
+                        | Self::Import(_)
+                        | Self::Doctor(_)
+                        | Self::Bundle(_)
+                        | Self::Snapshot(_)
+                )
+            }
+
             /// Dispatch to the selected command handler.
             pub async fn run(self) -> anyhow::Result<()> {
                 match self { $( $(#[cfg($($cfg)*)])? Self::$variant(args) => $module::run(args).await, )* }
@@ -276,6 +307,33 @@ mod tests {
         assert!(!list.command.mutates_state());
         let search = Cli::try_parse_from(["stout", "search", "jq"]).unwrap();
         assert!(!search.command.mutates_state());
+    }
+
+    #[test]
+    fn prefix_mutating_commands_take_the_operation_lock() {
+        use clap::Parser;
+
+        for args in [
+            vec!["stout", "install", "jq"],
+            vec!["stout", "uninstall", "jq"],
+            vec!["stout", "upgrade"],
+            vec!["stout", "bundle", "install"],
+            vec!["stout", "snapshot", "restore", "s"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(cli.command.locks_prefix(), "{args:?}");
+        }
+
+        // Read-only and long-running commands must not hold the prefix lock.
+        for args in [
+            vec!["stout", "list"],
+            vec!["stout", "search", "jq"],
+            vec!["stout", "audit"],
+            vec!["stout", "mirror", "serve", "/tmp/m"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(!cli.command.locks_prefix(), "{args:?}");
+        }
     }
 
     #[test]

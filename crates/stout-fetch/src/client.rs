@@ -371,7 +371,21 @@ impl DownloadClient {
                 );
                 self.cache
                     .remove_bottle(name, version, platform, revision, source_key)?;
+            } else if self
+                .cache
+                .recorded_hash(&path)
+                .is_some_and(|recorded| recorded.eq_ignore_ascii_case(expected_sha256))
+            {
+                // The digest was verified while streaming this exact file into
+                // the cache; reuse it instead of re-reading the bottle.
+                debug!("Using cached bottle for {} (recorded digest)", name);
+                return Ok(path);
             } else if crate::verify::verify_sha256(&path, expected_sha256).is_ok() {
+                // Backfill the sidecar so the next hit does not have to hash
+                // the file again.
+                if let Err(e) = self.cache.record_verified_hash(&path, expected_sha256) {
+                    debug!("Could not record cache digest for {}: {}", name, e);
+                }
                 debug!("Using cached bottle for {}", name);
                 return Ok(path);
             } else {
@@ -414,6 +428,17 @@ impl DownloadClient {
 
             match downloader.download(request).await {
                 Ok(path) => {
+                    // The streamed bytes were verified against
+                    // `expected_sha256`; remember that so later cache hits can
+                    // skip re-hashing the file.
+                    if !expected_sha256.is_empty() {
+                        if let Err(e) = self.cache.record_verified_hash(&path, expected_sha256) {
+                            debug!(
+                                "Could not record cache digest for {}-{}: {}",
+                                name, version, e
+                            );
+                        }
+                    }
                     info!("Downloaded {}-{}", name, version);
                     return Ok(path);
                 }

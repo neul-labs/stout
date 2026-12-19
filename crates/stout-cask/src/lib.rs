@@ -8,6 +8,8 @@
 //! - Cask state tracking
 //! - Linux app support (AppImage)
 
+mod archive;
+mod artifacts;
 mod download;
 mod error;
 mod install;

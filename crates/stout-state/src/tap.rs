@@ -42,23 +42,27 @@ impl Default for TapManager {
     }
 }
 
+impl crate::state_file::StateData for TapManager {
+    type Context = ();
+}
+
 impl TapManager {
     /// Path of the taps state file (`taps.toml` inside the stout dir).
     fn state_file(paths: &Paths) -> std::path::PathBuf {
         paths.stout_dir.join("taps.toml")
     }
 
+    fn file(paths: &Paths) -> crate::state_file::StateFile<Self> {
+        crate::state_file::StateFile::new(
+            Self::state_file(paths),
+            crate::state_file::Format::Toml,
+            crate::state_file::Privacy::Private,
+        )
+    }
+
     /// Load taps from file
     pub fn load(paths: &Paths) -> Result<Self> {
-        let taps_file = Self::state_file(paths);
-
-        if taps_file.exists() {
-            let contents = std::fs::read_to_string(&taps_file)?;
-            let manager: TapManager = toml::from_str(&contents)?;
-            Ok(manager)
-        } else {
-            Ok(Self::default())
-        }
+        Self::file(paths).load(&())
     }
 
     /// Save taps to file.
@@ -66,15 +70,7 @@ impl TapManager {
     /// Acquires the state lock for the duration of the write only. Use
     /// [`TapManager::update`] for an atomic read-modify-write.
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        crate::io::with_state_lock(Self::state_file(paths), |lock| {
-            self.save_locked(paths, lock)
-        })
-    }
-
-    /// Write the taps without acquiring the lock (the caller must hold it).
-    fn save_unlocked(&self, paths: &Paths) -> Result<()> {
-        let contents = toml::to_string_pretty(self)?;
-        crate::io::write_atomic_private(Self::state_file(paths), contents)
+        Self::file(paths).save(self, &())
     }
 
     /// Load the taps while holding the state lock, returning the guard
@@ -83,9 +79,7 @@ impl TapManager {
     /// Keep the returned [`StateLock`](crate::io::StateLock) alive for the whole
     /// read-modify-write and finish with [`save_locked`](Self::save_locked).
     pub fn load_locked(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
-        let lock = crate::io::StateLock::acquire(Self::state_file(paths))?;
-        let state = Self::load(paths)?;
-        Ok((lock, state))
+        Self::file(paths).load_locked(&())
     }
 
     /// Persist the taps without re-acquiring the lock.
@@ -93,8 +87,7 @@ impl TapManager {
     /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
     /// for the same paths.
     pub fn save_locked(&self, paths: &Paths, lock: &crate::io::StateLock) -> Result<()> {
-        lock.ensure_guards(Self::state_file(paths))?;
-        self.save_unlocked(paths)
+        Self::file(paths).save_locked(self, lock, &())
     }
 
     /// Atomically load, mutate and save the taps while holding the state lock
@@ -106,11 +99,7 @@ impl TapManager {
     where
         F: FnOnce(&mut Self),
     {
-        Self::update_with(paths, |state| {
-            f(state);
-            Ok(())
-        })
-        .map(|(state, ())| state)
+        Self::file(paths).update(&(), f)
     }
 
     /// Fallible variant of [`update`](Self::update): the closure may fail (and
@@ -120,19 +109,12 @@ impl TapManager {
     where
         F: FnOnce(&mut Self) -> Result<T>,
     {
-        crate::io::with_state_lock(Self::state_file(paths), |lock| {
-            let mut state = Self::load(paths)?;
-            let out = f(&mut state)?;
-            state.save_locked(paths, lock)?;
-            Ok((state, out))
-        })
+        Self::file(paths).update_with(&(), f)
     }
 
     /// Async counterpart of [`load_locked`](Self::load_locked).
     pub async fn load_locked_async(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
-        let lock = crate::io::StateLock::acquire_async(Self::state_file(paths)).await?;
-        let state = Self::load(paths)?;
-        Ok((lock, state))
+        Self::file(paths).load_locked_async(&()).await
     }
 
     /// Async counterpart of [`update`](Self::update).
@@ -140,12 +122,7 @@ impl TapManager {
     where
         F: FnOnce(&mut Self),
     {
-        Self::update_with_async(paths, |state| {
-            f(state);
-            Ok(())
-        })
-        .await
-        .map(|(state, ())| state)
+        Self::file(paths).update_async(&(), f).await
     }
 
     /// Async counterpart of [`update_with`](Self::update_with).
@@ -153,13 +130,7 @@ impl TapManager {
     where
         F: FnOnce(&mut Self) -> Result<T>,
     {
-        crate::io::with_state_lock_async(Self::state_file(paths), |lock| {
-            let mut state = Self::load(paths)?;
-            let out = f(&mut state)?;
-            state.save_locked(paths, lock)?;
-            Ok((state, out))
-        })
-        .await
+        Self::file(paths).update_with_async(&(), f).await
     }
 
     /// Add a tap

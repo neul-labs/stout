@@ -4,7 +4,7 @@ use crate::detect_artifact_type_from_cask;
 use crate::download::{download_cask_artifact, ArtifactType};
 use crate::error::{Error, Result};
 use crate::state::{now_timestamp, InstalledArtifact, InstalledCask, InstalledCasks};
-use crate::uninstall::collect_zap_artifacts;
+use crate::uninstall::{collect_zap_artifacts, uninstall_directives};
 use std::path::{Path, PathBuf};
 use stout_index::Cask;
 use tracing::{debug, warn};
@@ -254,6 +254,23 @@ pub async fn install_prepared_cask(
 
     let token = cask.token.clone();
 
+    // Snapshot the `uninstall: delete:` paths before installing. Only paths
+    // that did not already exist and are present afterwards were created by
+    // this install; they become the provenance used by uninstall.
+    let appdir = options
+        .appdir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/Applications"));
+    let delete_paths: Vec<(PathBuf, bool)> =
+        uninstall_directives(&cask, &paths.prefix, &appdir)
+            .delete
+            .into_iter()
+            .map(|path| {
+                let preexisting = path.symlink_metadata().is_ok();
+                (path, preexisting)
+            })
+            .collect();
+
     // Install based on platform and artifact type. The actual installation is
     // fully synchronous (hdiutil polling, multi-GB copies, interactive
     // prompts), so run it on the blocking pool: otherwise it blocks a tokio
@@ -276,6 +293,23 @@ pub async fn install_prepared_cask(
     let install_result = install.path;
     let pkg_receipts = install.pkg_receipts;
     let mut artifacts = install.artifacts;
+
+    // Record `uninstall: delete:` paths that exist now so uninstall can prove
+    // this cask created them instead of trusting the live (mutable) definition.
+    for (path, preexisting) in delete_paths {
+        if path.symlink_metadata().is_err() {
+            continue;
+        }
+        if artifacts.iter().any(|artifact| artifact.installed_path == path) {
+            continue;
+        }
+        artifacts.push(InstalledArtifact {
+            artifact_type: "uninstall".to_string(),
+            source: String::new(),
+            installed_path: path,
+            preexisting,
+        });
+    }
 
     // Record zap paths (preferences/caches) resolved from cask metadata so that
     // `uninstall --zap` can remove them later without the cask definition.

@@ -449,22 +449,19 @@ pub async fn run_auto_sync(paths: &Paths) -> Result<usize> {
     Ok(applied)
 }
 
-/// Detect and apply drift silently, returning a description of each change applied.
+/// Apply a previously detected set of drift changes.
 ///
-/// Unlike `run_auto_sync`, this does not print any output — the caller
-/// controls formatting. Returns a vec of human-readable change descriptions.
-pub async fn fix_drift(paths: &Paths) -> Result<Vec<String>> {
-    let mut installed = InstalledPackages::load(paths)?;
-    let changes = detect_drift(&installed, paths)?;
-
+/// Callers that need the reported drift and the applied changes to agree (for
+/// example `doctor`) should call [`detect_drift`] once and pass the result
+/// here, instead of re-scanning the Cellar.
+pub async fn apply_drift_changes(paths: &Paths, changes: &[DriftChange]) -> Result<Vec<String>> {
     if changes.is_empty() {
         return Ok(Vec::new());
     }
 
+    let mut installed = InstalledPackages::load(paths)?;
     let descriptions: Vec<String> = changes.iter().map(describe_change).collect();
-
-    apply_changes(&mut installed, &changes, paths, true)?;
-
+    apply_changes(&mut installed, changes, paths, true)?;
     Ok(descriptions)
 }
 

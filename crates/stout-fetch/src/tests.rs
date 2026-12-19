@@ -106,8 +106,12 @@ fn test_cache_revision_separates_entries() {
     let tmp = tempdir().unwrap();
     let cache = DownloadCache::new(tmp.path());
 
-    let r0 = cache.bottle_path("wget", "1.0.0", "linux", 0, "src").unwrap();
-    let r1 = cache.bottle_path("wget", "1.0.0", "linux", 1, "src").unwrap();
+    let r0 = cache
+        .bottle_path("wget", "1.0.0", "linux", 0, "src")
+        .unwrap();
+    let r1 = cache
+        .bottle_path("wget", "1.0.0", "linux", 1, "src")
+        .unwrap();
 
     // Same version but different revisions must not collide.
     assert_ne!(r0, r1);
@@ -119,7 +123,9 @@ fn test_cache_revision_separates_entries() {
     assert_eq!(std::fs::read(&r1).unwrap(), b"rev1");
 
     // Removing one revision leaves the other intact.
-    cache.remove_bottle("wget", "1.0.0", "linux", 0, "src").unwrap();
+    cache
+        .remove_bottle("wget", "1.0.0", "linux", 0, "src")
+        .unwrap();
     assert!(!r0.exists());
     assert!(r1.exists());
 }
@@ -143,6 +149,43 @@ fn test_cache_source_separates_entries() {
     std::fs::write(&from_a, b"a").unwrap();
     assert!(cache.has_bottle("wget", "1.0.0", "linux", 0, "sha256:aaaa"));
     assert!(!cache.has_bottle("wget", "1.0.0", "linux", 0, "sha256:bbbb"));
+}
+
+#[test]
+fn test_cache_records_verified_hash() {
+    let tmp = tempdir().unwrap();
+    let cache = DownloadCache::new(tmp.path());
+    let digest = sha256_bytes(b"bottle bytes");
+
+    let path = cache
+        .bottle_path("wget", "1.0.0", "x86_64_linux", 0, "sha256:src")
+        .unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"bottle bytes").unwrap();
+
+    assert_eq!(cache.recorded_hash(&path), None);
+    cache.record_verified_hash(&path, &digest).unwrap();
+    assert_eq!(cache.recorded_hash(&path).as_deref(), Some(digest.as_str()));
+
+    // Removing the entry also drops the sidecar.
+    cache
+        .remove_bottle("wget", "1.0.0", "x86_64_linux", 0, "sha256:src")
+        .unwrap();
+    assert_eq!(cache.recorded_hash(&path), None);
+}
+
+#[test]
+fn test_cache_rejects_malformed_hash() {
+    let tmp = tempdir().unwrap();
+    let cache = DownloadCache::new(tmp.path());
+    let path = cache
+        .bottle_path("wget", "1.0.0", "linux", 0, "src")
+        .unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"x").unwrap();
+
+    assert!(cache.record_verified_hash(&path, "not-a-hash").is_err());
+    assert_eq!(cache.recorded_hash(&path), None);
 }
 
 // ============================================================================

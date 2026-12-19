@@ -1,7 +1,8 @@
 //! Uses command - show packages that depend on a given package
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
+use super::depgraph::reverse_dep_bfs;
 use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
@@ -133,29 +134,27 @@ fn find_recursive_dependents(
     dep_types: &[DependencyType],
     only_installed: bool,
 ) -> Result<Vec<Dependent>> {
-    let mut visited = HashSet::new();
-    visited.insert(formula.to_string());
-    let mut queue = VecDeque::new();
-    queue.push_back(formula.to_string());
-    let mut all_dependents = Vec::new();
+    let discovered = reverse_dep_bfs(
+        formula,
+        |current| {
+            Ok(db
+                .get_dependents(current, dep_types)?
+                .into_iter()
+                .map(|dep| (dep.formula, dep.dep_type))
+                .collect())
+        },
+        // Always traverse, even through an uninstalled intermediate: it can
+        // still depend on installed packages further up the chain. Only the
+        // *output* is filtered by `--installed`.
+        |_| true,
+    )?;
 
-    while let Some(current) = queue.pop_front() {
-        let dependents = db.get_dependents(&current, dep_types)?;
-        for dep in dependents {
-            // Always traverse, even through an uninstalled intermediate: it
-            // can still depend on installed packages further up the chain.
-            // Only the *output* is filtered by `--installed`.
-            if visited.insert(dep.formula.clone()) {
-                if !only_installed || installed.is_installed(&dep.formula) {
-                    all_dependents.push(Dependent {
-                        formula: dep.formula.clone(),
-                        dep_type: dep.dep_type,
-                    });
-                }
-                queue.push_back(dep.formula.clone());
-            }
-        }
-    }
-
-    Ok(all_dependents)
+    Ok(discovered
+        .into_iter()
+        .filter(|node| !only_installed || installed.is_installed(&node.name))
+        .map(|node| Dependent {
+            formula: node.name,
+            dep_type: node.edge,
+        })
+        .collect())
 }

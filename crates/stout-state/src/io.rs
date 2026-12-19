@@ -28,8 +28,10 @@ use tempfile::NamedTempFile;
 /// Default time to wait for a contended state lock before giving up.
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A lock file older than this is assumed to be from a crashed process and is
-/// broken automatically.
+/// On non-Unix platforms (where a `create_new` lock file is used instead of
+/// `flock`), a lock file older than this is assumed to be from a crashed
+/// process and is broken automatically. Unix uses `flock`, which the kernel
+/// releases on process exit, so it never needs staleness breaking.
 pub const STALE_LOCK_AGE: Duration = Duration::from_secs(60);
 
 /// Write `contents` to `path` atomically.

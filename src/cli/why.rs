@@ -1,11 +1,12 @@
 //! Why command - show why a package is installed (reverse dependency chain)
 
+use super::depgraph::{path_to, reverse_dep_bfs};
 use super::CliContext;
 use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use stout_index::{Database, DependencyType};
 use stout_state::InstalledPackages;
 
@@ -86,7 +87,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     // Find dependency paths from requested packages to this formula
-    let dep_paths = find_dependency_paths(&args.formula, &installed, Some(&db), args.all);
+    let dep_paths = find_dependency_paths(&args.formula, &installed, Some(&db), args.all)?;
 
     if args.json {
         let output = WhyJson {
@@ -129,9 +130,7 @@ fn find_dependency_paths(
     installed: &InstalledPackages,
     db: Option<&Database>,
     find_all: bool,
-) -> Vec<Vec<String>> {
-    let mut paths = Vec::new();
-
+) -> Result<Vec<Vec<String>>> {
     // Build reverse dependency map: package -> packages that depend on it
     let mut reverse_deps: HashMap<String, Vec<String>> = HashMap::new();
     for (name, pkg) in installed.packages.iter() {
@@ -167,61 +166,54 @@ fn find_dependency_paths(
         }
     }
 
-    // BFS from target to find paths to requested packages
-    let mut queue: VecDeque<Vec<String>> = VecDeque::new();
-    let mut visited: HashSet<String> = HashSet::new();
+    // BFS from target over reverse dependencies. The shared traversal keeps a
+    // global visited set even for `--all`: revisiting converging nodes would
+    // enumerate exponentially many duplicate paths on a DAG, while the set of
+    // requested root causes is reached either way.
+    let discovered = reverse_dep_bfs(
+        target,
+        |current| {
+            Ok(reverse_deps
+                .get(current)
+                .map(|dependents| {
+                    dependents
+                        .iter()
+                        .map(|dependent| (dependent.clone(), ()))
+                        .collect()
+                })
+                .unwrap_or_default())
+        },
+        |dependent| {
+            find_all
+                || !installed
+                    .get(dependent)
+                    .is_some_and(|pkg| pkg.requested)
+        },
+    )?;
 
-    queue.push_back(vec![target.to_string()]);
+    // Parent links form the BFS tree; a requested package's first discovery is
+    // its shortest path from the target.
+    let mut parents = HashMap::new();
+    for node in &discovered {
+        parents.insert(node.name.clone(), node.parent.clone());
+    }
 
-    while let Some(current_path) = queue.pop_front() {
-        let current = current_path
-            .last()
-            .expect("current_path should always have at least one element");
-
-        // Keep a global visited set even for `--all`. Revisiting converging
-        // nodes enumerates exponentially many duplicate paths on a DAG, while
-        // the set of requested root causes is reached either way.
-        if visited.contains(current) {
-            continue;
-        }
-        visited.insert(current.clone());
-
-        // Check if this is a requested package
-        if let Some(pkg) = installed.get(current) {
-            if pkg.requested {
-                paths.push(current_path.clone());
-                if !find_all {
-                    // Found shortest path, but continue to find other root causes
-                    continue;
-                }
-            }
-        }
-
-        // Add packages that depend on current
-        if let Some(dependents) = reverse_deps.get(current) {
-            for dependent in dependents {
-                if !current_path.contains(dependent) {
-                    // Avoid cycles
-                    let mut new_path = current_path.clone();
-                    new_path.push(dependent.clone());
-                    queue.push_back(new_path);
-                }
+    let mut paths = Vec::new();
+    for node in &discovered {
+        let requested = installed
+            .get(&node.name)
+            .is_some_and(|pkg| pkg.requested);
+        if requested {
+            if let Some(path) = path_to(target, &node.name, &parents) {
+                paths.push(path);
             }
         }
     }
 
-    // Reverse paths so they go from root -> target
-    for path in &mut paths {
-        path.reverse();
-    }
-
-    // Sort by length (shortest first)
+    // Sort by length (shortest first) and deduplicate.
     paths.sort_by_key(|p| p.len());
-
-    // Deduplicate
     paths.dedup();
-
-    paths
+    Ok(paths)
 }
 
 /// Print a dependency path with nice formatting

@@ -19,11 +19,10 @@ const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 const MAX_VULN_DB_COMPRESSED: u64 = 512 * 1024 * 1024;
 const MAX_VULN_DB_DECOMPRESSED: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Decompress a zstd file, rejecting output larger than
+/// Decompress a zstd stream, rejecting output larger than
 /// [`MAX_VULN_DB_DECOMPRESSED`].
-fn decode_zstd_capped(path: &Path) -> Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
-    let decoder = zstd::Decoder::new(file).map_err(|e| Error::Decompress(e.to_string()))?;
+fn decode_zstd_reader<R: Read>(reader: R) -> Result<Vec<u8>> {
+    let decoder = zstd::Decoder::new(reader).map_err(|e| Error::Decompress(e.to_string()))?;
     let mut out = Vec::new();
     decoder
         .take(MAX_VULN_DB_DECOMPRESSED + 1)
@@ -57,6 +56,7 @@ fn verify_sqlite_bytes(data: &[u8]) -> Result<()> {
 ///
 /// Delegates to [`stout_state::write_atomic`] so every crate shares a single
 /// crash-safe writer (temp file + fsync + rename + parent-directory fsync).
+#[cfg(test)]
 fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     stout_state::write_atomic(path, data).map_err(Error::from)
 }
@@ -161,7 +161,10 @@ impl VulnDatabase {
         debug!("Opening vulnerability database at {:?}", path);
 
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::configure(conn)
+    }
 
+    fn configure(conn: Connection) -> Result<Self> {
         // Enable query optimization
         conn.execute_batch(
             "PRAGMA query_only = ON;
@@ -172,25 +175,77 @@ impl VulnDatabase {
         Ok(Self { conn })
     }
 
-    /// Open from a compressed database file
-    pub async fn open_compressed(
+    /// Install a verified, decompressed database and return a connection to
+    /// the exact bytes that were checked.
+    ///
+    /// The database is written to a private temp file, opened read-only, and
+    /// only then renamed into place. Opening before the rename means a
+    /// concurrent process cannot swap `db_path` between verification and
+    /// `Connection::open`, and the random temp name (mode 0600) makes the file
+    /// we open unguessable.
+    fn install_verified(decompressed: &[u8], db_path: &Path) -> Result<Self> {
+        verify_sqlite_bytes(decompressed)?;
+
+        let dir = db_path.parent().filter(|p| !p.as_os_str().is_empty());
+        let dir = dir.unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(dir)?;
+
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(decompressed)?;
+        tmp.as_file().sync_all()?;
+
+        let conn = Connection::open_with_flags(tmp.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let db = Self::configure(conn)?;
+
+        // On Unix an open file can be renamed without invalidating the
+        // descriptor, so publish only after the verified inode is open.
+        #[cfg(not(windows))]
+        {
+            tmp.persist(db_path).map_err(|e| Error::Io(e.error))?;
+            stout_state::sync_dir(dir);
+            debug!("Installed verified vulnerability database at {:?}", db_path);
+            Ok(db)
+        }
+
+        // Windows refuses to rename an open file: close the connection, then
+        // reopen the published path.
+        #[cfg(windows)]
+        {
+            drop(db);
+            tmp.persist(db_path).map_err(|e| Error::Io(e.error))?;
+            stout_state::sync_dir(dir);
+            Self::open_path(db_path)
+        }
+    }
+
+    /// Open from a compressed database file, authenticated by
+    /// `expected_sha256` (the digest of the compressed bytes).
+    pub fn open_compressed(
         compressed_path: &Path,
+        expected_sha256: &str,
         config: VulnDatabaseConfig,
     ) -> Result<Self> {
         let db_path = config.cache_dir.join("vulnerabilities.db");
 
-        // Ensure cache directory exists
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        // Read once, hash and decompress the same buffer: reopening the path
+        // after verification would let the file change underneath us.
+        let compressed = std::fs::read(compressed_path)?;
+        if compressed.len() as u64 > MAX_VULN_DB_COMPRESSED {
+            return Err(Error::Decompress(format!(
+                "database exceeds the {} byte compressed limit",
+                MAX_VULN_DB_COMPRESSED
+            )));
+        }
+        let actual = hex::encode(Sha256::digest(&compressed));
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            return Err(Error::ChecksumMismatch {
+                expected: expected_sha256.to_ascii_lowercase(),
+                actual,
+            });
         }
 
-        // Decompress the database (size-capped against bomb inputs)
-        let decompressed = decode_zstd_capped(compressed_path)?;
-        verify_sqlite_bytes(&decompressed)?;
-
-        atomic_write(&db_path, &decompressed)?;
-
-        Self::open_path(&db_path)
+        let decompressed = decode_zstd_reader(std::io::Cursor::new(compressed))?;
+        Self::install_verified(&decompressed, &db_path)
     }
 
     /// Download and open the latest vulnerability database
@@ -267,14 +322,19 @@ impl VulnDatabase {
             }
         }
 
-        // Decompress from the downloaded file (size-capped).
-        let decompressed = decode_zstd_capped(tmp.path())?;
-        verify_sqlite_bytes(&decompressed)?;
+        // Decompress from the already-open temp file, not by re-resolving its
+        // path: the bytes we hashed are the bytes we audit.
+        let decompressed = {
+            use std::io::Seek;
+            let mut file = tmp.as_file();
+            file.seek(std::io::SeekFrom::Start(0))?;
+            decode_zstd_reader(file)?
+        };
 
-        // Write the database atomically so a crash never leaves a partial file.
-        atomic_write(&db_path, &decompressed)?;
-
-        Self::open_path(&db_path)
+        // Verify, then install and open the same bytes. A crash never leaves a
+        // partial database and a concurrent swap of `db_path` cannot substitute
+        // a different file for the one we audited.
+        Self::install_verified(&decompressed, &db_path)
     }
 
     /// Check if the database exists
@@ -499,5 +559,44 @@ mod tests {
             "unexpected temp files: {:?}",
             leftovers
         );
+    }
+
+    #[test]
+    fn open_compressed_requires_the_expected_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("vulnerabilities.db");
+        {
+            let conn = Connection::open(&source).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+                 INSERT INTO meta VALUES ('version', 'test');",
+            )
+            .unwrap();
+        }
+        let raw = std::fs::read(&source).unwrap();
+        let compressed = zstd::encode_all(std::io::Cursor::new(&raw), 3).unwrap();
+        let compressed_path = dir.path().join("vulnerabilities.db.zst");
+        std::fs::write(&compressed_path, &compressed).unwrap();
+        let digest = sha256_hex(&compressed);
+
+        let config = VulnDatabaseConfig {
+            base_url: "https://example.invalid".to_string(),
+            cache_dir: dir.path().join("cache"),
+            auto_update: false,
+        };
+
+        let err = match VulnDatabase::open_compressed(
+            &compressed_path,
+            &"0".repeat(64),
+            config.clone(),
+        ) {
+            Err(err) => err,
+            Ok(_) => panic!("a wrong digest must be rejected"),
+        };
+        assert!(matches!(err, Error::ChecksumMismatch { .. }), "{err}");
+
+        let db = VulnDatabase::open_compressed(&compressed_path, &digest, config).unwrap();
+        assert_eq!(db.version().unwrap(), "test");
+        assert!(dir.path().join("cache/vulnerabilities.db").exists());
     }
 }

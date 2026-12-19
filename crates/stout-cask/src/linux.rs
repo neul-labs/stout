@@ -1,10 +1,11 @@
 //! Linux-specific cask installation (AppImage)
 
+use crate::archive::{extract_archive, find_executable, find_file_by_extension, token_temp_dir};
 use crate::download::ArtifactType;
 use crate::error::{Error, Result};
 use crate::install::{ArtifactInstall, CaskInstallOptions};
 use crate::state::InstalledArtifact;
-use crate::{validate_archive_members, validate_token, verify_extracted_tree};
+use crate::{validate_token, TempDirGuard};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use stout_index::Cask;
@@ -47,43 +48,23 @@ fn install_appimage_sync(
     validate_token(token)?;
 
     // Determine install location
-    let appimage_dir = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("~/.local/share"))
-        .join("stout")
-        .join("appimages");
-    std::fs::create_dir_all(&appimage_dir)?;
-
-    let dest = appimage_dir.join(format!("{}.AppImage", token));
+    let (dest, bin_link) = artifact_paths(token);
+    let appimage_dir = dest
+        .parent()
+        .expect("artifact_paths always returns a file path");
+    std::fs::create_dir_all(appimage_dir)?;
 
     // Copy AppImage. `fs::copy` truncates, so refuse to clobber an existing
     // installation unless --force was requested.
-    if dest.exists() {
-        if !options.force {
-            return Err(Error::InstallFailed(format!(
-                "{} is already installed at {} (use --force to overwrite)",
-                token,
-                dest.display()
-            )));
-        }
-        std::fs::remove_file(&dest)?;
-    }
-
     info!("Installing {} to {}", token, dest.display());
-    std::fs::copy(appimage_path, &dest)?;
-
-    // Make executable
-    let mut perms = std::fs::metadata(&dest)?.permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&dest, perms)?;
+    install_executable_copy(token, appimage_path, &dest, options)?;
 
     // Create symlink in ~/.local/bin
-    let bin_dir = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("~"))
-        .join(".local")
-        .join("bin");
-    std::fs::create_dir_all(&bin_dir)?;
+    let bin_dir = bin_link
+        .parent()
+        .expect("artifact_paths always returns a file path");
+    std::fs::create_dir_all(bin_dir)?;
 
-    let bin_link = bin_dir.join(token);
     // Never clobber a user's own file/link without --force. A stale link to our
     // own AppImage may be replaced silently (this is a reinstall/upgrade).
     match std::fs::symlink_metadata(&bin_link) {
@@ -163,75 +144,11 @@ fn install_from_archive_sync(
     // A unique, 0700 temp directory avoids the predictable-name attack where
     // another local user pre-creates `stout-<token>` with files that would then
     // be picked up and installed (or executed).
-    let temp = tempfile::Builder::new()
-        .prefix(&format!("stout-{}-", token))
-        .tempdir()?;
-    let temp_dir = temp.path().to_path_buf();
+    let temp_dir = token_temp_dir(token)?;
+    let _guard = TempDirGuard(temp_dir.clone());
 
-    if artifact_type == ArtifactType::TarGz {
-        // In-process, symlink-aware extraction. `tar::Archive::unpack` would
-        // create symlinks with their raw target, letting a later member write
-        // through them and escape the temp directory.
-        crate::extract_tar_gz_safely(archive_path, &temp_dir)?;
-        verify_extracted_tree(&temp_dir)?;
-    } else {
-        // Reject hostile member names before extracting anything.
-        match artifact_type {
-            ArtifactType::Zip => {
-                validate_archive_members("unzip", &["-Z1"], archive_path, &temp_dir)?
-            }
-            ArtifactType::TarBz2 | ArtifactType::TarXz => {
-                validate_archive_members("tar", &["-tf"], archive_path, &temp_dir)?
-            }
-            _ => {}
-        }
-
-        // Extract archive
-        let extract_args: Vec<&str> = match artifact_type {
-            ArtifactType::Zip => vec!["-xf"],
-            ArtifactType::TarBz2 => vec!["-xjf"],
-            ArtifactType::TarXz => vec!["-xJf"],
-            _ => {
-                return Err(Error::UnsupportedPlatform(
-                    "Unknown archive type".to_string(),
-                ))
-            }
-        };
-
-        let cmd = if artifact_type == ArtifactType::Zip {
-            "unzip"
-        } else {
-            "tar"
-        };
-
-        let output = if artifact_type == ArtifactType::Zip {
-            stout_util::tool_command("unzip")
-                .args(["-q", "-o"])
-                .arg(archive_path)
-                .args(["-d"])
-                .arg(&temp_dir)
-                .output()
-        } else {
-            stout_util::tool_command("tar")
-                .args(&extract_args)
-                .arg(archive_path)
-                .args(["-C"])
-                .arg(&temp_dir)
-                .output()
-        }
-        .map_err(|e| Error::CommandFailed {
-            cmd: cmd.to_string(),
-            message: e.to_string(),
-        })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(Error::InstallFailed(format!("Extract failed: {}", stderr)));
-        }
-
-        // Refuse symlinks that point outside the extraction directory.
-        verify_extracted_tree(&temp_dir)?;
-    }
+    // Extract archive (validates member names and the extracted tree).
+    extract_archive(archive_path, artifact_type, &temp_dir)?;
 
     // Look for AppImage or executable
     if let Some(appimage) = find_file_by_extension(&temp_dir, "AppImage")? {
@@ -240,30 +157,13 @@ fn install_from_archive_sync(
 
     // Look for executable binary
     if let Some(binary) = find_executable(&temp_dir, token)? {
-        let bin_dir = dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("~"))
-            .join(".local")
-            .join("bin");
-        std::fs::create_dir_all(&bin_dir)?;
+        let (_, dest) = artifact_paths(token);
+        let bin_dir = dest
+            .parent()
+            .expect("artifact_paths always returns a file path");
+        std::fs::create_dir_all(bin_dir)?;
 
-        let dest = bin_dir.join(token);
-        if dest.exists() {
-            if !options.force {
-                return Err(Error::InstallFailed(format!(
-                    "{} already exists at {} (use --force to overwrite)",
-                    token,
-                    dest.display()
-                )));
-            }
-            std::fs::remove_file(&dest)?;
-        }
-
-        std::fs::copy(&binary, &dest)?;
-
-        // Make executable
-        let mut perms = std::fs::metadata(&dest)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&dest, perms)?;
+        install_executable_copy(token, &binary, &dest, options)?;
 
         let artifacts = vec![InstalledArtifact {
             artifact_type: "binary".to_string(),
@@ -279,94 +179,54 @@ fn install_from_archive_sync(
     ))
 }
 
-/// Find a file by extension in a directory (recursive)
-fn find_file_by_extension(dir: &Path, ext: &str) -> Result<Option<PathBuf>> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        // Do not follow symlinks: an archive can contain a link back to an
-        // ancestor (`sub/up -> ..`) that would recurse forever, and following
-        // links could escape the extraction directory.
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(_) => continue,
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-
-        if meta.is_file() {
-            if let Some(file_ext) = path.extension() {
-                if file_ext == ext {
-                    return Ok(Some(path));
-                }
-            }
-            // Also check if filename ends with extension (e.g., "foo.AppImage")
-            if path.to_string_lossy().ends_with(&format!(".{}", ext)) {
-                return Ok(Some(path));
-            }
-        } else if meta.is_dir() {
-            if let Some(found) = find_file_by_extension(&path, ext)? {
-                return Ok(Some(found));
-            }
-        }
+/// Default root directory for an artifact kind on Linux.
+fn default_artifact_root(kind: &str) -> PathBuf {
+    match kind {
+        "appimage" => dirs::data_dir()
+            .unwrap_or_else(|| PathBuf::from("~/.local/share"))
+            .join("stout")
+            .join("appimages"),
+        _ => dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("~"))
+            .join(".local")
+            .join("bin"),
     }
-    Ok(None)
 }
 
-/// Find an executable in a directory
-fn find_executable(dir: &Path, preferred_name: &str) -> Result<Option<PathBuf>> {
-    // First try to find one with the preferred name
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(_) => continue,
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-
-        if meta.is_file() {
-            let name = path.file_name().unwrap().to_string_lossy();
-            if name.to_lowercase() == preferred_name.to_lowercase() && is_executable(&path) {
-                return Ok(Some(path));
-            }
-        } else if meta.is_dir() {
-            if let Some(found) = find_executable(&path, preferred_name)? {
-                return Ok(Some(found));
-            }
-        }
-    }
-
-    // Fall back to any executable
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(_) => continue,
-        };
-        if meta.is_file() && is_executable(&path) {
-            return Ok(Some(path));
-        }
-    }
-
-    Ok(None)
+/// Canonical install locations for a Linux cask: the AppImage and its
+/// `~/.local/bin` wrapper.
+fn artifact_paths(token: &str) -> (PathBuf, PathBuf) {
+    (
+        default_artifact_root("appimage").join(format!("{}.AppImage", token)),
+        default_artifact_root("binary").join(token),
+    )
 }
 
-/// Check if a file is executable
-fn is_executable(path: &Path) -> bool {
-    if let Ok(metadata) = std::fs::metadata(path) {
-        let mode = metadata.permissions().mode();
-        mode & 0o111 != 0
-    } else {
-        false
+/// Copy `source` to `dest` as an executable, refusing to clobber an existing
+/// path unless `--force` was requested.
+fn install_executable_copy(
+    token: &str,
+    source: &Path,
+    dest: &Path,
+    options: &CaskInstallOptions,
+) -> Result<()> {
+    if dest.exists() {
+        if !options.force {
+            return Err(Error::InstallFailed(format!(
+                "{} already exists at {} (use --force to overwrite)",
+                token,
+                dest.display()
+            )));
+        }
+        std::fs::remove_file(dest)?;
     }
+
+    std::fs::copy(source, dest)?;
+
+    let mut perms = std::fs::metadata(dest)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(dest, perms)?;
+    Ok(())
 }
 
 /// Derive the paths a Linux cask would install without actually installing it.
@@ -376,22 +236,12 @@ fn is_executable(path: &Path) -> bool {
 /// returned; uninstall skips paths that do not exist.
 pub(crate) fn derive_installed_artifacts(
     cask: &Cask,
-    _prefix: &Path,
-    _appdir: &Path,
+    prefix: &Path,
+    appdir: &Path,
 ) -> Vec<InstalledArtifact> {
     let token = &cask.token;
-    let appimage = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("~/.local/share"))
-        .join("stout")
-        .join("appimages")
-        .join(format!("{}.AppImage", token));
-    let bin_link = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("~"))
-        .join(".local")
-        .join("bin")
-        .join(token);
-
-    vec![
+    let (appimage, bin_link) = artifact_paths(token);
+    let canonical = vec![
         InstalledArtifact {
             artifact_type: "appimage".to_string(),
             source: token.clone(),
@@ -404,5 +254,20 @@ pub(crate) fn derive_installed_artifacts(
             installed_path: bin_link,
             preexisting: false,
         },
-    ]
+    ];
+
+    crate::artifacts::derive_installed_artifacts(
+        cask,
+        &crate::artifacts::Destinations {
+            prefix: prefix.to_path_buf(),
+            bin_dir: default_artifact_root("binary"),
+            appdir: appdir.to_path_buf(),
+            home: None,
+            home_fallback_only_if_missing: true,
+            canonical,
+            // Linux casks are installed into canonical locations; the artifact
+            // stanzas in the index describe the container, not extra paths.
+            derive_stanzas: false,
+        },
+    )
 }

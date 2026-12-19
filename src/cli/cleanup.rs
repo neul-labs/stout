@@ -12,7 +12,7 @@ use stout_install::cellar::scan_cellar_package;
 use stout_state::{version_string, InstalledPackages, Paths};
 
 use super::CliContext;
-use crate::cli::util::format_bytes;
+use humansize::{format_size, BINARY};
 
 /// Default cleanup age in days (same as Homebrew's HOMEBREW_CLEANUP_MAX_AGE_DAYS)
 const DEFAULT_CLEANUP_DAYS: u64 = 120;
@@ -92,7 +92,7 @@ pub async fn run(args: Args) -> Result<()> {
                     crate::outln!(
                         "  {} Removed stale downloads: {}",
                         style("✓").green(),
-                        format_bytes(freed)
+                        format_size(freed, BINARY)
                     );
                     total_freed += freed;
                 }
@@ -116,7 +116,7 @@ pub async fn run(args: Args) -> Result<()> {
                 crate::outln!(
                     "  {} Removed stale cask artifacts: {}",
                     style("✓").green(),
-                    format_bytes(freed)
+                    format_size(freed, BINARY)
                 );
                 total_freed += freed;
             }
@@ -141,7 +141,7 @@ pub async fn run(args: Args) -> Result<()> {
             crate::outln!(
                 "\n{} Would free {} ({} items)",
                 style("Dry run:").yellow(),
-                format_bytes(total_freed),
+                format_size(total_freed, BINARY),
                 items_removed
             );
         } else {
@@ -151,7 +151,7 @@ pub async fn run(args: Args) -> Result<()> {
         crate::outln!(
             "\n{} Freed {}",
             style("Cleaned up").green().bold(),
-            format_bytes(total_freed)
+            format_size(total_freed, BINARY)
         );
     } else {
         crate::outln!("\n{}", style("Nothing to clean up.").dim());
@@ -208,20 +208,20 @@ fn clean_files(
                     "  {} {} ({}, {} days old)",
                     style("Would remove:").yellow(),
                     filename,
-                    format_bytes(size),
+                    format_size(size, BINARY),
                     age.as_secs() / 86400
                 ),
                 _ if dry_run => crate::outln!(
                     "  {} {} ({})",
                     style("Would remove:").yellow(),
                     filename,
-                    format_bytes(size)
+                    format_size(size, BINARY)
                 ),
                 _ => crate::outln!(
                     "  {} Removed {} ({})",
                     style("✓").green(),
                     filename,
-                    format_bytes(size)
+                    format_size(size, BINARY)
                 ),
             }
         }
@@ -254,7 +254,7 @@ fn clean_json_cache(paths: &Paths, dry_run: bool) -> Result<(u64, usize)> {
         crate::outln!(
             "  {} Cleared JSON cache: {}",
             style("✓").green(),
-            format_bytes(total_size)
+            format_size(total_size, BINARY)
         );
     }
 
@@ -387,7 +387,7 @@ fn scrub_old_versions_with_grace(
                     style("Would remove:").yellow(),
                     pkg_name,
                     version,
-                    format_bytes(size)
+                    format_size(size, BINARY)
                 );
             } else {
                 // Unlink first: a symlink for a file that exists in this old
@@ -401,7 +401,7 @@ fn scrub_old_versions_with_grace(
                     style("✓").green(),
                     pkg_name,
                     version,
-                    format_bytes(size)
+                    format_size(size, BINARY)
                 );
             }
         }

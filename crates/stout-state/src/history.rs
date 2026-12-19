@@ -59,18 +59,22 @@ pub struct PackageHistory {
     pub packages: HashMap<String, Vec<HistoryEntry>>,
 }
 
+impl crate::state_file::StateData for PackageHistory {
+    type Context = ();
+}
+
 impl PackageHistory {
+    fn file(paths: &Paths) -> crate::state_file::StateFile<Self> {
+        crate::state_file::StateFile::new(
+            paths.history_file(),
+            crate::state_file::Format::Json,
+            crate::state_file::Privacy::Shared,
+        )
+    }
+
     /// Load history from file
     pub fn load(paths: &Paths) -> Result<Self> {
-        let file_path = paths.history_file();
-
-        if file_path.exists() {
-            let contents = std::fs::read_to_string(&file_path)?;
-            let history: PackageHistory = serde_json::from_str(&contents)?;
-            Ok(history)
-        } else {
-            Ok(Self::default())
-        }
+        Self::file(paths).load(&())
     }
 
     /// Save history to file.
@@ -80,13 +84,7 @@ impl PackageHistory {
     /// `load_locked`/`save_locked`); calling this while already holding the
     /// lock for the same file would double-lock and time out.
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        crate::io::with_state_lock(paths.history_file(), |lock| self.save_locked(paths, lock))
-    }
-
-    /// Write the history without acquiring the lock (the caller must hold it).
-    fn save_unlocked(&self, paths: &Paths) -> Result<()> {
-        let contents = serde_json::to_string_pretty(self)?;
-        crate::io::write_atomic(paths.history_file(), contents)
+        Self::file(paths).save(self, &())
     }
 
     /// Load the history while holding the state lock, returning the guard
@@ -95,9 +93,7 @@ impl PackageHistory {
     /// Keep the returned [`StateLock`](crate::io::StateLock) alive for the whole
     /// read-modify-write and finish with [`save_locked`](Self::save_locked).
     pub fn load_locked(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
-        let lock = crate::io::StateLock::acquire(paths.history_file())?;
-        let state = Self::load(paths)?;
-        Ok((lock, state))
+        Self::file(paths).load_locked(&())
     }
 
     /// Persist the history without re-acquiring the lock.
@@ -105,8 +101,7 @@ impl PackageHistory {
     /// `_lock` must be the guard returned by [`load_locked`](Self::load_locked)
     /// for the same paths.
     pub fn save_locked(&self, paths: &Paths, lock: &crate::io::StateLock) -> Result<()> {
-        lock.ensure_guards(paths.history_file())?;
-        self.save_unlocked(paths)
+        Self::file(paths).save_locked(self, lock, &())
     }
 
     /// Atomically load, mutate and save the history while holding the state
@@ -119,11 +114,7 @@ impl PackageHistory {
     where
         F: FnOnce(&mut Self),
     {
-        Self::update_with(paths, |state| {
-            f(state);
-            Ok(())
-        })
-        .map(|(state, ())| state)
+        Self::file(paths).update(&(), f)
     }
 
     /// Fallible variant of [`update`](Self::update): the closure may fail (and
@@ -133,19 +124,12 @@ impl PackageHistory {
     where
         F: FnOnce(&mut Self) -> Result<T>,
     {
-        crate::io::with_state_lock(paths.history_file(), |lock| {
-            let mut state = Self::load(paths)?;
-            let out = f(&mut state)?;
-            state.save_locked(paths, lock)?;
-            Ok((state, out))
-        })
+        Self::file(paths).update_with(&(), f)
     }
 
     /// Async counterpart of [`load_locked`](Self::load_locked).
     pub async fn load_locked_async(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
-        let lock = crate::io::StateLock::acquire_async(paths.history_file()).await?;
-        let state = Self::load(paths)?;
-        Ok((lock, state))
+        Self::file(paths).load_locked_async(&()).await
     }
 
     /// Async counterpart of [`update`](Self::update).
@@ -153,12 +137,7 @@ impl PackageHistory {
     where
         F: FnOnce(&mut Self),
     {
-        Self::update_with_async(paths, |state| {
-            f(state);
-            Ok(())
-        })
-        .await
-        .map(|(state, ())| state)
+        Self::file(paths).update_async(&(), f).await
     }
 
     /// Async counterpart of [`update_with`](Self::update_with).
@@ -166,13 +145,7 @@ impl PackageHistory {
     where
         F: FnOnce(&mut Self) -> Result<T>,
     {
-        crate::io::with_state_lock_async(paths.history_file(), |lock| {
-            let mut state = Self::load(paths)?;
-            let out = f(&mut state)?;
-            state.save_locked(paths, lock)?;
-            Ok((state, out))
-        })
-        .await
+        Self::file(paths).update_with_async(&(), f).await
     }
 
     /// Record an install action

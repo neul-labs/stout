@@ -104,7 +104,23 @@ impl<'de> Deserialize<'de> for InstalledPackages {
     }
 }
 
+impl crate::state_file::StateData for InstalledPackages {
+    type Context = Paths;
+
+    fn reconcile(&mut self, paths: &Paths) {
+        self.reconcile_with_cellar(paths);
+    }
+}
+
 impl InstalledPackages {
+    fn file(paths: &Paths) -> crate::state_file::StateFile<Self> {
+        crate::state_file::StateFile::new(
+            paths.installed_file(),
+            crate::state_file::Format::Toml,
+            crate::state_file::Privacy::Shared,
+        )
+    }
+
     /// Load installed packages from file and reconcile with the Cellar.
     ///
     /// The Cellar is the source of truth: kegs present on disk are added or
@@ -116,17 +132,7 @@ impl InstalledPackages {
     /// Reconciliation is skipped when the Cellar directory does not exist, so
     /// tests and fresh prefixes keep the previous behaviour.
     pub fn load(paths: &Paths) -> Result<Self> {
-        let file_path = paths.installed_file();
-
-        let mut packages = if file_path.exists() {
-            let contents = std::fs::read_to_string(&file_path)?;
-            toml::from_str::<InstalledPackages>(&contents)?
-        } else {
-            Self::default()
-        };
-
-        packages.reconcile_with_cellar(paths);
-        Ok(packages)
+        Self::file(paths).load(paths)
     }
 
     /// Merge the on-disk Cellar into this in-memory state.
@@ -239,17 +245,7 @@ impl InstalledPackages {
     /// [`InstalledPackages::update`] (or [`load_locked`](Self::load_locked) plus
     /// [`save_locked`](Self::save_locked)) instead.
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        crate::io::with_state_lock(paths.installed_file(), |lock| self.save_locked(paths, lock))
-    }
-
-    /// Write without taking the lock.
-    ///
-    /// The caller must already hold the lock for this file.
-    fn save_unlocked(&self, paths: &Paths) -> Result<()> {
-        let file_path = paths.installed_file();
-        let contents = toml::to_string_pretty(self)?;
-        crate::io::write_atomic(&file_path, contents)?;
-        Ok(())
+        Self::file(paths).save(self, paths)
     }
 
     /// Load the installed-package state while holding the state lock, returning
@@ -261,10 +257,7 @@ impl InstalledPackages {
     /// double-lock the same file and time out with
     /// [`Error::LockBusy`](crate::Error::LockBusy)).
     pub fn load_locked(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
-        let file_path = paths.installed_file();
-        let lock = crate::io::StateLock::acquire(&file_path)?;
-        let state = Self::load(paths)?;
-        Ok((lock, state))
+        Self::file(paths).load_locked(paths)
     }
 
     /// Persist the state without re-acquiring the lock.
@@ -273,8 +266,7 @@ impl InstalledPackages {
     /// for the same paths; it is accepted (rather than left implicit) to make
     /// that requirement explicit and prevent accidental double-locking.
     pub fn save_locked(&self, paths: &Paths, lock: &crate::io::StateLock) -> Result<()> {
-        lock.ensure_guards(paths.installed_file())?;
-        self.save_unlocked(paths)
+        Self::file(paths).save_locked(self, lock, paths)
     }
 
     /// Atomically load, mutate and save the installed-package state while
@@ -299,11 +291,7 @@ impl InstalledPackages {
     where
         F: FnOnce(&mut Self),
     {
-        Self::update_with(paths, |state| {
-            f(state);
-            Ok(())
-        })
-        .map(|(state, ())| state)
+        Self::file(paths).update(paths, f)
     }
 
     /// Fallible variant of [`update`](Self::update): the closure may fail (and
@@ -325,20 +313,12 @@ impl InstalledPackages {
     where
         F: FnOnce(&mut Self) -> Result<T>,
     {
-        crate::io::with_state_lock(paths.installed_file(), |lock| {
-            let mut state = Self::load(paths)?;
-            let out = f(&mut state)?;
-            state.save_locked(paths, lock)?;
-            Ok((state, out))
-        })
+        Self::file(paths).update_with(paths, f)
     }
 
     /// Async counterpart of [`load_locked`](Self::load_locked).
     pub async fn load_locked_async(paths: &Paths) -> Result<(crate::io::StateLock, Self)> {
-        let file_path = paths.installed_file();
-        let lock = crate::io::StateLock::acquire_async(&file_path).await?;
-        let state = Self::load(paths)?;
-        Ok((lock, state))
+        Self::file(paths).load_locked_async(paths).await
     }
 
     /// Async counterpart of [`update`](Self::update): the lock is awaited on the
@@ -347,12 +327,7 @@ impl InstalledPackages {
     where
         F: FnOnce(&mut Self),
     {
-        Self::update_with_async(paths, |state| {
-            f(state);
-            Ok(())
-        })
-        .await
-        .map(|(state, ())| state)
+        Self::file(paths).update_async(paths, f).await
     }
 
     /// Async counterpart of [`update_with`](Self::update_with).
@@ -360,13 +335,7 @@ impl InstalledPackages {
     where
         F: FnOnce(&mut Self) -> Result<T>,
     {
-        crate::io::with_state_lock_async(paths.installed_file(), |lock| {
-            let mut state = Self::load(paths)?;
-            let out = f(&mut state)?;
-            state.save_locked(paths, lock)?;
-            Ok((state, out))
-        })
-        .await
+        Self::file(paths).update_with_async(paths, f).await
     }
 
     /// Add or update a package

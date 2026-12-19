@@ -4,7 +4,7 @@ use super::CliContext;
 use anyhow::{bail, Result};
 use clap::Args as ClapArgs;
 use console::style;
-use stout_state::{InstalledPackages, PackageHistory, Paths};
+use stout_state::{InstalledPackages, Paths};
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -112,29 +112,19 @@ pub async fn run(args: Args) -> Result<()> {
         Ok(())
     })?;
 
-    // Record history
-    PackageHistory::update(&paths, |history| {
-        // Determine if this is upgrade or downgrade
-        if stout_audit::compare_versions(&args.version, &current_version)
-            == std::cmp::Ordering::Greater
-        {
-            history.record_upgrade(
-                &args.formula,
-                &target_bare,
-                target_rev,
-                &current_bare,
-                current_revision,
-            );
-        } else {
-            history.record_downgrade(
-                &args.formula,
-                &target_bare,
-                target_rev,
-                &current_bare,
-                current_revision,
-            );
-        }
-    })?;
+    // Record history, classified as an upgrade or downgrade.
+    let upgrade = stout_audit::compare_versions(&args.version, &current_version)
+        == std::cmp::Ordering::Greater;
+    super::util::record_version_change(
+        &paths,
+        &args.formula,
+        &target_bare,
+        target_rev,
+        &current_bare,
+        current_revision,
+        upgrade,
+    )
+    .await?;
 
     crate::output::say(format!(
         "{} Switched {} to version {}",
