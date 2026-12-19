@@ -153,7 +153,7 @@ pub async fn run(args: Args) -> Result<()> {
 /// stale same-package links (e.g. from the previously active version) and
 /// tolerates cross-package conflicts when `overwrite` is set.
 pub(crate) fn switch_version(name: &str, version: &str, paths: &Paths) -> Result<()> {
-    let pkg_path = paths.package_path(name, version);
+    let pkg_path = paths.package_path(name, version)?;
     if !pkg_path.exists() {
         bail!("Package path does not exist: {}", pkg_path.display());
     }

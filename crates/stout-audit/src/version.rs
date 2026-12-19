@@ -49,81 +49,159 @@ pub fn version_affected(
 
 /// Check if a version is in a given range expression
 fn version_in_range(version: &str, range: &str) -> bool {
-    // Handle common range formats:
-    // - ">=1.0, <2.0"
-    // - ">=1.0; <2.0"
-    // - "1.0, 1.1, 1.2" (explicit versions)
-    // - ">= 1.0"
-    // - "< 2.0"
-    // - "<= 1.5"
-
-    let constraints: Vec<&str> = range
-        .split([',', ';'])
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let constraints = split_constraints(range);
 
     if constraints.is_empty() {
         return true; // No constraints means affected
     }
 
-    // Check if it looks like explicit versions (no operators)
     let has_operators = constraints.iter().any(|c| {
-        c.starts_with(">=") || c.starts_with("<=") || c.starts_with('>') || c.starts_with('<')
+        c.starts_with(">=")
+            || c.starts_with("<=")
+            || c.starts_with('>')
+            || c.starts_with('<')
+            || c.starts_with('=')
+            || c.starts_with("~>")
+            || c.starts_with('^')
+            || c.starts_with("!=")
+            || c.contains('*')
+            || c.contains('!')
+            || c.contains('~')
+            || c.contains('^')
     });
 
+    // A bare list of versions (`"1.0, 1.1, 1.2"`) means "any of these".
     if !has_operators {
-        // Explicit version list (e.g. "1.0, 1.1") *or* a construct we do not
-        // understand. If any token is not a plain version, fail closed rather
-        // than risk reporting "not affected".
-        let all_plain_versions = constraints.iter().all(|c| {
-            !c.starts_with('=')
-                && !c.contains('*')
-                && !c.contains('!')
-                && !c.contains('~')
-                && !c.contains('^')
-                && !c.contains(' ')
-        });
-        if !all_plain_versions {
-            return true;
-        }
         return constraints
             .iter()
             .any(|c| compare_versions(version, c) == std::cmp::Ordering::Equal);
     }
 
-    // Range constraints - all must be satisfied
-    for constraint in constraints {
-        let constraint = constraint.trim();
+    for constraint in &constraints {
+        let c = constraint.as_str();
 
-        if let Some(v) = constraint.strip_prefix(">=") {
-            let v = v.trim();
-            if compare_versions(version, v) == std::cmp::Ordering::Less {
-                return false;
-            }
-        } else if let Some(v) = constraint.strip_prefix("<=") {
-            let v = v.trim();
-            if compare_versions(version, v) == std::cmp::Ordering::Greater {
-                return false;
-            }
-        } else if let Some(v) = constraint.strip_prefix('>') {
-            let v = v.trim();
-            if compare_versions(version, v) != std::cmp::Ordering::Greater {
-                return false;
-            }
-        } else if let Some(v) = constraint.strip_prefix('<') {
-            let v = v.trim();
-            if compare_versions(version, v) != std::cmp::Ordering::Less {
-                return false;
-            }
-        } else {
-            // A token we cannot interpret inside an operator-bearing range.
-            // Fail closed rather than silently ignoring it.
+        let satisfied = if let Some(v) = c.strip_prefix(">=") {
+            compare_versions(version, v.trim()) != std::cmp::Ordering::Less
+        } else if let Some(v) = c.strip_prefix("<=") {
+            compare_versions(version, v.trim()) != std::cmp::Ordering::Greater
+        } else if let Some(v) = c.strip_prefix('>') {
+            compare_versions(version, v.trim()) == std::cmp::Ordering::Greater
+        } else if let Some(v) = c.strip_prefix('<') {
+            compare_versions(version, v.trim()) == std::cmp::Ordering::Less
+        } else if let Some(v) = c.strip_prefix("~>") {
+            version_satisfies_pessimistic(version, v.trim())
+        } else if let Some(v) = c.strip_prefix('^') {
+            version_satisfies_caret(version, v.trim())
+        } else if let Some(v) = c.strip_prefix('=') {
+            compare_versions(version, v.trim()) == std::cmp::Ordering::Equal
+        } else if c.contains('*') || c.contains('!') || c.contains('~') || c.contains('^') {
+            // Unrecognised operator or glob: fail closed by reporting the
+            // version as affected rather than risk hiding a vulnerability.
             return true;
+        } else {
+            // A bare version is an exact match.
+            compare_versions(version, c) == std::cmp::Ordering::Equal
+        };
+
+        if !satisfied {
+            return false;
         }
     }
 
     true
+}
+
+/// Split a range expression into individual constraints.
+///
+/// Constraints may be separated by commas, semicolons, or whitespace
+/// (`">=1.0 <2.0"`). When an operator is separated from its version by
+/// whitespace (`">= 1.0"`), the two tokens are rejoined.
+fn split_constraints(range: &str) -> Vec<String> {
+    fn is_operator(word: &str) -> bool {
+        matches!(word, ">=" | "<=" | ">" | "<" | "=" | "~>" | "^" | "!=")
+    }
+
+    let mut constraints = Vec::new();
+    for chunk in range.split([',', ';']) {
+        let mut pending_op: Option<&str> = None;
+        for word in chunk.split_whitespace() {
+            if is_operator(word) {
+                if let Some(op) = pending_op.replace(word) {
+                    // Two operators in a row: keep the dangling one so the
+                    // evaluator treats it as unrecognised and fails closed.
+                    constraints.push(op.to_string());
+                }
+            } else if let Some(op) = pending_op.take() {
+                constraints.push(format!("{op}{word}"));
+            } else {
+                constraints.push(word.to_string());
+            }
+        }
+        if let Some(op) = pending_op {
+            constraints.push(op.to_string());
+        }
+    }
+    constraints
+}
+
+/// Parse the numeric components of a version, ignoring any suffix such as
+/// `-alpha` or `_1`. Returns `None` if the version does not start numerically.
+fn numeric_components(version: &str) -> Option<Vec<u64>> {
+    let mut components = Vec::new();
+    for part in version.split('.') {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            if components.is_empty() {
+                return None;
+            }
+            break;
+        }
+        components.push(digits.parse().ok()?);
+    }
+    if components.is_empty() {
+        None
+    } else {
+        Some(components)
+    }
+}
+
+/// Upper bound for a pessimistic (`~>`) constraint, following RubyGems
+/// semantics: increment the second-to-last numeric component and drop the
+/// rest. `~> 1.2.3` means `>= 1.2.3, < 1.3`; `~> 1.2` means `>= 1.2, < 2`.
+fn pessimistic_upper(version: &str) -> Option<String> {
+    let mut nums = numeric_components(version)?;
+    let index = if nums.len() == 1 { 0 } else { nums.len() - 2 };
+    nums[index] = nums[index].checked_add(1)?;
+    nums.truncate(index + 1);
+    Some(
+        nums.iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("."),
+    )
+}
+
+/// Upper bound for a caret (`^`) constraint: the next major release.
+fn caret_upper(version: &str) -> Option<String> {
+    let mut nums = numeric_components(version)?;
+    nums[0] = nums[0].checked_add(1)?;
+    Some(nums[0].to_string())
+}
+
+fn version_satisfies_pessimistic(version: &str, spec: &str) -> bool {
+    let lower_ok = compare_versions(version, spec) != std::cmp::Ordering::Less;
+    match pessimistic_upper(spec) {
+        Some(upper) => lower_ok && compare_versions(version, &upper) == std::cmp::Ordering::Less,
+        None => true,
+    }
+}
+
+fn version_satisfies_caret(version: &str, spec: &str) -> bool {
+    let lower_ok = compare_versions(version, spec) != std::cmp::Ordering::Less;
+    match caret_upper(spec) {
+        Some(upper) => lower_ok && compare_versions(version, &upper) == std::cmp::Ordering::Less,
+        None => true,
+    }
 }
 
 #[cfg(test)]
@@ -166,9 +244,43 @@ mod tests {
         // Unrecognised constraint syntax must not report "not affected".
         assert!(version_in_range("2.5", "!=2.5"));
         assert!(version_in_range("1.0", "*"));
-        assert!(version_in_range("1.0", "=1.0"));
-        assert!(version_in_range("1.0", "2.0 3.0"));
         assert!(version_in_range("1.0", ">=1.0, !2.0"));
+    }
+
+    #[test]
+    fn test_version_in_range_space_separated() {
+        assert!(version_in_range("1.5", ">=1.0 <2.0"));
+        assert!(!version_in_range("0.5", ">=1.0 <2.0"));
+        assert!(!version_in_range("2.5", ">=1.0 <2.0"));
+        assert!(version_in_range("1.5", ">= 1.0, < 2.0"));
+        assert!(!version_in_range("2.5", ">= 1.0 < 2.0"));
+    }
+
+    #[test]
+    fn test_version_in_range_exact_operator() {
+        assert!(version_in_range("1.2.3", "=1.2.3"));
+        assert!(!version_in_range("1.2.4", "=1.2.3"));
+        assert!(version_in_range("1.2", "= 1.2.0"));
+    }
+
+    #[test]
+    fn test_version_in_range_pessimistic() {
+        assert!(version_in_range("1.2.3", "~> 1.2.3"));
+        assert!(version_in_range("1.2.9", "~> 1.2.3"));
+        assert!(!version_in_range("1.3.0", "~> 1.2.3"));
+        assert!(!version_in_range("1.2.2", "~> 1.2.3"));
+
+        assert!(version_in_range("1.2", "~> 1.2"));
+        assert!(version_in_range("1.9", "~> 1.2"));
+        assert!(!version_in_range("2.0", "~> 1.2"));
+    }
+
+    #[test]
+    fn test_version_in_range_caret() {
+        assert!(version_in_range("1.2.3", "^1.2.3"));
+        assert!(version_in_range("1.9.0", "^1.2.3"));
+        assert!(!version_in_range("2.0.0", "^1.2.3"));
+        assert!(!version_in_range("1.2.2", "^1.2.3"));
     }
 
     #[test]

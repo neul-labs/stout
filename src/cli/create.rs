@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use clap::Args as ClapArgs;
 use console::style;
 use reqwest::Client;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -42,6 +42,10 @@ pub struct Args {
     /// Skip downloading and calculating checksum
     #[arg(long)]
     pub skip_download: bool,
+
+    /// Overwrite an existing formula or cask file
+    #[arg(long)]
+    pub force: bool,
 }
 
 pub async fn run(args: Args) -> Result<()> {
@@ -98,6 +102,7 @@ async fn create_formula(args: Args) -> Result<()> {
     // Determine output path
     let output_dir = args.output.unwrap_or_else(|| PathBuf::from("."));
     let output_path = output_dir.join(format!("{}.rb", name));
+    ensure_output_writable(&output_path, args.force)?;
 
     // Write formula
     std::fs::write(&output_path, &formula)?;
@@ -167,6 +172,7 @@ async fn create_cask(args: Args) -> Result<()> {
     // Determine output path
     let output_dir = args.output.unwrap_or_else(|| PathBuf::from("."));
     let output_path = output_dir.join(format!("{}.rb", name));
+    ensure_output_writable(&output_path, args.force)?;
 
     // Write cask
     std::fs::write(&output_path, &cask)?;
@@ -327,16 +333,41 @@ async fn calculate_sha256(url: &str) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Reject names that would escape `--output` or produce an invalid filename.
+/// Reject names that would escape `--output`, produce an invalid filename, or
+/// cannot be turned into a valid Ruby class name.
 fn validate_output_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '+'))
-    {
-        bail!("Invalid package name for output file: {:?}", name);
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        bail!("Invalid package name for output file: empty");
+    };
+
+    let valid = first.is_ascii_lowercase()
+        && chars.all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | '@' | '+')
+        });
+
+    if !valid {
+        bail!(
+            "Invalid package name {:?}: expected [a-z][a-z0-9@+._-]*",
+            name
+        );
+    }
+
+    // Defensive: the generated formula uses this as a Ruby constant.
+    let class_name = to_class_name(name);
+    if class_name.is_empty() || !class_name.starts_with(|c: char| c.is_ascii_uppercase()) {
+        bail!("Cannot derive a valid Ruby class name from {:?}", name);
+    }
+    Ok(())
+}
+
+/// Refuse to clobber an existing output file unless `--force` was given.
+fn ensure_output_writable(path: &Path, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        bail!(
+            "{} already exists; pass --force to overwrite",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -519,5 +550,32 @@ mod tests {
         assert_eq!(to_class_name("hello-world"), "HelloWorld");
         assert_eq!(to_class_name("my_package"), "MyPackage");
         assert_eq!(to_class_name("simple"), "Simple");
+    }
+
+    #[test]
+    fn test_validate_output_name() {
+        assert!(validate_output_name("jq").is_ok());
+        assert!(validate_output_name("python@3.12").is_ok());
+        assert!(validate_output_name("libc++").is_ok());
+        assert!(validate_output_name("openssl@1.1").is_ok());
+        assert!(validate_output_name("foo.bar").is_ok());
+
+        for invalid in ["", ".", "..", "123", "Foo", "-x", "../x", "foo/bar"] {
+            assert!(
+                validate_output_name(invalid).is_err(),
+                "{invalid:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ensure_output_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("jq.rb");
+        assert!(ensure_output_writable(&path, false).is_ok());
+
+        std::fs::write(&path, "x").unwrap();
+        assert!(ensure_output_writable(&path, false).is_err());
+        assert!(ensure_output_writable(&path, true).is_ok());
     }
 }

@@ -107,6 +107,17 @@ impl Database {
         Ok(())
     }
 
+    /// Make the database safe to publish as a single file.
+    ///
+    /// Folds the write-ahead log into the main file and switches to rollback
+    /// journal mode, so the published file is complete and does not depend on
+    /// `-wal`/`-shm` sidecars that would be left behind by a rename.
+    pub fn prepare_for_publish(&self) -> Result<()> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")?;
+        Ok(())
+    }
+
     /// Get the index version
     pub fn version(&self) -> Result<Option<String>> {
         self.get_meta(meta_keys::VERSION)
@@ -676,18 +687,15 @@ impl Database {
             let dep_query = format!(
                 "SELECT {cask_col} AS cask, {dep_name_col} AS dep_name, dep_type FROM cask_dependencies"
             );
+            // Stream the dependency rows instead of collecting them: the
+            // source database is downloaded, so a hostile mirror could ship
+            // millions of rows and OOM the client.
             let mut stmt = source.conn.prepare(&dep_query)?;
-            let deps = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-
-            for (cask, dep_name, dep_type) in deps {
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let cask: String = row.get(0)?;
+                let dep_name: String = row.get(1)?;
+                let dep_type: String = row.get(2)?;
                 tx.execute(
                     "INSERT OR IGNORE INTO cask_dependencies (cask, dep_name, dep_type) VALUES (?, ?, ?)",
                     params![cask, dep_name, dep_type],

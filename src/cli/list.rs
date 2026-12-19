@@ -130,15 +130,13 @@ fn list_json(args: &Args, paths: &Paths, show_formulas: bool, show_casks: bool) 
                 "pinned": pkg.pinned,
             });
             if args.paths {
-                obj["path"] = serde_json::Value::String(
-                    paths
-                        .package_path(
-                            name,
-                            &stout_state::version_string(&pkg.version, pkg.revision),
-                        )
-                        .display()
-                        .to_string(),
-                );
+                obj["path"] = match paths.package_path(
+                    name,
+                    &stout_state::version_string(&pkg.version, pkg.revision),
+                ) {
+                    Ok(path) => serde_json::Value::String(path.display().to_string()),
+                    Err(_) => serde_json::Value::Null,
+                };
             }
             items.push(obj);
         }
@@ -223,14 +221,17 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
 
     for (name, pkg) in &packages {
         if args.paths {
-            let path = paths.package_path(
-                name,
-                &stout_state::version_string(&pkg.version, pkg.revision),
-            );
+            let path = paths
+                .package_path(
+                    name,
+                    &stout_state::version_string(&pkg.version, pkg.revision),
+                )
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "<invalid path>".to_string());
             crate::outln!(
                 "  {:<width$}  {}",
                 style(name).green(),
-                path.display(),
+                path,
                 width = max_name
             );
         } else if args.versions {

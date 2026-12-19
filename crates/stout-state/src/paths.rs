@@ -142,7 +142,9 @@ impl Paths {
                 if !is_safe_component(&version) {
                     continue;
                 }
-                paths.push(self.package_path(name, &version));
+                if let Ok(path) = self.package_path(name, &version) {
+                    paths.push(path);
+                }
             }
         }
 
@@ -282,18 +284,38 @@ impl Paths {
         }
     }
 
-    /// Get the install path for a package
-    pub fn package_path(&self, name: &str, version: &str) -> PathBuf {
-        self.cellar.join(name).join(version)
+    /// Get the install path for a package.
+    ///
+    /// Both components are validated with [`is_safe_component`] so a crafted
+    /// name/version (`../..`, an absolute path, ...) can never escape the
+    /// Cellar. Callers that source these values from mutable state or raw CLI
+    /// input must handle the error rather than joining blindly.
+    pub fn package_path(&self, name: &str, version: &str) -> crate::Result<PathBuf> {
+        if !is_safe_component(name) {
+            return Err(crate::Error::State(format!(
+                "invalid package name: {name:?}"
+            )));
+        }
+        if !is_safe_component(version) {
+            return Err(crate::Error::State(format!(
+                "invalid version for {name}: {version:?}"
+            )));
+        }
+        Ok(self.cellar.join(name).join(version))
     }
 
     /// Check if a package is installed
     pub fn is_installed(&self, name: &str, version: &str) -> bool {
-        self.package_path(name, version).exists()
+        self.package_path(name, version)
+            .map(|path| path.exists())
+            .unwrap_or(false)
     }
 
     /// List installed versions of a package
     pub fn installed_versions(&self, name: &str) -> Vec<String> {
+        if !is_safe_component(name) {
+            return Vec::new();
+        }
         let pkg_dir = self.cellar.join(name);
         if !pkg_dir.exists() {
             return Vec::new();

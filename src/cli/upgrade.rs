@@ -625,7 +625,7 @@ pub async fn run(args: Args) -> Result<()> {
 
             // Now that extraction succeeded, unlink the OLD version. The old
             // keg itself is removed only after the new links are in place.
-            let old_install_path = paths.package_path(&candidate.name, &candidate.old_version);
+            let old_install_path = paths.package_path(&candidate.name, &candidate.old_version)?;
             if old_install_path.exists() {
                 if let Err(e) = unlink_package(&old_install_path, &paths.prefix) {
                     crate::outln!(

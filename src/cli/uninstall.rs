@@ -230,7 +230,7 @@ fn uninstall_formula(
                         style(format!("Uninstalling {} {}", name, cellar_pkg.version)).cyan()
                     );
 
-                    let install_path = paths.package_path(name, &cellar_pkg.version);
+                    let install_path = paths.package_path(name, &cellar_pkg.version)?;
                     services::stop_package_service(name, &install_path);
                     unlink_package(&install_path, &paths.prefix)
                         .with_context(|| format!("failed to unlink {}", name))?;
@@ -260,7 +260,7 @@ fn uninstall_formula(
 
     // Targeted sync: check if already removed from Cellar externally
     let version = stout_state::version_string(&pkg.version, pkg.revision);
-    let install_path = paths.package_path(name, &version);
+    let install_path = paths.package_path(name, &version)?;
     if !install_path.exists() {
         // Package was removed externally — clean up state
         installed.remove(name);

@@ -342,45 +342,37 @@ pub async fn run(args: Args) -> Result<()> {
         );
     }
 
-    // Check config
+    // Check config. The loader now rejects unknown keys, but we scan first so
+    // a typo is reported as a list of offending keys rather than a raw parse
+    // error.
     crate::outprint!("  Checking configuration... ");
-    match Config::load(&paths) {
-        Ok(_) => {
-            crate::outln!("{}", style("✓").green());
-            // The loader ignores keys it does not know, so a typo (or a
-            // setting removed in a newer release) looks indistinguishable from
-            // "my setting has no effect". Report them instead of staying quiet.
-            match stout_state::unknown_keys(&paths) {
-                Ok(unknown) if !unknown.is_empty() => {
-                    crate::outln!(
-                        "    {} {} unrecognized key{} in {}",
-                        style("!").yellow(),
-                        unknown.len(),
-                        if unknown.len() == 1 { "" } else { "s" },
-                        paths.config_file().display()
-                    );
-                    for key in &unknown {
-                        crate::outln!("      {} {}", style("•").dim(), style(key).yellow());
-                    }
-                    crate::outln!(
-                        "    {}",
-                        style("These keys are ignored; remove them or fix the spelling.").dim()
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    crate::outln!(
-                        "    {} could not scan for unrecognized keys: {}",
-                        style("!").yellow(),
-                        e
-                    );
-                    issues += 1;
-                }
+    match stout_state::unknown_keys(&paths) {
+        Ok(unknown) if !unknown.is_empty() => {
+            crate::outln!("{}", style("✗").red());
+            crate::outln!(
+                "    {} {} unrecognized key{} in {}",
+                style("!").yellow(),
+                unknown.len(),
+                if unknown.len() == 1 { "" } else { "s" },
+                paths.config_file().display()
+            );
+            for key in &unknown {
+                crate::outln!("      {} {}", style("•").dim(), style(key).yellow());
             }
+            crate::outln!("    {}", style("Remove them or fix the spelling.").dim());
+            issues += 1;
         }
+        Ok(_) => match Config::load(&paths) {
+            Ok(_) => crate::outln!("{}", style("✓").green()),
+            Err(e) => {
+                crate::outln!("{}", style("✗").red());
+                crate::outln!("    {}", style(format!("Error: {}", e)).red());
+                issues += 1;
+            }
+        },
         Err(e) => {
             crate::outln!("{}", style("✗").red());
-            crate::outln!("    {}", style(format!("Error: {}", e)).red());
+            crate::outln!("    {} could not scan config: {}", style("!").yellow(), e);
             issues += 1;
         }
     }
@@ -451,6 +443,34 @@ pub async fn run(args: Args) -> Result<()> {
         }
     } else {
         crate::outln!("{}", style("not found").yellow());
+    }
+
+    // Check for dangling symlinks in the link farm (bin, sbin, lib, share, opt)
+    crate::outprint!("  Checking for broken symlinks... ");
+    std::io::stdout().flush().ok();
+    let link_roots: Vec<std::path::PathBuf> = ["bin", "sbin", "lib", "share", "opt"]
+        .iter()
+        .map(|dir| paths.prefix.join(dir))
+        .collect();
+    let dangling = find_dangling_symlinks(&link_roots);
+    if dangling.is_empty() {
+        crate::outln!("{}", style("✓").green());
+    } else {
+        crate::outln!("{} ({} broken)", style("!").yellow(), dangling.len());
+        for path in dangling.iter().take(20) {
+            crate::outln!("    {}", style(path.display().to_string()).dim());
+        }
+        if dangling.len() > 20 {
+            crate::outln!(
+                "    {}",
+                style(format!("... and {} more", dangling.len() - 20)).dim()
+            );
+        }
+        crate::outln!(
+            "    {}",
+            style("Reinstall or relink the owning package, or remove the stale link").dim()
+        );
+        issues += 1;
     }
 
     // Check installed state
@@ -1265,6 +1285,44 @@ mod opt_link_tests {
     }
 }
 
+/// Collect symlinks under `roots` whose targets do not exist.
+///
+/// Directory symlinks are not descended into, which avoids cycles and keeps
+/// the scan bounded. A dangling root itself is reported too.
+fn find_dangling_symlinks(roots: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(file_type) if file_type.is_symlink() => {
+                    if !path.exists() {
+                        out.push(path);
+                    }
+                }
+                Ok(file_type) if file_type.is_dir() => walk(&path, out),
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for root in roots {
+        match std::fs::symlink_metadata(root) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if !root.exists() {
+                    out.push(root.clone());
+                }
+            }
+            Ok(meta) if meta.is_dir() => walk(root, &mut out),
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod scan_tests {
     use super::*;
@@ -1305,5 +1363,23 @@ mod scan_tests {
             results.scan_failures
         );
         assert!(results.scan_failures[0].contains("ghost"));
+    }
+
+    #[test]
+    fn detects_dangling_symlinks_in_link_farm() {
+        let tmp = tempdir().unwrap();
+        let prefix = tmp.path().join("prefix");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("lib")).unwrap();
+
+        let live = prefix.join("lib/live");
+        std::fs::write(&live, "x").unwrap();
+        std::os::unix::fs::symlink(&live, prefix.join("bin/live")).unwrap();
+        std::os::unix::fs::symlink(prefix.join("lib/missing"), prefix.join("bin/dead")).unwrap();
+
+        let roots = vec![prefix.join("bin"), prefix.join("lib")];
+        let dangling = find_dangling_symlinks(&roots);
+        assert_eq!(dangling.len(), 1, "{dangling:?}");
+        assert!(dangling[0].ends_with("bin/dead"));
     }
 }
