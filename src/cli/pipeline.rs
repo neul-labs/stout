@@ -627,7 +627,7 @@ mod tests {
         let (prefix, results) = run(tmp.path(), specs, false).await;
         assert!(results[0].is_ok());
         assert!(results[1].is_err());
-        assert!(prefix.join("Cellar/corrupt").exists() == false);
+        assert!(!prefix.join("Cellar/corrupt").exists());
     }
 
     #[test]

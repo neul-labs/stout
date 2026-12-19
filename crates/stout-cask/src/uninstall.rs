@@ -617,11 +617,9 @@ pub async fn uninstall_cask(
     let has_install_artifacts = artifacts
         .iter()
         .any(|artifact| artifact.artifact_type != "zap");
-    if !has_install_artifacts {
-        if !derived_artifacts.is_empty() {
-            primary_path = derived_artifacts[0].installed_path.clone();
-            artifacts.extend(derived_artifacts.iter().cloned());
-        }
+    if !has_install_artifacts && !derived_artifacts.is_empty() {
+        primary_path = derived_artifacts[0].installed_path.clone();
+        artifacts.extend(derived_artifacts.iter().cloned());
     }
 
     // Quit the app and unload launch daemons before touching their files:

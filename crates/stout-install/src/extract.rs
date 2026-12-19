@@ -15,9 +15,9 @@ use stout_util::extract::{
     ExtractLimits, ExtractOptions,
 };
 use stout_util::path::ensure_within_root;
-use stout_util::trusted_tool_path;
 #[cfg(target_os = "macos")]
 use stout_util::tool_command;
+use stout_util::trusted_tool_path;
 use tracing::{debug, info, warn};
 
 pub use stout_state::is_safe_component;
