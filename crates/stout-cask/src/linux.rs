@@ -4,44 +4,12 @@ use crate::download::ArtifactType;
 use crate::error::{Error, Result};
 use crate::install::CaskInstallOptions;
 use crate::state::InstalledArtifact;
+use crate::{validate_archive_members, validate_token, verify_extracted_tree, TempDirGuard};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use stout_index::Cask;
 use tracing::{debug, info, warn};
-
-/// Validate a cask token for safe use in file paths
-fn validate_token(token: &str) -> Result<()> {
-    if token.is_empty() {
-        return Err(Error::InvalidInput(
-            "cask token cannot be empty".to_string(),
-        ));
-    }
-    if token.contains("..") || token.contains('/') || token.contains('\0') {
-        return Err(Error::InvalidInput(format!(
-            "cask token '{}' contains invalid characters for file path",
-            token
-        )));
-    }
-    Ok(())
-}
-
-/// RAII guard for temporary directory cleanup
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        if self.0.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&self.0) {
-                warn!(
-                    "Failed to clean up temp directory {}: {}",
-                    self.0.display(),
-                    e
-                );
-            }
-        }
-    }
-}
 
 /// Install artifact on Linux
 pub async fn install_artifact(
@@ -258,106 +226,6 @@ fn install_from_archive_sync(
     ))
 }
 
-/// Reject archive member names that would escape the extraction directory.
-fn validate_archive_member(name: &str, root: &Path) -> Result<()> {
-    use std::path::Component;
-    if name.is_empty() || name.contains('\0') {
-        return Err(Error::InstallFailed(format!(
-            "archive contains an invalid member name: {:?}",
-            name
-        )));
-    }
-    for comp in Path::new(name).components() {
-        match comp {
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(Error::InstallFailed(format!(
-                    "archive member has an unsafe path: {}",
-                    name
-                )));
-            }
-            _ => {}
-        }
-    }
-    let _ = root;
-    Ok(())
-}
-
-/// List archive members with a system tool and reject unsafe names.
-fn validate_archive_members(
-    cmd: &str,
-    list_args: &[&str],
-    archive: &Path,
-    root: &Path,
-) -> Result<()> {
-    let output = Command::new(cmd)
-        .args(list_args)
-        .arg(archive)
-        .output()
-        .map_err(|e| Error::CommandFailed {
-            cmd: cmd.to_string(),
-            message: e.to_string(),
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::InstallFailed(format!(
-            "failed to list archive {}: {}",
-            archive.display(),
-            stderr
-        )));
-    }
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let name = line.trim();
-        if name.is_empty() {
-            continue;
-        }
-        validate_archive_member(name, root)?;
-    }
-    Ok(())
-}
-
-/// Normalize a path lexically (resolving `.` and `..` without touching disk).
-fn normalize_lexical(p: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Walk an extracted tree and refuse any symlink whose target escapes `root`.
-fn verify_extracted_tree(root: &Path) -> Result<()> {
-    for entry in walkdir::WalkDir::new(root).follow_links(false) {
-        let entry =
-            entry.map_err(|e| Error::InstallFailed(format!("failed to walk extracted tree: {}", e)))?;
-        if !entry.file_type().is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        let target = std::fs::read_link(path)?;
-        let resolved = if target.is_absolute() {
-            target.clone()
-        } else {
-            path.parent().unwrap_or(root).join(&target)
-        };
-        let normalized = normalize_lexical(&resolved);
-        if normalized.as_path() != root && !normalized.starts_with(root) {
-            return Err(Error::InstallFailed(format!(
-                "archive symlink escapes extraction directory: {} -> {}",
-                path.display(),
-                target.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Find a file by extension in a directory (recursive)
 fn find_file_by_extension(dir: &Path, ext: &str) -> Result<Option<PathBuf>> {
     for entry in std::fs::read_dir(dir)? {
@@ -435,9 +303,6 @@ fn extract_desktop_file(appimage_path: &Path, token: &str) -> Result<()> {
         .join("applications");
     std::fs::create_dir_all(&applications_dir)?;
 
-    // Try to extract using --appimage-extract (works with most AppImages)
-    let temp_dir = std::env::temp_dir().join(format!("stout-desktop-{}", token));
-
     // Security: Verify AppImage is a regular executable file before executing
     if !appimage_path.is_file() {
         warn!("AppImage path is not a file: {}", appimage_path.display());
@@ -447,22 +312,33 @@ fn extract_desktop_file(appimage_path: &Path, token: &str) -> Result<()> {
         )));
     }
 
+    // Run the AppImage inside a per-token directory: `--appimage-extract`
+    // always writes to `./squashfs-root`, so a shared global cwd would let
+    // concurrent installs clobber each other.
+    let temp_dir = std::env::temp_dir().join(format!("stout-desktop-{}", token));
+    if temp_dir.exists() {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+    std::fs::create_dir_all(&temp_dir)?;
+    // Clean up only this token's directory when done.
+    let _guard = TempDirGuard(temp_dir.clone());
+
+    // Try to extract using --appimage-extract (works with most AppImages)
     let output = Command::new(appimage_path)
         .args(["--appimage-extract", "*.desktop"])
-        .current_dir(std::env::temp_dir())
+        .current_dir(&temp_dir)
         .env("APPDIR", &temp_dir)
         .output();
 
     if let Ok(output) = output {
         if output.status.success() {
-            // Look for .desktop file in squashfs-root
-            let squashfs_root = std::env::temp_dir().join("squashfs-root");
+            // Look for .desktop file in this token's squashfs-root
+            let squashfs_root = temp_dir.join("squashfs-root");
             if let Some(desktop) = find_file_by_extension(&squashfs_root, "desktop")? {
                 let dest = applications_dir.join(format!("{}.desktop", token));
                 std::fs::copy(&desktop, &dest)?;
                 info!("Installed desktop file to {}", dest.display());
             }
-            let _ = std::fs::remove_dir_all(&squashfs_root);
         }
     }
 

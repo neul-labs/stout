@@ -564,6 +564,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Download and upgrade formulas (if any)
     let mut had_upgrade_errors = false;
+    let mut formulas_upgraded = 0usize;
     let mut affected_packages: Vec<String> = Vec::new();
 
     if !bottle_specs.is_empty() {
@@ -741,6 +742,7 @@ pub async fn run(args: Args) -> Result<()> {
                 style(&candidate.old_version).dim(),
                 style(&candidate.new_version).cyan()
             );
+            formulas_upgraded += 1;
         }
     } // end if !bottle_specs.is_empty()
 
@@ -860,7 +862,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     let elapsed = start.elapsed();
-    let total = formulas_to_upgrade.len() + casks_upgraded + already_upgraded.len();
+    let total = formulas_upgraded + casks_upgraded + already_upgraded.len();
     println!(
         "\n{} {} {} in {:.1}s",
         style("Upgraded").green().bold(),
@@ -909,6 +911,10 @@ pub async fn run(args: Args) -> Result<()> {
             "{}",
             style("  For additional checks (dependencies), run 'stout doctor --fix'").dim()
         );
+    }
+
+    if had_upgrade_errors {
+        anyhow::bail!("one or more packages failed to upgrade");
     }
 
     Ok(())

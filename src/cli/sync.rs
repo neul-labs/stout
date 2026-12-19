@@ -9,7 +9,7 @@ use stout_install::cellar::{scan_cellar, scan_cellar_package};
 use stout_state::{now_rfc3339, InstalledPackages, Paths};
 
 use crate::cli::import::import_cellar_package;
-use crate::cli::upgrade::version_string;
+use crate::cli::upgrade::{split_version_revision, version_string};
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -319,10 +319,15 @@ pub fn apply_changes(
                         continue;
                     }
                     let now = now_rfc3339();
+                    // `new_version` is a Cellar directory name, which may carry
+                    // a Homebrew revision suffix (`_N`). Store the bare version
+                    // with the revision kept separately, otherwise drift would
+                    // be re-detected forever.
+                    let (bare, revision) = split_version_revision(new_version);
                     installed.add_imported(
                         name,
-                        new_version,
-                        0,
+                        &bare,
+                        revision,
                         pkg.requested,
                         "brew",
                         &now,

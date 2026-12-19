@@ -4,6 +4,10 @@ use crate::download::ArtifactType;
 use crate::error::{Error, Result};
 use crate::install::CaskInstallOptions;
 use crate::state::InstalledArtifact;
+use crate::{
+    is_within, remove_temp_dir, validate_archive_members, validate_token, verify_extracted_tree,
+    TempDirGuard,
+};
 use console::style;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -27,38 +31,6 @@ fn homebrew_prefix() -> PathBuf {
     {
         return PathBuf::from("/usr/local");
     }
-}
-
-/// Validate a cask token for safe use in filesystem paths.
-///
-/// Mirrors the Linux implementation so a malformed token (which ends up in
-/// temp-dir names, mount points, etc.) cannot traverse out of its directory.
-fn validate_token(token: &str) -> Result<()> {
-    if token.is_empty() {
-        return Err(Error::InvalidInput(
-            "cask token cannot be empty".to_string(),
-        ));
-    }
-    if token.contains("..") || token.contains('/') || token.contains('\0') {
-        return Err(Error::InvalidInput(format!(
-            "cask token '{}' contains invalid characters for file path",
-            token
-        )));
-    }
-    Ok(())
-}
-
-/// Lexical containment test: true if every component of `root` is a prefix of
-/// `child`. Neither path needs to exist.
-fn is_within(child: &Path, root: &Path) -> bool {
-    let mut c = child.components();
-    for rc in root.components() {
-        match c.next() {
-            Some(cc) if cc == rc => {}
-            _ => return false,
-        }
-    }
-    true
 }
 
 /// Roots that cask artifacts are allowed to be installed into / removed from.
@@ -153,134 +125,9 @@ fn token_temp_dir(token: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Remove a directory tree only if it is a genuine child of the temp dir.
-fn remove_temp_dir(path: &Path) -> Result<()> {
-    let base = std::env::temp_dir();
-    if path == base || !is_within(path, &base) {
-        return Err(Error::InvalidInput(format!(
-            "refusing to remove non-temp directory: {}",
-            path.display()
-        )));
-    }
-    if path.exists() {
-        std::fs::remove_dir_all(path)?;
-    }
-    Ok(())
-}
-
-/// Reject archive member names that would escape the extraction directory.
-fn validate_archive_member(name: &str, root: &Path) -> Result<()> {
-    if name.is_empty() || name.contains('\0') {
-        return Err(Error::InstallFailed(format!(
-            "archive contains an invalid member name: {:?}",
-            name
-        )));
-    }
-    let p = Path::new(name);
-    for comp in p.components() {
-        match comp {
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(Error::InstallFailed(format!(
-                    "archive member has an unsafe path: {}",
-                    name
-                )));
-            }
-            _ => {}
-        }
-    }
-    if !is_within(&root.join(p), root) {
-        return Err(Error::InstallFailed(format!(
-            "archive member escapes extraction directory: {}",
-            name
-        )));
-    }
-    Ok(())
-}
-
-/// List archive members with a system tool and reject unsafe names *before*
-/// extraction.
-fn validate_archive_members(
-    cmd: &str,
-    list_args: &[&str],
-    archive: &Path,
-    root: &Path,
-) -> Result<()> {
-    let output = Command::new(cmd)
-        .args(list_args)
-        .arg(archive)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| Error::CommandFailed {
-            cmd: cmd.to_string(),
-            message: e.to_string(),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::InstallFailed(format!(
-            "failed to list archive {}: {}",
-            archive.display(),
-            stderr
-        )));
-    }
-
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let name = line.trim();
-        if name.is_empty() {
-            continue;
-        }
-        validate_archive_member(name, root)?;
-    }
-    Ok(())
-}
-
-/// Normalize a path lexically (resolving `.` and `..` without touching disk).
-fn normalize_lexical(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Walk an extracted tree and refuse any symlink whose target escapes `root`.
-fn verify_extracted_tree(root: &Path) -> Result<()> {
-    for entry in walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-    {
-        let entry =
-            entry.map_err(|e| Error::InstallFailed(format!("failed to walk extracted tree: {}", e)))?;
-        if !entry.file_type().is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        let target = std::fs::read_link(path)?;
-        let resolved = if target.is_absolute() {
-            target.clone()
-        } else {
-            path.parent().unwrap_or(root).join(&target)
-        };
-        let normalized = normalize_lexical(&resolved);
-        if !is_within(&normalized, root) {
-            return Err(Error::InstallFailed(format!(
-                "archive symlink escapes extraction directory: {} -> {}",
-                path.display(),
-                target.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Expand `$HOMEBREW_PREFIX` / `${HOMEBREW_PREFIX}` / `#{HOMEBREW_PREFIX}` and `$HOME`
-fn expand_vars(s: &str, prefix: &Path) -> String {
+/// Expand `$HOMEBREW_PREFIX` / `${HOMEBREW_PREFIX}` / `#{HOMEBREW_PREFIX}`, `$HOME`
+/// and `#{appdir}` (the configured application directory).
+fn expand_vars(s: &str, prefix: &Path, appdir: &Path) -> String {
     let mut out = s.to_string();
     let prefix_str = prefix.to_string_lossy().to_string();
     for pat in ["$HOMEBREW_PREFIX", "${HOMEBREW_PREFIX}", "#{HOMEBREW_PREFIX}"] {
@@ -294,7 +141,10 @@ fn expand_vars(s: &str, prefix: &Path) -> String {
             }
         }
     }
-    out = out.replace("#{appdir}", "/Applications");
+    // `#{appdir}` must resolve to the configured application directory, not a
+    // hardcoded /Applications, so generic artifacts land in the right place
+    // under a custom appdir.
+    out = out.replace("#{appdir}", &appdir.to_string_lossy());
     // staged_path is the extraction dir — empty for expanded targets
     out = out.replace("#{staged_path}", "");
     // Clean double slashes
@@ -321,7 +171,7 @@ fn extract_target_from_stanza(
 
 /// Infer the generic artifact target from binary sources that share a common
 /// prefix like `$HOMEBREW_PREFIX/share/.../latest/bin/X`.
-fn infer_share_target(cask: &Cask, prefix: &Path) -> Option<PathBuf> {
+fn infer_share_target(cask: &Cask, prefix: &Path, appdir: &Path) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     for artifact in &cask.artifacts {
         if artifact.artifact_type != "binary" {
@@ -329,7 +179,7 @@ fn infer_share_target(cask: &Cask, prefix: &Path) -> Option<PathBuf> {
         }
         if let Some(src) = &artifact.source {
             if src.contains("share/") || src.contains("/share") {
-                let expanded = expand_vars(src, prefix);
+                let expanded = expand_vars(src, prefix, appdir);
                 let p = PathBuf::from(&expanded);
                 // Expect pattern .../bin/<file> → target is grandparent of bin
                 if let Some(parent) = p.parent() {
@@ -352,30 +202,6 @@ fn infer_share_target(cask: &Cask, prefix: &Path) -> Option<PathBuf> {
     }
     // Fallback: longest common prefix among candidates (parent dirs)
     Some(first.clone())
-}
-
-/// RAII guard for temporary directory cleanup
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    #[allow(dead_code)]
-    fn new(path: PathBuf) -> Self {
-        Self(path)
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        if self.0.exists() {
-            if let Err(e) = remove_temp_dir(&self.0) {
-                warn!(
-                    "Failed to clean up temp directory {}: {}",
-                    self.0.display(),
-                    e
-                );
-            }
-        }
-    }
 }
 
 /// Install artifact on macOS
@@ -685,7 +511,7 @@ fn install_cask_artifacts(
                         .or_else(|| {
                             // Fallback: infer from binary common prefix for casks like
                             // android-commandlinetools where the index omits artifact data
-                            infer_share_target(cask, &prefix).map(|p| p.to_string_lossy().to_string())
+                            infer_share_target(cask, &prefix, &appdir).map(|p| p.to_string_lossy().to_string())
                         });
                     let target_str = match target_str {
                         Some(t) => t,
@@ -694,7 +520,7 @@ fn install_cask_artifacts(
                             continue;
                         }
                     };
-                    let expanded = expand_vars(&target_str, &prefix);
+                    let expanded = expand_vars(&target_str, &prefix, &appdir);
                     let dest = PathBuf::from(&expanded);
                     // Never write outside the allow-listed roots.
                     confine_dest(&dest, &allowed)?;
@@ -846,7 +672,7 @@ fn install_cask_artifacts(
     // haven't installed anything and the cask has share-targeted binaries, infer
     // the artifact target and move the top-level directory.
     if last_installed.is_none() {
-        if let Some(share_target) = infer_share_target(cask, &prefix) {
+        if let Some(share_target) = infer_share_target(cask, &prefix, &appdir) {
             let entries: Vec<_> = std::fs::read_dir(extracted_dir)
                 .map(|rd| rd.filter_map(|e| e.ok()).collect())
                 .unwrap_or_default();
@@ -954,7 +780,7 @@ fn install_cask_artifacts(
         }
         if let Some(source) = &artifact.source {
             // Try 1: expanded $HOMEBREW_PREFIX path (share or staged after move)
-            let expanded_str = expand_vars(source, &prefix);
+            let expanded_str = expand_vars(source, &prefix, &appdir);
             let expanded_path = PathBuf::from(&expanded_str);
             let mut binary_path: Option<PathBuf> = None;
 
@@ -985,7 +811,7 @@ fn install_cask_artifacts(
                             binary_path = Some(candidate3);
                         } else {
                             // Try 5: search for binary by name anywhere in extracted_dir or share target
-                            if let Some(share_target) = infer_share_target(cask, &prefix) {
+                            if let Some(share_target) = infer_share_target(cask, &prefix, &appdir) {
                                 if share_target.exists() {
                                     let name = Path::new(source).file_name().unwrap_or_default();
                                     if let Some(found) = find_file_recursive(&share_target, &name.to_string_lossy())? {
@@ -1151,6 +977,59 @@ fn install_from_archive_sync(
     install_cask_artifacts(cask, &temp_dir, options)
 }
 
+/// Detect whether a DMG carries a Software License Agreement by inspecting the
+/// output of `hdiutil imageinfo` for the documented
+/// `Software License Agreement` plist property.
+///
+/// Such images make `hdiutil attach` block on an interactive prompt, so the
+/// caller must attach with inherited stdio. This is an explicit metadata check,
+/// not a timing guess.
+fn dmg_has_license_agreement(dmg_path: &Path) -> bool {
+    let output = Command::new("hdiutil")
+        .args(["imageinfo", "-plist"])
+        .arg(dmg_path)
+        .stdin(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            stdout.contains("Software License Agreement")
+                || stderr.contains("Software License Agreement")
+        }
+        Err(_) => false,
+    }
+}
+
+/// Wait for a spawned child to exit, killing it and reporting a timeout error
+/// if it outlives `timeout`.
+fn wait_for_child(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> Result<std::process::ExitStatus> {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait().map_err(|e| Error::CommandFailed {
+            cmd: "hdiutil attach".to_string(),
+            message: e.to_string(),
+        })? {
+            Some(status) => return Ok(status),
+            None => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::MountFailed(format!(
+                        "hdiutil attach timed out after {}s \
+                         (license agreement or security dialog may be blocking)",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
 /// Mount a DMG file
 fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
     let stem = dmg_path
@@ -1204,113 +1083,65 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
         .stderr(std::process::Stdio::null())
         .output();
 
-    // Phase 1: Try mounting quietly (stdout suppressed). Most DMGs mount
-    // without interaction and the disk info output is noisy.
-    let mut child = Command::new("hdiutil")
-        .args([
-            "attach",
-            "-nobrowse",
-            "-readonly",
-            "-noverify",
-            "-mountpoint",
-        ])
-        .arg(&mount_point)
-        .arg(dmg_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| Error::CommandFailed {
-            cmd: "hdiutil attach".to_string(),
-            message: e.to_string(),
-        })?;
+    // An SLA-licensed DMG makes `hdiutil attach` block on an interactive
+    // license prompt. Detect that from the image's own metadata up front
+    // instead of guessing from elapsed time: a large but promptless DMG must
+    // never be killed and retried just because it took longer than a few
+    // seconds.
+    let has_sla = dmg_has_license_agreement(dmg_path);
 
-    const SLA_DETECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     const ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-    let start = std::time::Instant::now();
 
-    // Wait for quiet mount to complete, or detect SLA prompt
-    let status = loop {
-        match child.try_wait().map_err(|e| Error::CommandFailed {
-            cmd: "hdiutil attach".to_string(),
-            message: e.to_string(),
-        })? {
-            Some(s) => break Some(s),
-            None => {
-                if start.elapsed() >= ATTACH_TIMEOUT {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::MountFailed(format!(
-                        "hdiutil attach timed out after {}s \
-                         (license agreement or security dialog may be blocking)",
-                        ATTACH_TIMEOUT.as_secs()
-                    )));
-                }
-                if start.elapsed() >= SLA_DETECT_TIMEOUT {
-                    // Likely an SLA prompt — kill and retry interactively
-                    break None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
+    let mut child = if has_sla {
+        // SLA-licensed DMG — attach with inherited stdio so the user can read
+        // and respond to the license prompt.
+        eprintln!(
+            "  {} Interactive license agreement detected — \
+             please respond to the prompt below.",
+            console::style("⚠").yellow()
+        );
+        Command::new("hdiutil")
+            .args([
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-noverify",
+                "-mountpoint",
+            ])
+            .arg(&mount_point)
+            .arg(dmg_path)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| Error::CommandFailed {
+                cmd: "hdiutil attach".to_string(),
+                message: e.to_string(),
+            })?
+    } else {
+        // Mount quietly (stdout suppressed). Most DMGs mount without
+        // interaction and the disk info output is noisy.
+        Command::new("hdiutil")
+            .args([
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-noverify",
+                "-mountpoint",
+            ])
+            .arg(&mount_point)
+            .arg(dmg_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| Error::CommandFailed {
+                cmd: "hdiutil attach".to_string(),
+                message: e.to_string(),
+            })?
     };
 
-    let status = match status {
-        Some(s) => s,
-        None => {
-            // Phase 2: SLA-licensed DMG detected — retry with interactive
-            // stdout so the user can see and respond to the license prompt.
-            let _ = child.kill();
-            let _ = child.wait();
-
-            eprintln!(
-                "  {} Interactive license agreement detected — \
-                 please respond to the prompt below.",
-                console::style("⚠").yellow()
-            );
-
-            let mut child = Command::new("hdiutil")
-                .args([
-                    "attach",
-                    "-nobrowse",
-                    "-readonly",
-                    "-noverify",
-                    "-mountpoint",
-                ])
-                .arg(&mount_point)
-                .arg(dmg_path)
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::inherit())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| Error::CommandFailed {
-                    cmd: "hdiutil attach".to_string(),
-                    message: e.to_string(),
-                })?;
-
-            let sla_start = std::time::Instant::now();
-            loop {
-                match child.try_wait().map_err(|e| Error::CommandFailed {
-                    cmd: "hdiutil attach".to_string(),
-                    message: e.to_string(),
-                })? {
-                    Some(s) => break s,
-                    None => {
-                        if sla_start.elapsed() >= ATTACH_TIMEOUT {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err(Error::MountFailed(format!(
-                                "hdiutil attach timed out after {}s \
-                                 (license agreement or security dialog may be blocking)",
-                                ATTACH_TIMEOUT.as_secs()
-                            )));
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                }
-            }
-        }
-    };
+    let status = wait_for_child(&mut child, ATTACH_TIMEOUT)?;
 
     if !status.success() {
         return Err(Error::MountFailed(
@@ -1456,6 +1287,7 @@ fn find_file_recursive(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::validate_archive_member;
 
     #[test]
     fn safe_join_rejects_traversal_and_absolute() {
