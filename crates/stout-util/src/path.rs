@@ -153,7 +153,8 @@ pub fn ensure_within_root(root: &Path, path: &Path) -> Result<PathBuf, String> {
 }
 
 /// Walk an extracted tree and reject any symlink whose real target escapes
-/// `root` (unless it resolves into one of `allowed_targets`).
+/// `root`. A root-level symlink named `Applications` may resolve into one of
+/// `allowed_targets` (the DMG drag-and-drop hint); no other symlink may.
 ///
 /// Symlinks are inspected without being followed, so the walk never descends
 /// through a symlinked directory. Errors are returned as human-readable
@@ -208,8 +209,23 @@ pub fn verify_symlink_tree(root: &Path, allowed_targets: &[PathBuf]) -> Result<(
                 // `d -> .` plus `evil -> d/../x`.
                 let real = resolve_path_through_symlinks(&root_real, &resolved)
                     .map_err(|e| format!("failed to resolve symlink {}: {}", path.display(), e))?;
+                // An allowlisted destination is a drag-and-drop hint, not a
+                // general escape hatch: only a symlink literally named
+                // `Applications` at the root of the tree may point outside.
+                // Anything else (e.g. `Foo.app -> /Applications`) could make
+                // the installer copy the destination into itself.
+                let root_level = path
+                    .strip_prefix(root)
+                    .map(|rel| rel.components().count() == 1)
+                    .unwrap_or(false);
+                let is_applications_hint = root_level
+                    && path
+                        .file_name()
+                        .map(|name| name == "Applications")
+                        .unwrap_or(false);
                 let allowed = real.starts_with(&root_real)
-                    || allowed_real.iter().any(|dest| real.starts_with(dest));
+                    || (is_applications_hint
+                        && allowed_real.iter().any(|dest| real.starts_with(dest)));
                 if !allowed {
                     return Err(format!(
                         "archive symlink escapes extraction directory: {} -> {}",

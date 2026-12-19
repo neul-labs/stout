@@ -447,6 +447,32 @@ fn test_import_casks_imports_dependencies() {
 }
 
 #[test]
+fn test_verify_cask_count_rejects_truncated_index_before_import() {
+    let mut source = Database::open_memory().unwrap();
+    {
+        let tx = source.transaction().unwrap();
+        tx.upsert_cask(&CaskInfo {
+            token: "docker".to_string(),
+            name: Some("Docker".to_string()),
+            version: "1.0.0".to_string(),
+            desc: None,
+            homepage: None,
+            tap: "homebrew/cask".to_string(),
+            deprecated: false,
+            disabled: false,
+            artifact_type: Some("app".to_string()),
+            json_hash: None,
+        })
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    assert!(crate::sync::verify_cask_count(&source, 1).is_ok());
+    let err = crate::sync::verify_cask_count(&source, 2).unwrap_err();
+    assert!(matches!(err, Error::ChecksumMismatch(_)));
+}
+
+#[test]
 fn test_ruby_formula_preserves_non_ascii() {
     let src = r#"
 class Cafe < Formula

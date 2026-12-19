@@ -6,6 +6,11 @@
 #   STOUT_INSTALL_DIR - Installation directory (default: ~/.local/bin or /usr/local/bin)
 #   STOUT_VERSION     - Specific version to install (default: latest)
 #   STOUT_NO_MODIFY_PATH - Set to 1 to skip PATH modification
+#   STOUT_ALLOW_CARGO_FALLBACK - Set to 1 to build from crates.io/git when the
+#                      pre-built release archive cannot be downloaded and
+#                      verified. Off by default: a source build is not
+#                      checksummed against the release, so it is never chosen
+#                      implicitly.
 
 set -euo pipefail
 
@@ -207,22 +212,44 @@ add_to_path() {
     warn "Run 'source $shell_config' or restart your shell to update PATH"
 }
 
-# Install using cargo (fallback method)
+# Install using cargo (explicit fallback only)
+#
+# Pinned to the requested release: the whole point of falling back is to get
+# the version the user asked for, not whatever HEAD happens to be.
 install_with_cargo() {
+    local version="$1"
+
     if ! command_exists cargo; then
         error "cargo not found. Please install Rust: https://rustup.rs"
         exit 1
     fi
 
-    info "Installing stout using cargo..."
+    # Without a known version (only reachable when the user explicitly allowed
+    # the fallback) install the latest crates.io release, then the git default
+    # branch. Otherwise pin every install to the requested release.
+    if [ -z "$version" ]; then
+        info "Installing the latest stout from crates.io..."
+        if cargo install stout; then
+            return 0
+        fi
+        info "Trying to install from the git default branch..."
+        if cargo install --git "https://github.com/${REPO}.git"; then
+            return 0
+        fi
+        return 1
+    fi
 
-    if cargo install stout 2>/dev/null; then
+    info "Installing stout $version using cargo..."
+
+    # crates.io uses the bare version, without a leading `v`.
+    if cargo install stout --version "${version#v}"; then
         return 0
     fi
 
-    # If crates.io install fails, try installing from git
-    info "Trying to install from git repository..."
-    if cargo install --git "https://github.com/${REPO}.git"; then
+    # The release tag may not be published to crates.io yet; install exactly
+    # that tag from git rather than the default branch.
+    info "Trying to install stout $version from git tag..."
+    if cargo install --git "https://github.com/${REPO}.git" --tag "$version"; then
         return 0
     fi
 
@@ -243,15 +270,25 @@ main() {
 
     info "Detected platform: $os-$arch ($target)"
 
-    # Get version
+    # Get version. Without a version there is nothing verifiable to install, so
+    # a failure here is fatal unless the user opted into a source build.
     local version="${STOUT_VERSION:-}"
+    local allow_cargo_fallback="${STOUT_ALLOW_CARGO_FALLBACK:-0}"
     local use_cargo_fallback=0
 
     if [ -z "$version" ]; then
         info "Fetching latest version..."
-        if ! version=$(get_latest_version 2>/dev/null); then
-            warn "Failed to fetch latest version from GitHub releases"
-            use_cargo_fallback=1
+        version=$(get_latest_version) || version=""
+        if [ -z "$version" ]; then
+            error "Failed to determine the latest stout version from GitHub releases"
+            if [ "$allow_cargo_fallback" = "1" ]; then
+                warn "Falling back to cargo install (STOUT_ALLOW_CARGO_FALLBACK=1)"
+                use_cargo_fallback=1
+            else
+                error "Set STOUT_VERSION=<version> to install a specific release, or"
+                error "STOUT_ALLOW_CARGO_FALLBACK=1 to build from source instead."
+                exit 1
+            fi
         fi
     fi
 
@@ -273,15 +310,24 @@ main() {
         local archive_path="${tmp_dir}/${archive_name}"
         local checksum_path="${tmp_dir}/${archive_name}.sha256"
 
-        if ! download "$archive_url" "$archive_path" 2>/dev/null || \
-           ! download "$checksum_url" "$checksum_path" 2>/dev/null; then
-            warn "Failed to download pre-built binary, falling back to cargo install"
-            use_cargo_fallback=1
+        if ! download "$archive_url" "$archive_path" || \
+           ! download "$checksum_url" "$checksum_path"; then
+            if [ "$allow_cargo_fallback" = "1" ]; then
+                warn "Failed to download the pre-built binary; falling back to cargo install (STOUT_ALLOW_CARGO_FALLBACK=1)"
+                use_cargo_fallback=1
+            else
+                # A captive portal or blocked CDN must fail loudly, not turn
+                # into an unverified source build of an arbitrary revision.
+                error "Failed to download stout $version for $target."
+                error "Refusing to build from source without explicit opt-in."
+                error "Re-run with STOUT_ALLOW_CARGO_FALLBACK=1 to build from crates.io/git instead."
+                exit 1
+            fi
         fi
     fi
 
     if [ "$use_cargo_fallback" = "1" ]; then
-        if install_with_cargo; then
+        if install_with_cargo "${version:-}"; then
             echo ""
             success "stout installed successfully via cargo!"
             echo ""

@@ -592,6 +592,7 @@ pub async fn run(args: Args) -> Result<()> {
             .zip(bottle_paths.iter())
             .map(|((candidate, _), bottle_path)| stout_install::BottleInfo {
                 name: candidate.name.clone(),
+                version: candidate.new_version.clone(),
                 bottle_path: bottle_path.clone(),
             })
             .collect();

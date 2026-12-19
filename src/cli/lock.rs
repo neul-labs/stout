@@ -300,8 +300,9 @@ async fn install_from_lockfile(file: Option<PathBuf>) -> Result<()> {
         let bottles: Vec<BottleInfo> = locked_meta
             .iter()
             .zip(downloaded)
-            .map(|((name, _), bottle_path)| BottleInfo {
+            .map(|((name, pkg), bottle_path)| BottleInfo {
                 name: name.clone(),
+                version: pkg.version.clone(),
                 bottle_path,
             })
             .collect();

@@ -251,6 +251,20 @@ pub fn validate_cask_token(token: &str) -> Result<()> {
     Ok(())
 }
 
+/// Reject a downloaded cask index whose row count does not match the signed
+/// manifest, before it is allowed to replace the live cask table.
+pub(crate) fn verify_cask_count(cask_db: &Database, expected: u32) -> Result<()> {
+    if expected > 0 {
+        let found = cask_db.cask_count()?;
+        if found != expected {
+            return Err(Error::ChecksumMismatch(format!(
+                "cask index contains {found} casks, manifest signed {expected}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Index entry in the manifest (formulas, casks, linux_apps, etc.)
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct IndexEntry {
@@ -740,12 +754,11 @@ impl IndexSync {
             manifest.formula_count()
         );
 
-        // Also sync cask index if available
+        // Also sync cask index if available. A failure here is fatal: the
+        // cask count is signed, so silently keeping stale/unauthenticated
+        // cask metadata would defeat the integrity check.
         if manifest.cask_count() > 0 {
-            if let Err(e) = self.sync_cask_index(db_path, &manifest).await {
-                warn!("Failed to sync cask index: {}", e);
-                // Don't fail the whole update if cask sync fails
-            }
+            self.sync_cask_index(db_path, &manifest).await?;
         }
 
         // Formula/cask JSON fetched from the previous index is now stale.
@@ -800,20 +813,17 @@ impl IndexSync {
         // current local schema (e.g. older builds may lack newer columns or
         // indexes).
         let cask_db = Database::open_existing(temp_path)?;
+
+        // Reject a truncated or padded index *before* import_casks_from clears
+        // and rewrites the live table. `cask_count` is covered by the manifest
+        // signature; the cask index hash itself is not (legacy protocol).
+        verify_cask_count(&cask_db, manifest.cask_count())?;
+
         let mut main_db = Database::open(db_path.as_ref())?;
 
         // Import casks from cask_db to main_db
         let cask_count = main_db.import_casks_from(&cask_db)?;
-
-        // `cask_count` is covered by the manifest signature; the cask index
-        // hash itself is not (legacy protocol). At least reject a truncated or
-        // padded index.
-        let expected_count = manifest.cask_count();
-        if expected_count > 0 && cask_count != expected_count {
-            return Err(Error::ChecksumMismatch(format!(
-                "cask index contains {cask_count} casks, manifest signed {expected_count}"
-            )));
-        }
+        debug_assert_eq!(cask_count, cask_db.cask_count()?);
 
         info!("Cask index updated ({} casks)", cask_count);
         self.invalidate_json_cache();

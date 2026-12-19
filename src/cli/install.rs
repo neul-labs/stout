@@ -1177,6 +1177,7 @@ async fn install_formulas(
             .zip(bottle_paths.iter())
             .map(|((step, _), bottle_path)| BottleInfo {
                 name: step.name.clone(),
+                version: step.version.clone(),
                 bottle_path: bottle_path.clone(),
             })
             .collect();

@@ -144,9 +144,13 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
 
         // `json_hash` covers the compressed bytes, and preserving them keeps
         // the mirrored document byte-identical to the upstream index entry.
-        verify_json_hash(package, &json.compressed, formula_info.json_hash.as_deref())?;
+        let unhashed =
+            verify_json_hash(package, &json.compressed, formula_info.json_hash.as_deref())?;
 
         let json_path = format!("formulas/data/{}/{}.json.zst", first_char(package), package);
+        if let Some(hash) = &unhashed {
+            manifest.add_checksum(&json_path, hash);
+        }
         let json_dest = fsutil::safe_join(&config.output, &json_path)?;
         fsutil::write_atomic_deferred(&json_dest, &json.compressed)?;
         if let Some(parent) = json_dest.parent() {
@@ -208,9 +212,12 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
 
         let json = source.fetch_zstd_json(&source.cask_url(token)).await?;
 
-        verify_json_hash(token, &json.compressed, cask_info.json_hash.as_deref())?;
+        let unhashed = verify_json_hash(token, &json.compressed, cask_info.json_hash.as_deref())?;
 
         let json_path = format!("casks/data/{}/{}.json.zst", first_char(token), token);
+        if let Some(hash) = &unhashed {
+            manifest.add_checksum(&json_path, hash);
+        }
         let json_dest = fsutil::safe_join(&config.output, &json_path)?;
         fsutil::write_atomic_deferred(&json_dest, &json.compressed)?;
         if let Some(parent) = json_dest.parent() {
@@ -516,18 +523,36 @@ struct ZstdJson {
 ///
 /// The hash covers the compressed `.json.zst` bytes (see `documentation/docs/spec.md`), not
 /// the decompressed JSON.
-fn verify_json_hash(name: &str, compressed: &[u8], expected: Option<&str>) -> Result<()> {
-    if let Some(expected) = expected {
-        if !stout_util::json_hash_matches(compressed, expected) {
-            let actual = stout_util::sha256_bytes(compressed);
-            return Err(Error::ChecksumMismatch(
-                name.to_string(),
-                expected.to_string(),
-                actual,
-            ));
+///
+/// Returns the computed sha256 when the index entry has no `json_hash`. Older
+/// index builds may leave the column NULL; in that case the mirror manifest
+/// records the digest of the bytes it copied so later verification can at
+/// least detect corruption or replacement in the mirror itself.
+fn verify_json_hash(
+    name: &str,
+    compressed: &[u8],
+    expected: Option<&str>,
+) -> Result<Option<String>> {
+    match expected {
+        Some(expected) => {
+            if !stout_util::json_hash_matches(compressed, expected) {
+                let actual = stout_util::sha256_bytes(compressed);
+                return Err(Error::ChecksumMismatch(
+                    name.to_string(),
+                    expected.to_string(),
+                    actual,
+                ));
+            }
+            Ok(None)
+        }
+        None => {
+            warn!(
+                "{} has no json_hash in the source index; recording the copied sha256",
+                name
+            );
+            Ok(Some(stout_util::sha256_bytes(compressed)))
         }
     }
-    Ok(())
 }
 
 /// Detects and fetches source index data.
@@ -738,6 +763,11 @@ mod tests {
             verify_json_hash("jq", &compressed, Some(&decompressed_hash)),
             Err(Error::ChecksumMismatch(_, _, _))
         ));
+
+        // A missing json_hash is not accepted silently: callers record the
+        // returned digest in the mirror manifest.
+        let computed = verify_json_hash("jq", &compressed, None).unwrap();
+        assert_eq!(computed.as_deref(), Some(expected.as_str()));
     }
 
     #[test]
