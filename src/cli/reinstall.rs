@@ -7,7 +7,7 @@ use console::style;
 use std::sync::Arc;
 use stout_fetch::{DownloadCache, DownloadClient, ProgressReporter};
 use stout_index::Database;
-use stout_install::{extract_bottle_pending, link_package, relocate_bottle, unlink_package};
+use stout_install::{extract_bottle_pending_checked, link_package, relocate_bottle, unlink_package};
 use stout_state::{version_string, InstalledPackages};
 
 /// The state mutation owed for one package, applied in a single locked update
@@ -189,7 +189,12 @@ pub async fn run(args: Args) -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("No bottle was downloaded for {}", name))?;
 
                 crate::outln!("  {} Extracting...", style("•").dim());
-                let pending = extract_bottle_pending(bottle_path, &paths.cellar)?;
+                let pending = extract_bottle_pending_checked(
+                    bottle_path,
+                    &paths.cellar,
+                    &formula.name,
+                    &formula.version,
+                )?;
 
                 // Relocate Homebrew placeholders to actual paths. This is
                 // fatal (as in the install path): dropping `pending` removes

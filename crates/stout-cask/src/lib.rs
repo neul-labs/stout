@@ -209,13 +209,13 @@ pub(crate) fn verify_extracted_tree(root: &Path) -> Result<()> {
     verify_extracted_tree_allowing(root, &[])
 }
 
-/// Like [`verify_extracted_tree`], but symlinks that resolve into one of
-/// `allowed_targets` are accepted even though they leave `root`.
+/// Like [`verify_extracted_tree`], but a root-level symlink named
+/// `Applications` may resolve into one of `allowed_targets`.
 ///
 /// Mounted DMGs conventionally carry a top-level `Applications` symlink
 /// pointing at the real `/Applications` as a drag-and-drop hint; that is a
-/// legitimate destination, not an escape. Any other out-of-tree target is
-/// still rejected.
+/// legitimate destination, not an escape. Any other out-of-tree target, and
+/// any other symlink name, is still rejected.
 pub(crate) fn verify_extracted_tree_allowing(
     root: &Path,
     allowed_targets: &[PathBuf],
@@ -361,6 +361,24 @@ mod tree_tests {
         assert!(
             verify_extracted_tree_allowing(root.path(), &[appdir.path().to_path_buf()]).is_err()
         );
+    }
+
+    #[test]
+    fn allowlisted_destination_is_only_for_a_root_applications_hint() {
+        let root = tempfile::tempdir().unwrap();
+        let appdir = tempfile::tempdir().unwrap();
+        let allowed = [appdir.path().to_path_buf()];
+
+        // A bundle-shaped symlink to the destination is not a drag hint and
+        // would make the installer copy the destination into itself.
+        symlink(appdir.path(), root.path().join("Foo.app")).unwrap();
+        assert!(verify_extracted_tree_allowing(root.path(), &allowed).is_err());
+
+        // Nor is a nested link treated as the hint.
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        symlink(appdir.path(), nested.join("Applications")).unwrap();
+        assert!(verify_extracted_tree_allowing(root.path(), &allowed).is_err());
     }
 
     #[test]

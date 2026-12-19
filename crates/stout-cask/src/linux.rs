@@ -7,9 +7,8 @@ use crate::state::InstalledArtifact;
 use crate::{validate_archive_members, validate_token, verify_extracted_tree};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use stout_index::Cask;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// Synchronous version for use with spawn_blocking
 pub fn install_artifact_sync(
@@ -122,10 +121,14 @@ fn install_appimage_sync(
         dest.display()
     );
 
-    // Try to extract .desktop file
-    if let Err(e) = extract_desktop_file(&dest, token) {
-        debug!("Could not extract desktop file: {}", e);
-    }
+    // Desktop integration would require executing the freshly downloaded
+    // AppImage (`--appimage-extract`) to read its squashfs. Installing a cask
+    // must never run its payload, and there is no in-process squashfs reader,
+    // so skip desktop integration rather than executing untrusted code.
+    debug!(
+        "Skipping desktop integration for {} (would require executing the AppImage)",
+        token
+    );
 
     let artifacts = vec![
         InstalledArtifact {
@@ -364,55 +367,6 @@ fn is_executable(path: &Path) -> bool {
     } else {
         false
     }
-}
-
-/// Extract .desktop file from AppImage
-fn extract_desktop_file(appimage_path: &Path, token: &str) -> Result<()> {
-    // Validate token to prevent path traversal
-    validate_token(token)?;
-
-    let applications_dir = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("~/.local/share"))
-        .join("applications");
-    std::fs::create_dir_all(&applications_dir)?;
-
-    // Security: Verify AppImage is a regular executable file before executing
-    if !appimage_path.is_file() {
-        warn!("AppImage path is not a file: {}", appimage_path.display());
-        return Err(Error::InstallFailed(format!(
-            "AppImage is not a file: {}",
-            appimage_path.display()
-        )));
-    }
-
-    // Run the AppImage inside a per-token directory: `--appimage-extract`
-    // always writes to `./squashfs-root`, so a shared global cwd would let
-    // concurrent installs clobber each other.
-    let temp = tempfile::Builder::new()
-        .prefix(&format!("stout-desktop-{}-", token))
-        .tempdir()?;
-    let temp_dir = temp.path().to_path_buf();
-
-    // Try to extract using --appimage-extract (works with most AppImages)
-    let output = Command::new(appimage_path)
-        .args(["--appimage-extract", "*.desktop"])
-        .current_dir(&temp_dir)
-        .env("APPDIR", &temp_dir)
-        .output();
-
-    if let Ok(output) = output {
-        if output.status.success() {
-            // Look for .desktop file in this token's squashfs-root
-            let squashfs_root = temp_dir.join("squashfs-root");
-            if let Some(desktop) = find_file_by_extension(&squashfs_root, "desktop")? {
-                let dest = applications_dir.join(format!("{}.desktop", token));
-                std::fs::copy(&desktop, &dest)?;
-                info!("Installed desktop file to {}", dest.display());
-            }
-        }
-    }
-
-    Ok(())
 }
 
 /// Derive the paths a Linux cask would install without actually installing it.

@@ -393,6 +393,32 @@ fn install_artifact_sync_platform(
     }
 }
 
+/// Derive uninstall targets for a cask that stout did not install.
+///
+/// Like [`derive_installed_artifacts`], but the `~/Applications` fallback is
+/// only included when the primary appdir path is absent.
+pub(crate) fn derive_installed_artifacts_for_uninstall(
+    cask: &Cask,
+    prefix: &Path,
+    appdir: &Path,
+) -> Vec<InstalledArtifact> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::derive_installed_artifacts_for_uninstall(cask, prefix, appdir)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::derive_installed_artifacts(cask, prefix, appdir)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (cask, prefix, appdir);
+        Vec::new()
+    }
+}
+
 /// Derive the paths a cask would install without installing it.
 ///
 /// Used to uninstall casks that stout did not install (e.g. Homebrew-managed
@@ -493,6 +519,68 @@ mod derivation_tests {
             !paths.iter().any(|a| a.artifact_type == "pkg"),
             "pkg payloads cannot be derived safely"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uninstall_derivation_skips_unrelated_home_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let appdir = tmp.path().join("Applications");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(appdir.join("Firefox.app")).unwrap();
+        std::fs::create_dir_all(home.join("Applications/Firefox.app")).unwrap();
+
+        let cask = cask(vec![artifact("app", "Firefox.app")]);
+        let prefix = Path::new("/opt/homebrew");
+
+        // The lock derivation still lists both candidate destinations.
+        let all = crate::macos::derive_installed_artifacts_with(
+            &cask,
+            prefix,
+            &appdir,
+            Some(home.clone()),
+            false,
+        );
+        assert!(all
+            .iter()
+            .any(|a| a.installed_path == home.join("Applications/Firefox.app")));
+
+        // Uninstall only removes the existing primary path.
+        let uninstall = crate::macos::derive_installed_artifacts_with(
+            &cask,
+            prefix,
+            &appdir,
+            Some(home.clone()),
+            true,
+        );
+        assert!(uninstall
+            .iter()
+            .any(|a| a.installed_path == appdir.join("Firefox.app")));
+        assert!(!uninstall
+            .iter()
+            .any(|a| a.installed_path == home.join("Applications/Firefox.app")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn uninstall_derivation_uses_home_app_when_primary_is_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let appdir = tmp.path().join("Applications");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&appdir).unwrap();
+        std::fs::create_dir_all(home.join("Applications/Firefox.app")).unwrap();
+
+        let cask = cask(vec![artifact("app", "Firefox.app")]);
+        let derived = crate::macos::derive_installed_artifacts_with(
+            &cask,
+            Path::new("/opt/homebrew"),
+            &appdir,
+            Some(home.clone()),
+            true,
+        );
+        assert!(derived
+            .iter()
+            .any(|a| a.installed_path == home.join("Applications/Firefox.app")));
     }
 
     #[cfg(target_os = "macos")]

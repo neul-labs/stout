@@ -49,15 +49,19 @@ fn reject_symlinked_ancestor(base: &Path, components: &[&str]) -> Result<()> {
     let mut current = base.to_path_buf();
     for component in components {
         current.push(component);
-        if current
-            .symlink_metadata()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            return Err(Error::InvalidName(format!(
-                "refusing to operate through symlinked path: {}",
-                current.display()
-            )));
+        match current.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(Error::InvalidName(format!(
+                    "refusing to operate through symlinked path: {}",
+                    current.display()
+                )));
+            }
+            // Not existing is fine: the caller is about to create it.
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Any other stat failure means we cannot prove the path is not a
+            // symlink. Refuse rather than proceeding through an unknown path.
+            Err(e) => return Err(Error::Io(e)),
         }
     }
     Ok(())
@@ -164,9 +168,33 @@ pub fn extract_bottle_pending(
     bottle_path: impl AsRef<Path>,
     cellar: impl AsRef<Path>,
 ) -> Result<PendingBottle> {
-    let bottle_path = bottle_path.as_ref();
-    let cellar = cellar.as_ref();
+    extract_bottle_pending_impl(bottle_path.as_ref(), cellar.as_ref(), None)
+}
 
+/// Like [`extract_bottle_pending`], but require the bottle's keg root to be
+/// `<expected_name>/<expected_version>`.
+///
+/// The archive itself declares the keg path, so without this check an archive
+/// served for one package can replace an unrelated installed keg. Callers that
+/// know which package they requested should use this variant.
+pub fn extract_bottle_pending_checked(
+    bottle_path: impl AsRef<Path>,
+    cellar: impl AsRef<Path>,
+    expected_name: &str,
+    expected_version: &str,
+) -> Result<PendingBottle> {
+    extract_bottle_pending_impl(
+        bottle_path.as_ref(),
+        cellar.as_ref(),
+        Some((expected_name, expected_version)),
+    )
+}
+
+fn extract_bottle_pending_impl(
+    bottle_path: &Path,
+    cellar: &Path,
+    expected: Option<(&str, &str)>,
+) -> Result<PendingBottle> {
     debug!(
         "Extracting {} to {}",
         bottle_path.display(),
@@ -182,6 +210,7 @@ pub fn extract_bottle_pending(
 
     let mut hook = BottleHook {
         cellar,
+        expected,
         install_path: None,
         install_rel: None,
         rollback: ExtractionRollback {
@@ -223,6 +252,7 @@ pub fn extract_bottle_pending(
 /// restored if the shared extractor fails.
 struct BottleHook<'a> {
     cellar: &'a Path,
+    expected: Option<(&'a str, &'a str)>,
     install_path: Option<PathBuf>,
     install_rel: Option<PathBuf>,
     rollback: ExtractionRollback,
@@ -257,6 +287,15 @@ impl ExtractHook for BottleHook<'_> {
                     "unsafe package name/version in bottle: {}/{}",
                     pkg_name, version
                 )));
+            }
+
+            if let Some((expected_name, expected_version)) = self.expected {
+                if pkg_name.as_ref() != expected_name || version.as_ref() != expected_version {
+                    return Err(ExtractError::Invalid(format!(
+                        "bottle keg is {}/{}, expected {}/{}",
+                        pkg_name, version, expected_name, expected_version
+                    )));
+                }
             }
 
             // Never install through a symlinked `name`/`version` path.
@@ -518,24 +557,26 @@ pub fn relocate_bottle(install_path: impl AsRef<Path>, prefix: impl AsRef<Path>)
     }
     let groups: Vec<Vec<PathBuf>> = groups.into_values().collect();
 
-    groups.par_iter().for_each(|group| {
+    groups.par_iter().try_for_each(|group| -> Result<()> {
         let Some(primary) = group.first() else {
-            return;
+            return Ok(());
         };
 
+        // Relocation failures must abort the install: a partially-relocated
+        // keg cannot be committed as a success.
         let modified = if is_elf_binary(primary) {
-            relocate_elf_binary(primary, &prefix_str).unwrap_or(false)
+            relocate_elf_binary(primary, &prefix_str)?
         } else if is_macho_binary(primary) {
             #[cfg(target_os = "macos")]
             {
-                relocate_macho_binary(primary, &prefix_str, &cellar_str).unwrap_or(false)
+                relocate_macho_binary(primary, &prefix_str, &cellar_str)?
             }
             #[cfg(not(target_os = "macos"))]
             {
                 false
             }
         } else {
-            relocate_file(primary, &prefix_str, &cellar_str).unwrap_or(false)
+            relocate_file(primary, &prefix_str, &cellar_str)?
         };
 
         if modified {
@@ -567,7 +608,9 @@ pub fn relocate_bottle(install_path: impl AsRef<Path>, prefix: impl AsRef<Path>)
                 ),
             }
         }
-    });
+
+        Ok(())
+    })?;
 
     let count = relocated_count.load(Ordering::Relaxed);
     if count > 0 {
@@ -899,6 +942,14 @@ fn parse_macho_load_commands(path: &Path) -> Result<Vec<MachLoadCommand>> {
         .output()
         .map_err(Error::Io)?;
 
+    if !output.status.success() {
+        return Err(Error::Other(format!(
+            "otool failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut commands = Vec::new();
 
@@ -958,7 +1009,15 @@ const PH_LIBRARY: &[u8] = b"@@HOMEBREW_LIBRARY@@";
 impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
         if let Some(perms) = self.perms.take() {
-            let _ = fs::set_permissions(self.path, perms);
+            if let Err(e) = fs::set_permissions(self.path, perms) {
+                // Drop cannot propagate, but never silently leave a file in a
+                // state the caller did not ask for.
+                warn!(
+                    "Failed to restore permissions on {}: {}",
+                    self.path.display(),
+                    e
+                );
+            }
         }
     }
 }
@@ -999,8 +1058,15 @@ fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
     tmp.write_all(contents).map_err(Error::Io)?;
     tmp.as_file().sync_all().map_err(Error::Io)?;
 
-    if let Ok(meta) = fs::metadata(path) {
-        let _ = fs::set_permissions(tmp.path(), meta.permissions());
+    // Preserve the original mode before the rename. If the metadata cannot be
+    // read (other than the file not existing), fail instead of persisting a
+    // temp file with mode 0600 and losing exec bits.
+    match fs::metadata(path) {
+        Ok(meta) => {
+            fs::set_permissions(tmp.path(), meta.permissions()).map_err(Error::Io)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::Io(e)),
     }
 
     tmp.persist(path).map_err(|e| Error::Io(e.error))?;

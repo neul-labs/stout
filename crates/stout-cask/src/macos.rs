@@ -264,7 +264,8 @@ fn install_from_dmg_sync(
     options: &CaskInstallOptions,
 ) -> Result<(PathBuf, Vec<InstalledArtifact>)> {
     debug!("Mounting DMG for {}...", cask.token);
-    let mount_point = mount_dmg(dmg_path)?;
+    let mut mounted = mount_dmg(dmg_path)?;
+    let mount_point = mounted.mount_point().to_path_buf();
     debug!("DMG mounted, installing artifacts for {}...", cask.token);
 
     // Install based on cask artifacts metadata. Verify the mounted tree first:
@@ -280,8 +281,9 @@ fn install_from_dmg_sync(
     let result = verify_extracted_tree_allowing(&mount_point, &[appdir])
         .and_then(|_| install_cask_artifacts(cask, &mount_point, options));
 
-    // Always try to unmount, even on error
-    if let Err(e) = unmount_dmg(&mount_point) {
+    // Always try to unmount, even on error. The RAII guard would do this on
+    // drop, but detaching here keeps the error visible.
+    if let Err(e) = mounted.detach() {
         warn!("Failed to unmount DMG: {}", e);
     }
 
@@ -588,6 +590,82 @@ fn install_from_zip_sync(
 }
 
 /// Install artifacts based on cask metadata
+/// Removes artifacts a failed install already wrote.
+///
+/// Cask installs are not transactional: the app bundle is copied in phase 2
+/// before a phase-3 binary copy can fail. Without this guard the copied app
+/// stays on disk with no Caskroom/state entry, so `stout uninstall` refuses
+/// to touch it and it becomes a permanent orphan. Every recorded path that
+/// stout created (not one that pre-existed) is removed unless the install
+/// completes and calls [`commit`](Self::commit).
+struct ArtifactRecorder {
+    items: Vec<InstalledArtifact>,
+    /// Paths created by this install, removed in reverse order on failure.
+    ///
+    /// Tracked separately from `items` so a path can be registered immediately
+    /// after it is copied, before a later step (`remove_quarantine`, chmod)
+    /// can fail and return early.
+    created: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl ArtifactRecorder {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            created: Vec::new(),
+            committed: false,
+        }
+    }
+
+    /// Register a path as created by this install so a failure removes it.
+    fn track(&mut self, path: &Path) {
+        self.created.push(path.to_path_buf());
+    }
+
+    fn record(&mut self, artifact: InstalledArtifact) {
+        if !artifact.preexisting {
+            self.track(&artifact.installed_path);
+        }
+        self.items.push(artifact);
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+        self.created.clear();
+    }
+}
+
+impl Drop for ArtifactRecorder {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // A path can be tracked twice (copied, then recorded); removing a
+        // missing path is a no-op.
+        for path in self.created.iter().rev() {
+            remove_created(path);
+        }
+    }
+}
+
+/// Remove a path created by a failed install, without following symlinks.
+fn remove_created(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            if let Err(e) = std::fs::remove_dir_all(path) {
+                warn!("rollback: failed to remove {}: {}", path.display(), e);
+            }
+        }
+        Ok(_) => {
+            if let Err(e) = std::fs::remove_file(path) {
+                warn!("rollback: failed to remove {}: {}", path.display(), e);
+            }
+        }
+        Err(_) => {}
+    }
+}
+
 fn install_cask_artifacts(
     cask: &Cask,
     extracted_dir: &Path,
@@ -605,7 +683,7 @@ fn install_cask_artifacts(
 
     let mut last_installed: Option<PathBuf> = None;
     let mut generic_install_path: Option<PathBuf> = None;
-    let mut artifacts: Vec<InstalledArtifact> = Vec::new();
+    let mut artifacts = ArtifactRecorder::new();
 
     // Phase 1: handle generic artifacts (artifact, suite, font, etc.) before binaries.
     // These move files/dirs from the extracted archive to their final locations
@@ -646,7 +724,7 @@ fn install_cask_artifacts(
                     }
                     if dest.exists() && !options.force {
                         debug!("{} already exists, skipping", dest.display());
-                        artifacts.push(InstalledArtifact {
+                        artifacts.record(InstalledArtifact {
                             artifact_type: artifact.artifact_type.clone(),
                             source: source.clone(),
                             installed_path: dest.clone(),
@@ -675,10 +753,13 @@ fn install_cask_artifacts(
                         if let Some(parent) = dest.parent() {
                             std::fs::create_dir_all(parent)?;
                         }
-                        std::fs::copy(&src_path, &dest)?;
+                        copy_file(&src_path, &dest)?;
                     }
+                    // Track before the remaining steps so a failure there still
+                    // rolls the copy back.
+                    artifacts.track(&dest);
                     remove_quarantine(&dest)?;
-                    artifacts.push(InstalledArtifact {
+                    artifacts.record(InstalledArtifact {
                         artifact_type: artifact.artifact_type.clone(),
                         source: source.clone(),
                         installed_path: dest.clone(),
@@ -704,9 +785,10 @@ fn install_cask_artifacts(
                                 std::fs::remove_file(&dest)?;
                             }
                             if !dest.exists() {
-                                std::fs::copy(&found, &dest)?;
+                                copy_file(&found, &dest)?;
+                                artifacts.track(&dest);
                             }
-                            artifacts.push(InstalledArtifact {
+                            artifacts.record(InstalledArtifact {
                                 artifact_type: artifact.artifact_type.clone(),
                                 source: source.clone(),
                                 installed_path: dest.clone(),
@@ -729,9 +811,10 @@ fn install_cask_artifacts(
                         debug!("{} already exists, skipping", dest.display());
                     } else {
                         debug!("Installing font {} to {}", source, font_dir.display());
-                        std::fs::copy(&src_path, &dest)?;
+                        copy_file(&src_path, &dest)?;
+                        artifacts.track(&dest);
                     }
-                    artifacts.push(InstalledArtifact {
+                    artifacts.record(InstalledArtifact {
                         artifact_type: artifact.artifact_type.clone(),
                         source: source.clone(),
                         installed_path: dest.clone(),
@@ -768,7 +851,7 @@ fn install_cask_artifacts(
                         // preexisting so uninstall leaves it alone.
                         if dest.exists() && !options.force {
                             debug!("{} already exists, skipping", dest.display());
-                            artifacts.push(InstalledArtifact {
+                            artifacts.record(InstalledArtifact {
                                 artifact_type: artifact.artifact_type.clone(),
                                 source: source.clone(),
                                 installed_path: dest.clone(),
@@ -787,9 +870,10 @@ fn install_cask_artifacts(
                         if src_path.is_dir() {
                             copy_dir_all(&src_path, &dest)?;
                         } else {
-                            std::fs::copy(&src_path, &dest)?;
+                            copy_file(&src_path, &dest)?;
                         }
-                        artifacts.push(InstalledArtifact {
+                        artifacts.track(&dest);
+                        artifacts.record(InstalledArtifact {
                             artifact_type: artifact.artifact_type.clone(),
                             source: source.clone(),
                             installed_path: dest.clone(),
@@ -858,10 +942,11 @@ fn install_cask_artifacts(
                     if src_path.is_dir() {
                         copy_dir_all(&src_path, &share_target)?;
                     } else {
-                        std::fs::copy(&src_path, &share_target)?;
+                        copy_file(&src_path, &share_target)?;
                     }
+                    artifacts.track(&share_target);
                     remove_quarantine(&share_target)?;
-                    artifacts.push(InstalledArtifact {
+                    artifacts.record(InstalledArtifact {
                         artifact_type: "artifact".to_string(),
                         source: cask.token.clone(),
                         installed_path: share_target.clone(),
@@ -870,7 +955,7 @@ fn install_cask_artifacts(
                     last_installed = Some(share_target.clone());
                     generic_install_path = Some(share_target);
                 } else if share_target.exists() {
-                    artifacts.push(InstalledArtifact {
+                    artifacts.record(InstalledArtifact {
                         artifact_type: "artifact".to_string(),
                         source: cask.token.clone(),
                         installed_path: share_target.clone(),
@@ -907,9 +992,10 @@ fn install_cask_artifacts(
                 } else {
                     debug!("Installing {} to {}", app_name, appdir.display());
                     copy_dir_all(&app_path, &dest)?;
+                    artifacts.track(&dest);
                     remove_quarantine(&dest)?;
                 }
-                artifacts.push(InstalledArtifact {
+                artifacts.record(InstalledArtifact {
                     artifact_type: artifact.artifact_type.clone(),
                     source: source.clone(),
                     installed_path: dest.clone(),
@@ -1001,7 +1087,11 @@ fn install_cask_artifacts(
                         // Ensure bindir exists (may not exist on clean installs)
                         let _ = std::fs::create_dir_all(&bindir);
                         debug!("Installing binary {} to {}", binary_name, bindir.display());
-                        std::fs::copy(&bin_path, &dest)?;
+                        if let Some(parent) = dest.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        copy_file(&bin_path, &dest)?;
+                        artifacts.track(&dest);
 
                         // Make executable
                         #[cfg(unix)]
@@ -1013,7 +1103,7 @@ fn install_cask_artifacts(
                             )?;
                         }
                     }
-                    artifacts.push(InstalledArtifact {
+                    artifacts.record(InstalledArtifact {
                         artifact_type: artifact.artifact_type.clone(),
                         source: source.clone(),
                         installed_path: dest.clone(),
@@ -1045,10 +1135,11 @@ fn install_cask_artifacts(
             if !dest.exists() {
                 debug!("Installing {} to {}", app_name, appdir.display());
                 copy_dir_all(&app_bundle, &dest)?;
+                artifacts.track(&dest);
                 remove_quarantine(&dest)?;
                 last_installed = Some(dest.clone());
             }
-            artifacts.push(InstalledArtifact {
+            artifacts.record(InstalledArtifact {
                 artifact_type: "app".to_string(),
                 source: app_name,
                 installed_path: dest,
@@ -1067,7 +1158,8 @@ fn install_cask_artifacts(
         })?
     };
 
-    Ok((primary, artifacts))
+    artifacts.commit();
+    Ok((primary, std::mem::take(&mut artifacts.items)))
 }
 
 /// Derive the paths a cask would install without actually installing it.
@@ -1079,6 +1171,28 @@ pub(crate) fn derive_installed_artifacts(
     cask: &Cask,
     prefix: &Path,
     appdir: &Path,
+) -> Vec<InstalledArtifact> {
+    derive_installed_artifacts_with(cask, prefix, appdir, dirs::home_dir(), false)
+}
+
+/// Derive uninstall targets. Unlike [`derive_installed_artifacts`], the
+/// `~/Applications` fallback is only included when the primary appdir path is
+/// absent, so removing a cask installed by Homebrew cannot delete an unrelated
+/// bundle of the same name from the fallback location.
+pub(crate) fn derive_installed_artifacts_for_uninstall(
+    cask: &Cask,
+    prefix: &Path,
+    appdir: &Path,
+) -> Vec<InstalledArtifact> {
+    derive_installed_artifacts_with(cask, prefix, appdir, dirs::home_dir(), true)
+}
+
+pub(crate) fn derive_installed_artifacts_with(
+    cask: &Cask,
+    prefix: &Path,
+    appdir: &Path,
+    home: Option<PathBuf>,
+    home_fallback_only_if_missing: bool,
 ) -> Vec<InstalledArtifact> {
     fn record(out: &mut Vec<InstalledArtifact>, artifact_type: &str, source: &str, path: PathBuf) {
         out.push(InstalledArtifact {
@@ -1098,7 +1212,6 @@ pub(crate) fn derive_installed_artifacts(
 
     let mut out = Vec::new();
     let bindir = prefix.join("bin");
-    let home = dirs::home_dir();
 
     for artifact in &cask.artifacts {
         let Some(source) = artifact.source.as_deref() else {
@@ -1108,12 +1221,20 @@ pub(crate) fn derive_installed_artifacts(
         match artifact.artifact_type.as_str() {
             "app" => {
                 if let Some(name) = name {
-                    record(&mut out, "app", source, appdir.join(&name));
+                    let app_path = appdir.join(&name);
+                    let app_exists = app_path.exists();
+                    record(&mut out, "app", source, app_path.clone());
                     // Homebrew falls back to ~/Applications when /Applications
-                    // is not writable, so consider both locations.
+                    // is not writable. When deriving uninstall targets, only
+                    // consider that fallback if the primary path is absent:
+                    // otherwise a same-named but unrelated bundle in
+                    // ~/Applications would be deleted too.
                     if let Some(home) = &home {
                         let home_app = home.join("Applications").join(&name);
-                        if home_app != appdir.join(&name) {
+                        if home_app != app_path
+                            && (!home_fallback_only_if_missing || !app_exists)
+                            && home_app.exists()
+                        {
                             record(&mut out, "app", source, home_app);
                         }
                     }
@@ -1309,7 +1430,7 @@ fn wait_for_child(
 }
 
 /// Mount a DMG file
-fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
+fn mount_dmg(dmg_path: &Path) -> Result<MountedDmg> {
     let stem = dmg_path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -1327,6 +1448,7 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
         .tempdir_in(std::env::temp_dir())?
         .keep();
     if mount_point == std::env::temp_dir() || !is_within(&mount_point, &std::env::temp_dir()) {
+        let _ = remove_temp_dir(&mount_point);
         return Err(Error::InvalidInput(format!(
             "unsafe DMG mount point: {}",
             mount_point.display()
@@ -1364,6 +1486,8 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
         // stdio and blocking until the attach timeout.
         use std::io::IsTerminal;
         if !std::io::stdin().is_terminal() {
+            // Nothing was attached, so the temp mount point is safe to remove.
+            let _ = remove_temp_dir(&mount_point);
             return Err(Error::MountFailed(format!(
                 "{} contains a software license agreement; run stout \
                  interactively to accept it",
@@ -1434,38 +1558,96 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
         ));
     }
 
-    Ok(mount_point)
+    Ok(MountedDmg {
+        mount_point,
+        detached: false,
+    })
 }
 
-/// Unmount a DMG
-fn unmount_dmg(mount_point: &Path) -> Result<()> {
+/// A mounted DMG.
+///
+/// The guard detaches the volume and removes its mount point when dropped, so
+/// a panic or an early `?` return in the artifact installer cannot leak a
+/// mounted volume and its temp directory.
+struct MountedDmg {
+    mount_point: PathBuf,
+    detached: bool,
+}
+
+impl MountedDmg {
+    fn mount_point(&self) -> &Path {
+        &self.mount_point
+    }
+
+    /// Detach the volume and remove the mount point.
+    ///
+    /// Idempotent: the [`Drop`] impl performs the same work if this is never
+    /// called (for example after a panic).
+    fn detach(&mut self) -> Result<()> {
+        if self.detached {
+            return Ok(());
+        }
+        detach_volume(&self.mount_point)?;
+        self.detached = true;
+        // The mount point is a unique temp directory created by `mount_dmg`.
+        if let Err(e) = remove_temp_dir(&self.mount_point) {
+            debug!("Failed to remove DMG mount point: {}", e);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MountedDmg {
+    fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
+        if let Err(e) = detach_volume(&self.mount_point) {
+            // The volume is still attached: never recurse into a mounted
+            // image. Removing the mount point now would delete files from the
+            // mounted filesystem (or fail halfway through).
+            warn!(
+                "Failed to detach DMG at {}: {}",
+                self.mount_point.display(),
+                e
+            );
+            return;
+        }
+        let _ = remove_temp_dir(&self.mount_point);
+    }
+}
+
+/// Detach `mount_point`, retrying with `-force` if a plain detach fails.
+fn detach_volume(mount_point: &Path) -> Result<()> {
     debug!("Unmounting {}", mount_point.display());
 
-    let output = stout_util::tool_command("hdiutil")
-        .args(["detach", "-quiet"])
-        .arg(mount_point)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| Error::CommandFailed {
-            cmd: "hdiutil detach".to_string(),
-            message: e.to_string(),
-        })?;
+    for args in [vec!["detach", "-quiet"], vec!["detach", "-force", "-quiet"]] {
+        let output = stout_util::tool_command("hdiutil")
+            .args(&args)
+            .arg(mount_point)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| Error::CommandFailed {
+                cmd: "hdiutil detach".to_string(),
+                message: e.to_string(),
+            })?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        warn!("Failed to unmount DMG: {}", stderr);
-        // The volume is still attached: never recurse into a mounted image.
-        // Removing the mount point now would delete files from the mounted
-        // filesystem (or fail halfway through).
-        return Ok(());
+        if output.status.success() {
+            return Ok(());
+        }
+        if args.len() == 2 {
+            // First attempt failed; retry with `-force` before giving up.
+            debug!(
+                "hdiutil detach failed ({}); retrying with -force",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
     }
 
-    // The mount point is a unique temp directory created by `mount_dmg`.
-    if let Err(e) = remove_temp_dir(mount_point) {
-        debug!("Failed to remove DMG mount point: {}", e);
-    }
-
-    Ok(())
+    Err(Error::MountFailed(format!(
+        "could not detach {}",
+        mount_point.display()
+    )))
 }
 
 /// Find a .app bundle in a directory
@@ -1510,9 +1692,63 @@ fn find_app_in_dir(dir: &Path) -> Result<PathBuf> {
     ))
 }
 
+/// Copy a file, refusing to follow a symlink used as the source.
+///
+/// Metadata in a DMG or archive can contain a symlink to a directory outside
+/// the extraction root. Following it would copy (or recursively duplicate)
+/// unrelated data, so only regular files are accepted here.
+fn copy_file(src: &Path, dst: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(src)
+        .map_err(|e| Error::InstallFailed(format!("failed to stat {}: {}", src.display(), e)))?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::InstallFailed(format!(
+            "refusing to copy symlink {}",
+            src.display()
+        )));
+    }
+    std::fs::copy(src, dst)?;
+    Ok(())
+}
+
+/// Refuse a copy whose destination lives inside its source. Combined with the
+/// symlink check this stops a crafted DMG from making `ditto` recursively copy
+/// `/Applications` into its own subtree.
+fn refuse_recursive_copy(src: &Path, dst: &Path) -> Result<()> {
+    let Ok(real_src) = std::fs::canonicalize(src) else {
+        return Ok(());
+    };
+    let Some(parent) = dst.parent() else {
+        return Ok(());
+    };
+    let Ok(real_parent) = std::fs::canonicalize(parent) else {
+        return Ok(());
+    };
+    let real_dst = real_parent.join(dst.file_name().unwrap_or_default());
+    if real_dst.starts_with(&real_src) {
+        return Err(Error::InstallFailed(format!(
+            "refusing to copy {} into its own subtree at {}",
+            src.display(),
+            dst.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Copy a directory recursively, preserving macOS extended attributes
 /// (code signatures, resource forks, ACLs, etc.)
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    // Never copy through a symlink: a DMG could point one at the destination
+    // and make `ditto` copy the destination into itself.
+    let metadata = std::fs::symlink_metadata(src)
+        .map_err(|e| Error::InstallFailed(format!("failed to stat {}: {}", src.display(), e)))?;
+    if metadata.file_type().is_symlink() {
+        return Err(Error::InstallFailed(format!(
+            "refusing to copy symlink {}",
+            src.display()
+        )));
+    }
+    refuse_recursive_copy(src, dst)?;
+
     // Use ditto on macOS to preserve extended attributes, resource forks, and ACLs.
     // std::fs::copy does NOT preserve these, which breaks code signatures on .app bundles.
     let output = stout_util::tool_command("ditto")
@@ -1675,5 +1911,85 @@ mod tests {
     fn remove_temp_dir_refuses_outside_temp() {
         assert!(remove_temp_dir(Path::new("/etc")).is_err());
         assert!(remove_temp_dir(&std::env::temp_dir()).is_err());
+    }
+
+    fn recorded(path: PathBuf, preexisting: bool) -> InstalledArtifact {
+        InstalledArtifact {
+            artifact_type: "app".to_string(),
+            source: "Src.app".to_string(),
+            installed_path: path,
+            preexisting,
+        }
+    }
+
+    #[test]
+    fn copy_guards_refuse_symlink_and_recursive_sources() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = tmp.path().join("link");
+        symlink(&real, &link).unwrap();
+        let dest = tmp.path().join("dest");
+
+        assert!(copy_dir_all(&link, &dest).is_err());
+        assert!(copy_file(&link, &dest).is_err());
+        assert!(copy_dir_all(&real, &real.join("child")).is_err());
+    }
+
+    #[test]
+    fn artifact_recorder_rolls_back_only_created_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let created_file = tmp.path().join("created.bin");
+        let created_dir = tmp.path().join("Created.app");
+        let kept = tmp.path().join("Kept.app");
+
+        std::fs::write(&created_file, b"bin").unwrap();
+        std::fs::create_dir_all(created_dir.join("Contents")).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+
+        {
+            let mut recorder = ArtifactRecorder::new();
+            recorder.record(recorded(created_file.clone(), false));
+            recorder.record(recorded(created_dir.clone(), false));
+            recorder.record(recorded(kept.clone(), true));
+            // Dropped without `commit`, simulating a failed phase 3.
+        }
+
+        assert!(!created_file.exists(), "copied file must be rolled back");
+        assert!(!created_dir.exists(), "copied bundle must be rolled back");
+        assert!(kept.exists(), "a pre-existing path must never be removed");
+    }
+
+    #[test]
+    fn artifact_recorder_rolls_back_paths_tracked_before_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copied = tmp.path().join("Copied.app");
+        std::fs::create_dir_all(&copied).unwrap();
+
+        {
+            let mut recorder = ArtifactRecorder::new();
+            // Simulates a copy followed by a failing `remove_quarantine`, i.e.
+            // before the artifact is described and recorded.
+            recorder.track(&copied);
+        }
+
+        assert!(!copied.exists(), "a tracked copy must be rolled back");
+    }
+
+    #[test]
+    fn artifact_recorder_commit_keeps_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Installed.app");
+        std::fs::create_dir_all(&path).unwrap();
+
+        {
+            let mut recorder = ArtifactRecorder::new();
+            recorder.record(recorded(path.clone(), false));
+            recorder.commit();
+        }
+
+        assert!(path.exists(), "a committed install must keep its paths");
     }
 }

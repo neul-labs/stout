@@ -61,6 +61,21 @@ pub struct CaskSnapshot {
 }
 
 impl Snapshot {
+    /// Validate every package entry before the snapshot is stored or used.
+    ///
+    /// Snapshot JSON can be imported from an untrusted file, and restore feeds
+    /// the names directly into the installer. Reject empty/flag-like names and
+    /// anything that could escape a package directory.
+    pub fn validate(&self) -> Result<()> {
+        for formula in &self.formulas {
+            validate_restore_name("formula", &formula.name, true)?;
+        }
+        for cask in &self.casks {
+            validate_restore_name("cask", &cask.token, false)?;
+        }
+        Ok(())
+    }
+
     /// Create a new snapshot
     pub fn new(name: &str, description: Option<&str>) -> Self {
         Self {
@@ -113,6 +128,26 @@ impl Snapshot {
     }
 }
 
+/// Validate a package/token that a snapshot restore will hand to the
+/// installer. Formula names may be tap-qualified (`user/tap/formula`).
+fn validate_restore_name(kind: &str, value: &str, allow_tap: bool) -> Result<()> {
+    let invalid = value.is_empty()
+        || value.starts_with('-')
+        || value.chars().any(|c| c.is_whitespace() || c.is_control());
+    let parts: Vec<&str> = value.split('/').collect();
+    let invalid = invalid
+        || (!allow_tap && parts.len() != 1)
+        || parts.len() > 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains('\\'));
+
+    if invalid {
+        return Err(Error::InvalidSnapshotPackage(format!("{kind} '{value}'")));
+    }
+    Ok(())
+}
+
 /// Manages snapshots on disk
 pub struct SnapshotManager {
     snapshots_dir: PathBuf,
@@ -152,6 +187,7 @@ impl SnapshotManager {
 
     /// Save a snapshot to disk
     pub fn save(&self, snapshot: &Snapshot) -> Result<PathBuf> {
+        snapshot.validate()?;
         self.ensure_dir()?;
 
         let path = self.snapshot_path(&snapshot.name)?;
@@ -172,6 +208,7 @@ impl SnapshotManager {
 
         let json = std::fs::read_to_string(&path)?;
         let snapshot: Snapshot = serde_json::from_str(&json)?;
+        snapshot.validate()?;
         Ok(snapshot)
     }
 
@@ -309,6 +346,55 @@ mod tests {
         // Delete
         manager.delete("test").unwrap();
         assert!(!manager.exists("test"));
+    }
+
+    #[test]
+    fn imported_snapshot_with_flag_like_name_is_rejected() {
+        let dir = tempdir().unwrap();
+        let manager = SnapshotManager::new(dir.path());
+
+        let json = r#"{
+            "name": "evil",
+            "created_at": "2024-01-01T00:00:00Z",
+            "stout_version": "0.3.0",
+            "formulas": [{"name": "--force", "version": "1.0"}],
+            "casks": []
+        }"#;
+        let err = manager.import(json).unwrap_err();
+        assert!(matches!(err, Error::InvalidSnapshotPackage(_)), "{err}");
+        assert!(!manager.exists("evil"));
+    }
+
+    #[test]
+    fn load_rejects_tampered_package_names() {
+        let dir = tempdir().unwrap();
+        let manager = SnapshotManager::new(dir.path());
+        std::fs::create_dir_all(dir.path().join("snapshots")).unwrap();
+        std::fs::write(
+            dir.path().join("snapshots/bad.json"),
+            r#"{
+                "name": "bad",
+                "created_at": "2024-01-01T00:00:00Z",
+                "stout_version": "0.3.0",
+                "formulas": [],
+                "casks": [{"token": "../../etc/passwd", "version": "1.0"}]
+            }"#,
+        )
+        .unwrap();
+
+        let err = manager.load("bad").unwrap_err();
+        assert!(matches!(err, Error::InvalidSnapshotPackage(_)), "{err}");
+    }
+
+    #[test]
+    fn tap_qualified_formula_names_are_accepted() {
+        let dir = tempdir().unwrap();
+        let manager = SnapshotManager::new(dir.path());
+
+        let mut snapshot = Snapshot::new("taps", None);
+        snapshot.add_formula("user/tap/formula", "1.0", 0, true);
+        manager.save(&snapshot).unwrap();
+        assert_eq!(manager.load("taps").unwrap().formula_count(), 1);
     }
 
     #[test]

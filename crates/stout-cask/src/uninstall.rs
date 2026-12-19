@@ -8,11 +8,13 @@
 //! receipts.
 
 use crate::error::{Error, Result};
-use crate::install::derive_installed_artifacts;
+use crate::install::derive_installed_artifacts_for_uninstall;
 use crate::state::{InstalledArtifact, InstalledCasks};
 use std::path::{Component, Path, PathBuf};
 use stout_index::Cask;
 use tracing::debug;
+#[cfg(target_os = "macos")]
+use tracing::warn;
 
 /// Directives declared by a cask's `uninstall` stanza.
 #[derive(Debug, Default, Clone)]
@@ -465,10 +467,6 @@ pub async fn uninstall_cask(
         ..UninstallReport::default()
     };
 
-    // Quit the app and unload launch daemons before touching their files:
-    // deleting a running bundle leaves the process with unlinked code.
-    run_quit_directives(&directives);
-
     // Prefer the provenance recorded at install time. When there is none
     // (for example a cask installed by Homebrew), derive the paths from the
     // cask definition instead. This is what `brew uninstall --cask` does.
@@ -480,13 +478,19 @@ pub async fn uninstall_cask(
         .any(|artifact| artifact.artifact_type != "zap");
     if !has_install_artifacts {
         if let Some(cask) = definition {
-            let derived = derive_installed_artifacts(cask, &paths.prefix, &appdir);
+            let derived = derive_installed_artifacts_for_uninstall(cask, &paths.prefix, &appdir);
             if !derived.is_empty() {
                 primary_path = derived[0].installed_path.clone();
                 artifacts.extend(derived);
             }
         }
     }
+
+    // Quit the app and unload launch daemons before touching their files:
+    // deleting a running bundle leaves the process with unlinked code.
+    // Validation against the installed artifacts keeps a crafted `launchctl`
+    // stanza from stopping arbitrary system services as root.
+    run_quit_directives(&directives, &artifacts);
 
     // Older metadata may not record zap targets; derive them on demand.
     if zap && !artifacts.iter().any(|a| a.artifact_type == "zap") {
@@ -604,7 +608,10 @@ fn record(report: &mut UninstallReport, path: PathBuf, outcome: Removal) {
 
 /// Run `quit` and `launchctl` directives. Both are best effort: the app may
 /// not be running, and the service may not be loaded.
-fn run_quit_directives(directives: &UninstallDirectives) {
+fn run_quit_directives(
+    directives: &UninstallDirectives,
+    installed_artifacts: &[InstalledArtifact],
+) {
     #[cfg(target_os = "macos")]
     {
         for app in &directives.quit {
@@ -613,6 +620,17 @@ fn run_quit_directives(directives: &UninstallDirectives) {
             }
         }
         for label in &directives.launchctl {
+            // A crafted cask could name any label; only unload a service whose
+            // plist this cask actually installed.
+            if validate_launchctl_label(label).is_err()
+                || !launchctl_label_is_installed(label, installed_artifacts)
+            {
+                warn!(
+                    "Refusing to unload launchd service {} that this cask did not install",
+                    label
+                );
+                continue;
+            }
             if let Err(reason) = unload_service(label) {
                 debug!("Could not unload launchd service {}: {}", label, reason);
             }
@@ -621,8 +639,38 @@ fn run_quit_directives(directives: &UninstallDirectives) {
 
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = directives;
+        let _ = (directives, installed_artifacts);
     }
+}
+
+/// Whether a `launchctl` label corresponds to a plist recorded as an artifact
+/// of this cask.
+#[cfg(target_os = "macos")]
+fn launchctl_label_is_installed(label: &str, artifacts: &[InstalledArtifact]) -> bool {
+    let plist = format!("{}.plist", label.trim());
+    artifacts.iter().any(|artifact| {
+        artifact
+            .installed_path
+            .file_name()
+            .map(|name| name == std::ffi::OsStr::new(&plist))
+            .unwrap_or(false)
+    })
+}
+
+/// launchd labels are reverse-DNS identifiers. Reject anything that could be
+/// interpreted as a path or a different domain (e.g. `system/foo`).
+#[cfg(target_os = "macos")]
+fn validate_launchctl_label(label: &str) -> std::result::Result<(), String> {
+    let label = label.trim();
+    if label.is_empty()
+        || label.len() > 255
+        || !label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("invalid launchctl label".to_string());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -645,10 +693,8 @@ fn quit_application(spec: &str) -> std::result::Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn unload_service(label: &str) -> std::result::Result<(), String> {
+    validate_launchctl_label(label)?;
     let label = label.trim();
-    if label.is_empty() || label.contains(char::is_whitespace) || label.contains('\0') {
-        return Err("invalid launchctl label".to_string());
-    }
     let launchctl = stout_util::trusted_tool_path("launchctl")
         .unwrap_or_else(|| PathBuf::from("/bin/launchctl"));
     let status = stout_util::tool_command("sudo")
@@ -668,12 +714,16 @@ fn unload_service(label: &str) -> std::result::Result<(), String> {
 
 /// Forget the PKG receipts recorded at install time plus any the stanza names.
 fn forget_receipts(recorded: &[String], declared: &[String], report: &mut UninstallReport) {
-    let mut ids: Vec<String> = recorded.to_vec();
+    // The `uninstall` stanza is metadata from a possibly untrusted cask. Only
+    // forget receipts that stout itself recorded at install time; honoring
+    // arbitrary declared ids as root would let a cask erase unrelated receipt
+    // state (e.g. `com.apple.pkg.CLTools_Executables`).
     for id in declared {
-        if !ids.contains(id) {
-            ids.push(id.clone());
+        if !recorded.contains(id) {
+            debug!("Not forgetting unrecorded pkgutil receipt {}", id);
         }
     }
+    let ids = recorded.to_vec();
     if ids.is_empty() {
         return;
     }
@@ -864,6 +914,46 @@ mod tests {
             source: Some(source.to_string()),
             stanza: None,
         }
+    }
+
+    #[test]
+    fn forget_receipts_ignores_declared_ids() {
+        let mut report = UninstallReport::default();
+        forget_receipts(
+            &[],
+            &["com.apple.pkg.CLTools_Executables".to_string()],
+            &mut report,
+        );
+        assert!(report.forgotten_receipts.is_empty());
+        assert!(report.failed_receipts.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launchctl_label_requires_a_recorded_plist() {
+        let installed = vec![InstalledArtifact {
+            artifact_type: "artifact".to_string(),
+            source: "com.example.daemon.plist".to_string(),
+            installed_path: PathBuf::from("/Library/LaunchDaemons/com.example.daemon.plist"),
+            preexisting: false,
+        }];
+        assert!(launchctl_label_is_installed(
+            "com.example.daemon",
+            &installed
+        ));
+        assert!(!launchctl_label_is_installed(
+            "com.apple.pkg.CLTools_Executables",
+            &installed
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launchctl_labels_reject_domains_and_paths() {
+        assert!(validate_launchctl_label("com.example.daemon").is_ok());
+        assert!(validate_launchctl_label("system/com.example").is_err());
+        assert!(validate_launchctl_label("com.example service").is_err());
+        assert!(validate_launchctl_label("").is_err());
     }
 
     #[test]

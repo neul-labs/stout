@@ -1,7 +1,9 @@
 //! Tests for stout-install
 
 use crate::error::Error;
-use crate::extract::{extract_bottle, relocate_bottle, remove_package};
+use crate::extract::{
+    extract_bottle, extract_bottle_pending_checked, relocate_bottle, remove_package,
+};
 use crate::link::{link_package, unlink_package};
 use crate::receipt::{read_receipt, write_receipt, InstallReceipt, RuntimeDependency};
 use flate2::write::GzEncoder;
@@ -739,6 +741,43 @@ fn test_extract_rejects_symlinked_keg_root() {
 }
 
 #[test]
+fn test_extract_checked_rejects_mismatched_keg_root() {
+    // The archive declares its own keg path. When installing a bottle for
+    // `curl`, an archive that publishes `wget/1.0.0` must be rejected rather
+    // than replacing the installed wget keg.
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let existing = cellar.join("wget/1.0.0/bin");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(existing.join("wget"), b"OLD").unwrap();
+
+    let bottle = tmp.path().join("curl.tar.gz");
+    write_bottle(&bottle, &[file_header(b"wget/1.0.0/bin/wget", b"EVIL")]);
+
+    let result = extract_bottle_pending_checked(&bottle, &cellar, "curl", "1.0.0");
+    assert!(matches!(result, Err(Error::InvalidBottle(_))));
+    assert_eq!(
+        std::fs::read(existing.join("wget")).unwrap(),
+        b"OLD",
+        "the unrelated keg must not be replaced"
+    );
+}
+
+#[test]
+fn test_extract_checked_accepts_matching_keg_root() {
+    let tmp = tempdir().unwrap();
+    let cellar = tmp.path().join("Cellar");
+    let bottle = tmp.path().join("curl.tar.gz");
+    write_bottle(&bottle, &[file_header(b"curl/8.0/bin/curl", b"NEW")]);
+
+    let pending = extract_bottle_pending_checked(&bottle, &cellar, "curl", "8.0").unwrap();
+    assert_eq!(
+        std::fs::read(pending.path().join("bin/curl")).unwrap(),
+        b"NEW"
+    );
+}
+
+#[test]
 fn test_extract_rejects_cross_package_entries() {
     // A bottle must not be able to write into another package's keg (which
     // would then be linked into the prefix).
@@ -803,6 +842,30 @@ fn test_relocate_preserves_hardlinks() {
         std::fs::metadata(&primary).unwrap().ino(),
         std::fs::metadata(&sibling).unwrap().ino(),
         "hardlink was not restored"
+    );
+}
+
+#[test]
+fn test_relocate_preserves_executable_bit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().unwrap();
+    let prefix = tmp.path().join("prefix");
+    let keg = prefix.join("Cellar/foo/1.0");
+    let bin = keg.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+
+    let script = bin.join("foo");
+    std::fs::write(&script, b"#!/bin/sh\n@@HOMEBREW_PREFIX@@/bin/bar\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    relocate_bottle(&keg, &prefix).unwrap();
+
+    let mode = std::fs::metadata(&script).unwrap().permissions().mode();
+    assert_eq!(
+        mode & 0o777,
+        0o755,
+        "atomic_write dropped the executable bit"
     );
 }
 

@@ -4,7 +4,7 @@
 //! for faster installation times.
 
 use crate::error::Result;
-use crate::extract::{extract_bottle_pending, relocate_bottle, PendingBottle};
+use crate::extract::{extract_bottle_pending_checked, relocate_bottle, PendingBottle};
 use crate::link::{link_package, LinkResult};
 #[cfg(test)]
 use std::collections::HashSet;
@@ -129,12 +129,19 @@ impl ParallelInstaller {
 
                 // Run blocking extraction in a spawn_blocking
                 let name = bottle.name.clone();
+                let expected_name = name.clone();
+                let expected_version = bottle.version.clone();
                 let bottle_path = bottle.bottle_path.clone();
                 let cellar_clone = cellar.clone();
                 let prefix_clone = prefix.clone();
 
                 let pending = tokio::task::spawn_blocking(move || {
-                    let pending = extract_bottle_pending(&bottle_path, &cellar_clone)?;
+                    let pending = extract_bottle_pending_checked(
+                        &bottle_path,
+                        &cellar_clone,
+                        &expected_name,
+                        &expected_version,
+                    )?;
                     // Relocate Homebrew placeholders to actual paths. On
                     // failure `pending` is dropped, removing the freshly
                     // extracted keg and restoring any replaced version.
@@ -228,9 +235,16 @@ impl ParallelInstaller {
                     })?;
 
                     let name = bottle.name.clone();
+                    let expected_name = name.clone();
+                    let expected_version = bottle.version.clone();
                     let bottle_path = bottle.bottle_path.clone();
                     let pending = tokio::task::spawn_blocking(move || {
-                        let pending = extract_bottle_pending(&bottle_path, &cellar)?;
+                        let pending = extract_bottle_pending_checked(
+                            &bottle_path,
+                            &cellar,
+                            &expected_name,
+                            &expected_version,
+                        )?;
                         relocate_bottle(pending.path(), &prefix)?;
                         Ok::<_, crate::error::Error>(pending)
                     })
@@ -488,6 +502,8 @@ impl Default for ParallelInstaller {
 pub struct BottleInfo {
     /// Package name
     pub name: String,
+    /// Package version (bare, without revision)
+    pub version: String,
     /// Path to the downloaded bottle tarball
     pub bottle_path: PathBuf,
 }
@@ -591,10 +607,12 @@ mod tests {
                 vec![
                     BottleInfo {
                         name: "alpha".to_string(),
+                        version: "1.0".to_string(),
                         bottle_path: good_bottle,
                     },
                     BottleInfo {
                         name: "broken".to_string(),
+                        version: "1.0".to_string(),
                         bottle_path: broken_bottle,
                     },
                 ],
@@ -631,10 +649,12 @@ mod tests {
                 vec![
                     BottleInfo {
                         name: "alpha".to_string(),
+                        version: "1.0".to_string(),
                         bottle_path: good_bottle,
                     },
                     BottleInfo {
                         name: "broken".to_string(),
+                        version: "1.0".to_string(),
                         bottle_path: broken_bottle,
                     },
                 ],
@@ -674,6 +694,7 @@ mod tests {
             .extract_bottles(
                 vec![BottleInfo {
                     name: "alpha".to_string(),
+                    version: "1.0".to_string(),
                     bottle_path: bottle,
                 }],
                 &cellar,
@@ -718,10 +739,12 @@ mod tests {
                 vec![
                     BottleInfo {
                         name: "alpha".to_string(),
+                        version: "1.0".to_string(),
                         bottle_path: good_bottle,
                     },
                     BottleInfo {
                         name: "broken".to_string(),
+                        version: "1.0".to_string(),
                         bottle_path: broken_bottle,
                     },
                 ],

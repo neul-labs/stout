@@ -24,6 +24,9 @@ pub enum Error {
     #[error("Invalid snapshot name: {0}")]
     InvalidSnapshotName(String),
 
+    #[error("Snapshot contains an invalid package name: {0}")]
+    InvalidSnapshotPackage(String),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
