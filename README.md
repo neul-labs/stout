@@ -514,6 +514,10 @@ stout is part of the Neul Labs command-line & filesystem toolchain:
 
 Explore the full toolchain at [neullabs.com](https://www.neullabs.com).
 
+## Contributing
+
+New contributors are welcome. Pick a [good first issue](https://github.com/neul-labs/stout/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22), comment "I'd like to take this", and see [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test and open a PR.
+
 ## License
 
 MIT License - see [LICENSE](LICENSE) for details.

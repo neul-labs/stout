@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/neul-labs/stout/discussions
+    about: Ask questions and discuss ideas in Discussions
+  - name: Security vulnerability
+    url: https://github.com/neul-labs/stout/security/advisories/new
+    about: Report security problems privately
