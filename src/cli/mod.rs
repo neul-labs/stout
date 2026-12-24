@@ -3,6 +3,7 @@
 pub mod analytics;
 pub mod audit;
 pub mod autoremove;
+pub mod leaves;
 pub mod bottle;
 pub mod bundle;
 pub mod cask;
@@ -142,6 +143,9 @@ pub enum Command {
 
     /// Remove unused dependencies
     Autoremove(autoremove::Args),
+
+    /// List installed packages that nothing else depends on
+    Leaves(leaves::Args),
 
     /// Remove old downloads and cache files
     Cleanup(cleanup::Args),
