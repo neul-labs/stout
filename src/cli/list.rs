@@ -8,7 +8,7 @@ use stout_state::{InstalledPackage, InstalledPackages, Paths};
 #[derive(ClapArgs)]
 pub struct Args {
     /// Show versions only
-    #[arg(short, long)]
+    #[arg(long)]
     pub versions: bool,
 
     /// Show full paths

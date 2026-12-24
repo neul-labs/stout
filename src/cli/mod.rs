@@ -117,6 +117,7 @@ pub enum Command {
     Install(install::Args),
 
     /// Uninstall packages
+    #[command(visible_alias = "rm", alias = "remove")]
     Uninstall(uninstall::Args),
 
     /// Reinstall packages
@@ -126,15 +127,18 @@ pub enum Command {
     Search(search::Args),
 
     /// Show package information
+    #[command(visible_alias = "abv")]
     Info(info::Args),
 
     /// List installed packages
+    #[command(visible_alias = "ls")]
     List(list::Args),
 
     /// Show outdated packages
     Outdated(outdated::Args),
 
     /// Update the formula index
+    #[command(visible_alias = "up")]
     Update(update::Args),
 
     /// Upgrade installed packages
@@ -171,12 +175,14 @@ pub enum Command {
     Unpin(unpin::Args),
 
     /// Link a package (create symlinks)
+    #[command(visible_alias = "ln")]
     Link(link::Args),
 
     /// Unlink a package (remove symlinks)
     Unlink(unlink::Args),
 
     /// Open package homepage in browser
+    #[command(visible_alias = "homepage")]
     Home(home::Args),
 
     /// Import existing Homebrew packages into Stout tracking
@@ -192,6 +198,7 @@ pub enum Command {
     Services(services::Args),
 
     /// Check system health
+    #[command(visible_alias = "dr")]
     Doctor(doctor::Args),
 
     /// Show stout configuration
@@ -232,4 +239,26 @@ pub enum Command {
 
     /// Manage multiple installation prefixes
     Prefix(prefix::Args),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Command};
+    use clap::Parser;
+
+    #[test]
+    fn command_aliases_parse() {
+        for (alias, matches) in [
+            ("ls", matches!(Cli::try_parse_from(["stout", "ls"]).unwrap().command, Command::List(_))),
+            ("rm", matches!(Cli::try_parse_from(["stout", "rm", "foo"]).unwrap().command, Command::Uninstall(_))),
+            ("remove", matches!(Cli::try_parse_from(["stout", "remove", "foo"]).unwrap().command, Command::Uninstall(_))),
+            ("abv", matches!(Cli::try_parse_from(["stout", "abv", "foo"]).unwrap().command, Command::Info(_))),
+            ("dr", matches!(Cli::try_parse_from(["stout", "dr"]).unwrap().command, Command::Doctor(_))),
+            ("up", matches!(Cli::try_parse_from(["stout", "up"]).unwrap().command, Command::Update(_))),
+            ("ln", matches!(Cli::try_parse_from(["stout", "ln", "foo"]).unwrap().command, Command::Link(_))),
+            ("homepage", matches!(Cli::try_parse_from(["stout", "homepage", "foo"]).unwrap().command, Command::Home(_))),
+        ] {
+            assert!(matches, "alias {alias} did not map to the expected command");
+        }
+    }
 }
