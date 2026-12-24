@@ -10,7 +10,7 @@ stout is designed for enterprise environments with features for private hosting,
 - [CI/CD Integration](#cicd-integration)
 - [Air-Gapped Installations](#air-gapped-installations)
 - [Multi-Prefix Environments](#multi-prefix-environments)
-- [Audit Logging](#audit-logging)
+- [Planned: Audit Logging](#planned-audit-logging)
 - [Compliance](#compliance)
 - [Performance at Scale](#performance-at-scale)
 
@@ -30,7 +30,7 @@ stout is designed for enterprise environments with features for private hosting,
 
 ### Regulated Industries
 
-- **Audit trails**: Track every package installation
+- **Operation history**: `stout history` records installed package versions over time
 - **Approved packages**: Curate allowed packages via private index
 - **Vulnerability management**: Automated scanning with `stout audit`
 
@@ -60,10 +60,10 @@ The simplest approach for teams already using GitHub:
 base_url = "https://raw.githubusercontent.com/YOUR_ORG/stout-index/main"
 ```
 
-For authentication, set a GitHub token:
-```bash
-export STOUT_GITHUB_TOKEN="ghp_xxxxx"
-```
+stout does not send authentication headers when fetching an index, so the
+index must be reachable without a token. For a genuinely private index, host
+it on an internal network (Option 2) or distribute a signed mirror
+(Air-Gapped Installations below).
 
 ### Option 2: Static File Server
 
@@ -138,6 +138,7 @@ Create a custom index with only approved packages:
 """Sync only approved formulas to private index."""
 
 import json
+import shutil
 from pathlib import Path
 
 APPROVED_FORMULAS = [
@@ -210,10 +211,10 @@ uv run python sign_index.py sign \
     --key ./keys/stout-index.key \
     --index-dir /path/to/index
 
-# Using environment variable (for CI)
+# Using an environment variable (for CI)
 export STOUT_SIGNING_KEY="private_key_hex"
 uv run python sign_index.py sign \
-    --key '$STOUT_SIGNING_KEY' \
+    --key "$STOUT_SIGNING_KEY" \
     --index-dir /path/to/index
 ```
 
@@ -250,7 +251,7 @@ jobs:
         with:
           path: |
             ~/.stout/downloads
-            ~/.stout/cache
+            ~/.stout/formulas
           key: stout-${{ runner.os }}-${{ hashFiles('Brewfile.lock') }}
           restore-keys: |
             stout-${{ runner.os }}-
@@ -271,16 +272,9 @@ stages:
   - setup
   - build
 
-variables:
-  STOUT_CACHE_DIR: ${CI_PROJECT_DIR}/.stout-cache
-
 install-deps:
   stage: setup
   image: ubuntu:22.04
-  cache:
-    key: stout-${CI_COMMIT_REF_SLUG}
-    paths:
-      - .stout-cache/
   script:
     - curl -fsSL https://raw.githubusercontent.com/neul-labs/stout/main/install.sh | bash
     - export PATH="$HOME/.local/bin:$PATH"
@@ -297,15 +291,16 @@ build:
     - make build
 ```
 
+Note: stout caches downloads under `~/.stout/downloads` and formulas under
+`~/.stout/formulas`, which GitLab's project-relative `cache:paths` cannot
+reach (unless `HOME` is redirected into the project directory), so downloads
+are not persisted between jobs.
+
 ### Jenkins
 
 ```groovy
 pipeline {
     agent any
-
-    environment {
-        STOUT_CACHE = "${WORKSPACE}/.stout-cache"
-    }
 
     stages {
         stage('Setup') {
@@ -368,29 +363,26 @@ brew "hadolint"
 Generate and commit lock files for reproducibility:
 
 ```bash
-# Generate lock file from installed packages
+# Generate a lock file from currently installed packages (default: stout.lock)
 stout lock generate
 
-# Install exact versions from lock file
+# Install exact versions from a lock file
 stout lock install
 
-# Verify lock file matches installed
-stout lock verify
+# Show lock file contents
+stout lock show
 ```
 
-**Brewfile.lock format:**
-```json
-{
-  "generated_at": "2024-11-27T12:00:00Z",
-  "stout_version": "0.1.0",
-  "packages": {
-    "jq": {
-      "version": "1.7.1",
-      "bottle_sha256": "abc123...",
-      "dependencies": ["oniguruma"]
-    }
-  }
-}
+**stout.lock format** (TOML):
+```toml
+version = 1
+created_at = "2024-11-27T12:00:00Z"
+platform = "macos-aarch64"
+
+[packages.jq]
+version = "1.7.1"
+revision = 1
+bottle_sha256 = "abc123..."
 ```
 
 ## Air-Gapped Installations
@@ -403,15 +395,27 @@ For environments without internet access.
 # Create mirror with specific packages
 stout mirror create /path/to/mirror jq curl git python@3.11
 
-# Include all dependencies
-stout mirror create /path/to/mirror --with-deps jq curl
+# Include all dependencies (on by default; skip with --no-deps)
+stout mirror create /path/to/mirror jq curl
 
-# Mirror everything in a Brewfile
+# Mirror everything currently installed
+stout mirror create /path/to/mirror --all-installed
+
+# Mirror the formulas listed in a Brewfile
 stout mirror create /path/to/mirror --from-brewfile ./Brewfile
 
-# Include casks
-stout mirror create /path/to/mirror --casks firefox visual-studio-code
+# Combine a Brewfile with extra packages on the command line
+stout mirror create /path/to/mirror jq --from-brewfile ./Brewfile
+
+# Include casks (--cask takes one value; repeat it for each cask)
+stout mirror create /path/to/mirror jq --cask firefox --cask visual-studio-code
 ```
+
+Notes: at least one package, `--all-installed`, or `--from-brewfile` is
+required even when listing only casks. With `--from-brewfile`, `PACKAGES` is
+optional and the Brewfile's `brew` entries join any packages listed on the
+command line; `cask` entries are read but not mirrored yet. `mirror update`
+does not use `--from-brewfile` yet.
 
 ### Transfer to Air-Gapped System
 
@@ -429,8 +433,8 @@ tar -xzvf stout-mirror.tar.gz -C /opt/
 **~/.stout/config.toml:**
 ```toml
 [index]
-# Point to local mirror
-base_url = "file:///opt/stout-mirror"
+# Point to a mirror served over localhost HTTP (file:// is not supported yet)
+base_url = "http://localhost:8080"
 
 [security]
 # May need to adjust for offline use
@@ -443,20 +447,27 @@ allow_unsigned = true  # Or use your own signing key
 # Start HTTP server
 stout mirror serve /opt/stout-mirror --port 8080 --bind 0.0.0.0
 
+# On an isolated machine, bind to localhost and point base_url there
+stout mirror serve /opt/stout-mirror --port 8080 --bind 127.0.0.1
+
 # Or use nginx/Apache for production
 ```
 
-### Update Mirror
+### Refresh Mirror
+
+`stout mirror update` only reports stale packages against the index — it
+does not download bottles or rewrite the manifest yet — so rebuild the
+mirror into a fresh directory:
 
 ```bash
 # On internet-connected system
-stout mirror update /path/to/mirror
+stout mirror create /path/to/mirror-new [packages...]
 
 # Verify integrity
-stout mirror verify /path/to/mirror
+stout mirror verify /path/to/mirror-new
 
-# Transfer updated files
-rsync -av /path/to/mirror/ user@airgapped:/opt/stout-mirror/
+# Transfer the verified directory into place
+rsync -av /path/to/mirror-new/ user@airgapped:/opt/stout-mirror/
 ```
 
 ### Mirror Security Options
@@ -572,123 +583,74 @@ WORKDIR /app
 CMD ["./start.sh"]
 ```
 
-## Audit Logging
+## Planned: Audit Logging
 
-Track package operations for compliance and debugging.
+stout does not yet write an audit log. An opt-in JSON-lines audit log of
+install, upgrade, uninstall and rollback operations is planned — see
+[issue #55](https://github.com/neul-labs/stout/issues/55).
 
-### Enable Audit Logging
+Available today:
 
-**~/.stout/config.toml:**
-```toml
-[audit]
-enabled = true
-log_file = "/var/log/stout/audit.log"
-log_format = "json"  # or "text"
-include_user = true
-include_timestamp = true
-```
-
-### Log Format
-
-**JSON format:**
-```json
-{
-  "timestamp": "2024-11-27T12:00:00Z",
-  "user": "developer",
-  "action": "install",
-  "packages": ["jq@1.7.1"],
-  "success": true,
-  "duration_ms": 1234,
-  "source": "bottle"
-}
-```
-
-### Centralized Logging
-
-Send logs to your SIEM or log aggregator:
-
-```bash
-# Syslog
-logger -t stout "$(cat /var/log/stout/audit.log)"
-
-# Fluent Bit / Fluentd
-# Configure to tail /var/log/stout/audit.log
-
-# Datadog
-# Use the Datadog agent with log collection
-```
+- `stout history` shows installed package versions over time (`--json` for
+  machine-readable output)
+- `stout audit` reports known vulnerabilities for installed packages
+- `stout mirror serve --log-access` logs HTTP access to a mirror
 
 ## Compliance
 
-### SOC 2
+stout holds no compliance certifications, and nothing here should be read as a
+claim of SOC 2, HIPAA, FedRAMP or FIPS compliance. What stout provides are
+capabilities that can support your own compliance programme:
 
-stout supports SOC 2 compliance through:
+1. **Private hosting**: run the index and mirrors on infrastructure you control
+2. **Custom signing keys**: verify index integrity against keys you manage
+3. **Offline mirrors**: air-gapped operation with no external network access
+4. **Lock files**: pin exact package versions for reproducible environments
+5. **Vulnerability scanning**: `stout audit` checks installed packages against
+   the index's advisory data
+6. **Operation history**: `stout history` records package version changes
 
-1. **Access controls**: Package installation requires appropriate permissions
-2. **Audit trails**: All operations logged with timestamps and users
-3. **Change management**: Version control via lock files
-4. **Vulnerability management**: Built-in `stout audit` command
-
-### HIPAA
-
-For HIPAA-regulated environments:
-
-1. **Air-gapped operation**: No external network access required
-2. **Encrypted storage**: Compatible with encrypted filesystems
-3. **Access logging**: Track who installed what and when
-
-### FedRAMP
-
-Federal deployments can use:
-
-1. **Private hosting**: No dependency on external services
-2. **Custom signing**: Own cryptographic keys
-3. **FIPS compliance**: Uses standard cryptographic algorithms
+Whether these satisfy a given control is your organisation's assessment to
+make.
 
 ## Performance at Scale
 
 ### Caching Strategies
 
-**Shared Cache for Build Agents:**
-```bash
-# NFS mount
-mount -t nfs cache-server:/stout-cache /opt/stout-cache
+stout caches downloads under `~/.stout/downloads` and formula metadata under
+`~/.stout/formulas`.
 
-# Configure stout
-export STOUT_CACHE_DIR=/opt/stout-cache
-```
+The `[cache]` table (`max_size`, `formula_ttl`, `download_ttl`) in
+`~/.stout/config.toml` is enforced at the start of every `stout install`:
+formula and download cache entries past their TTL are removed, then downloads
+are trimmed to `max_size` (oldest first). `--dry-run` skips the cleanup.
+Use `stout cleanup --prune=<days>` for a manual sweep.
 
-**Redis Cache for Metadata:**
-```toml
-[cache]
-backend = "redis"
-redis_url = "redis://cache-server:6379/0"
-```
+For shared build agents, point the cache directories at shared storage, e.g.
+symlink `~/.stout/downloads` and `~/.stout/formulas` to an NFS mount.
 
 ### Parallel Operations
 
-```bash
-# Increase parallel downloads
-stout config set install.parallel_downloads 8
+```toml
+# ~/.stout/config.toml — number of parallel downloads
+[install]
+parallel_downloads = 8
+```
 
+```bash
 # Parallel builds (source installation)
 stout install -s --jobs=16 large-package
 ```
 
 ### Monitoring
 
-Export metrics for monitoring:
+stout does not export Prometheus metrics. What exists today:
 
-```bash
-# Prometheus metrics endpoint
-stout metrics serve --port 9090
-
-# Metrics available:
-# - stout_packages_installed
-# - stout_cache_hit_ratio
-# - stout_download_duration_seconds
-# - stout_install_duration_seconds
-```
+- `stout doctor` — system health check
+- `stout history` — package version history (`--json` for machine-readable
+  output)
+- `stout audit` — known-vulnerability check for installed packages
+- `stout mirror serve --log-access` — HTTP access logs for a mirror
 
 ## Quick Reference
 
@@ -696,14 +658,9 @@ stout metrics serve --port 9090
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `STOUT_PREFIX` | Installation prefix | `/opt/homebrew` |
-| `STOUT_CACHE_DIR` | Cache directory | `~/.stout/cache` |
-| `STOUT_CONFIG` | Config file path | `~/.stout/config.toml` |
-| `STOUT_INDEX_URL` | Index URL override | (from config) |
-| `STOUT_GITHUB_TOKEN` | GitHub auth token | (none) |
-| `STOUT_SIGNING_KEY` | Signing key (CI) | (none) |
-| `STOUT_LOG_LEVEL` | Log verbosity | `info` |
-| `STOUT_NO_COLOR` | Disable colors | `false` |
+| `STOUT_PREFIX` | Installation prefix (same as global `--prefix`) | (none) |
+| `STOUT_VERBOSE` | Enable verbose output for `stout mirror` | (unset) |
+| `RUST_LOG` | Log filter for tracing, e.g. `stout=debug` | `stout=info` |
 
 ### CLI Flags for Enterprise
 
@@ -713,7 +670,6 @@ stout --prefix=/custom/path install pkg
 
 # Verbose output for debugging
 stout -v install pkg
-stout -vv install pkg  # More verbose
 
 # Skip signature verification (development only)
 stout update --insecure

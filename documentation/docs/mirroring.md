@@ -72,22 +72,9 @@ stout mirror create ./dev-mirror \
 
 ## Mirror Contents
 
-A mirror contains:
-
-```
-my-mirror/
-├── index/
-│   ├── formulas.db          # SQLite index
-│   ├── formulas.db.sig      # Index signature
-│   └── casks.db              # Cask index
-├── bottles/
-│   ├── jq-1.7.1.arm64_monterey.bottle.tar.gz
-│   ├── curl-8.4.0.arm64_monterey.bottle.tar.gz
-│   └── ...
-├── casks/
-│   └── ...
-└── manifest.json             # Mirror manifest
-```
+A mirror is a self-describing directory. See [How the Mirror is Laid
+Out](#how-the-mirror-is-laid-out) for the exact layout written by
+`stout mirror create`.
 
 ---
 
@@ -106,7 +93,7 @@ Access at `http://localhost:9000`
 ### Custom Host Binding
 
 ```bash
-stout mirror serve ./my-mirror --host 0.0.0.0 --port 9000
+stout mirror serve ./my-mirror --bind 0.0.0.0 --port 9000
 ```
 
 ### Behind a Reverse Proxy
@@ -129,28 +116,37 @@ server {
 
 ## Using a Mirror
 
-### Command Line
-
-```bash
-stout --mirror=http://localhost:9000 install jq
-```
-
-### Configuration
+Point the index at the mirror in `~/.stout/config.toml` (there is no
+`--mirror` command-line flag):
 
 ```toml
 [index]
-base_url = "http://localhost:9000/index"
-
-[mirror]
-url = "http://localhost:9000"
+base_url = "http://localhost:9000"
 ```
 
-### File-based Mirror
+### Fully Offline Clients
 
-For truly offline environments:
+`file://` URLs are not supported yet: index fetches go through `reqwest`,
+which only accepts HTTP and HTTPS. For an offline machine, copy a mirror to
+disk and serve it on localhost with `stout mirror serve` (or any static HTTP
+server):
 
 ```bash
-stout --mirror=file:///mnt/usb/stout-mirror install jq
+stout mirror serve /mnt/usb/stout-mirror --port 9000 --bind 127.0.0.1
+```
+
+```toml
+[index]
+base_url = "http://localhost:9000"
+```
+
+With the recommended `require_signature = true` and `allow_unsigned = false`,
+a non-HTTPS `base_url` is rejected, so a localhost HTTP mirror currently needs
+`allow_unsigned = true` (unless you serve the mirror over HTTPS):
+
+```toml
+[security]
+allow_unsigned = true
 ```
 
 ---
@@ -165,17 +161,22 @@ stout mirror info ./my-mirror
 
 Output:
 ```
-Mirror: ./my-mirror
-Created: 2024-01-15T10:30:00Z
-Packages: 45
-Size: 1.2 GB
+Mirror Information
 
-Packages:
-  jq 1.7.1
-  curl 8.4.0
-  wget 1.21.4
-  ...
+  Version: 1.0
+  Created: 2024-01-15T10:30:00Z
+  stout version: 0.3.0
+
+  Formulas: 45
+  Casks: 0
+  Linux apps: 0
+
+  Platforms: ["arm64_sonoma", "x86_64_sonoma"]
+  Total size: 1.2 GiB
 ```
+
+Pass `--json` to print the full `manifest.json` instead of the summary;
+package names are the keys of `formulas.packages`.
 
 ### Verify Mirror Integrity
 
@@ -184,17 +185,17 @@ stout mirror verify ./my-mirror
 ```
 
 Checks:
-- All files present
-- SHA256 checksums match
-- Signatures valid
+- `manifest.json` is present and parses
+- Every bottle listed in the manifest is present
+- Each bottle's SHA256 matches the manifest
 
 ### Update Mirror
 
-Add new packages to an existing mirror:
-
-```bash
-stout mirror create ./my-mirror --update new-package
-```
+`stout mirror update` only reports stale versions — it cannot add a
+package that is not already in the mirror (it fails with
+`Package … not found in mirror`). To add a package, rebuild the mirror
+with `mirror create`, listing the new package together with the
+existing ones. See [Refreshing a Mirror](#refreshing-a-mirror).
 
 ---
 
@@ -228,11 +229,7 @@ stout mirror serve ./transfer-mirror --port 9000 &
 # Configure stout
 cat > ~/.stout/config.toml << EOF
 [index]
-base_url = "http://localhost:9000/index"
-auto_update = false
-
-[mirror]
-url = "http://localhost:9000"
+base_url = "http://localhost:9000"
 EOF
 ```
 
@@ -260,10 +257,7 @@ stout install python@3.11 node@20
 
    ```toml
    [index]
-   base_url = "http://build-mirror.internal:9000/index"
-
-   [mirror]
-   url = "http://build-mirror.internal:9000"
+   base_url = "http://build-mirror.internal:9000"
    ```
 
 3. **Faster, reproducible builds:**
@@ -281,13 +275,16 @@ stout install python@3.11 node@20
 Only mirror what you need:
 
 ```bash
-stout mirror create ./mirror --arch arm64 --os monterey python@3.11
+stout mirror create ./mirror --platforms arm64_sonoma --platforms x86_64_sonoma \
+    python@3.11
 ```
 
 ### Exclude Development Dependencies
 
+Skip dependency resolution:
+
 ```bash
-stout mirror create ./mirror --no-dev-deps production-package
+stout mirror create ./mirror --no-deps production-package
 ```
 
 ---
@@ -298,13 +295,37 @@ stout mirror create ./mirror --no-dev-deps production-package
 
 ```bash
 $ stout mirror verify ./my-mirror
-Error: Checksum mismatch for jq-1.7.1.bottle.tar.gz
+Verifying mirror at ./my-mirror
+
+  Checking manifest.json... ✓
+
+! 2 files verified, 1 errors
+
+Error: Mirror verification failed with 1 errors
 ```
 
-Re-download the affected package:
+Pass `-v` to see which bottle failed:
 
 ```bash
-stout mirror create ./my-mirror --force jq
+$ stout mirror verify ./my-mirror -v
+...
+  Checking jq/arm64_sonoma bottle... ✗ expected 3f1..., got 9a2...
+```
+
+Re-download the affected package. `stout mirror update` only reports
+stale versions — it does not re-download bottles or rewrite the
+manifest — so rebuild the mirror into a fresh directory and verify it
+before switching over. Rebuild with the mirror's full package list
+(`stout mirror info ./my-mirror --json` lists them under the keys of
+`formulas.packages`), not just the affected one, otherwise the swap
+replaces the whole mirror with a single-package mirror:
+
+```bash
+stout mirror create ./my-mirror-fixed [packages...]
+stout mirror verify ./my-mirror-fixed
+
+# Switch over only after verify passes
+mv ./my-mirror ./my-mirror.old && mv ./my-mirror-fixed ./my-mirror
 ```
 
 ### Package Not Found in Mirror
@@ -318,10 +339,14 @@ Add the package to the mirror on a connected machine and re-transfer.
 
 ### Signature Expired
 
-Signatures have a maximum age. Re-create the mirror to get fresh signatures:
+Signatures cover the index files, so a stale mirror needs new index
+files: rebuild the mirror on a connected machine, verify it, and swap it
+into place:
 
 ```bash
-stout mirror create ./new-mirror --from ./old-mirror
+stout mirror create ./my-mirror-new [packages...]
+stout mirror verify ./my-mirror-new
+mv ./my-mirror ./my-mirror.old && mv ./my-mirror-new ./my-mirror
 ```
 
 ---
@@ -333,19 +358,26 @@ The `stout-mirror` crate produces a self-describing directory. Every
 
 ```
 my-mirror/
-├── manifest.json          # mirror metadata (created_at, generator version)
-├── index/
-│   ├── formulas.db        # SQLite formula index (FTS5 inside)
-│   ├── formulas.db.sig    # Ed25519 signature over formulas.db
-│   ├── casks.db           # cask index
-│   └── casks.db.sig
-├── bottles/
-│   └── <name>-<ver>.<platform>.bottle.tar.gz
+├── manifest.json                    # mirror metadata and SHA256 checksums
+├── formulas/
+│   ├── index.db.zst                 # filtered formula index the client syncs
+│   ├── data/<a-z>/<package>.json.zst  # recorded in manifest, not written yet
+│   └── bottles/
+│       └── <name>-<ver>.<platform>.bottle.tar.gz
 ├── casks/
-│   └── <name>-<ver>.<artifact>
-└── vulns/
-    └── cve.db             # optional: included when audit data is mirrored
+│   ├── data/
+│   └── artifacts/
+└── linux-apps/
+    ├── data/
+    └── artifacts/
 ```
+
+`formulas/index.db.zst` is the file the client fetches when syncing the
+index from `[index] base_url`. Only the index and bottles are written today;
+the manifest records a `json_path` for each package, but `mirror create`
+does not write the `.json.zst` files yet. `mirror create` also creates empty `casks/{data,artifacts}` and
+`linux-apps/{data,artifacts}` directories; cask and Linux-app artifacts
+are not downloaded yet (only formula bottles are).
 
 `stout mirror serve` simply exposes this tree over HTTP without any
 rewriting, which is why nginx, S3 website hosting, or any plain static
@@ -353,37 +385,53 @@ file server works as a drop-in replacement once the directory is staged.
 
 ---
 
-## Refreshing Without Re-Downloading Everything
+## Refreshing a Mirror
 
-The `--from` flag re-uses an existing mirror as a cache when constructing a
-new one. Bottles whose SHA256 already matches the index are linked rather
-than re-fetched:
+`stout mirror update` checks an existing mirror against the local index
+and reports which packages have a newer version or revision. It does
+**not** yet download new bottles or rewrite `manifest.json` (tracked in
+[#32](https://github.com/neul-labs/stout/issues/32)), so the way to
+bring a mirror up to date is to re-create it and verify before
+switching over:
 
 ```bash
-stout mirror create ./mirror-2026-06 \
-    --from ./mirror-2026-05 \
-    $(cat /etc/stout/approved-packages.txt)
+stout mirror create ./mirror-2026-07 [packages...]
+stout mirror verify ./mirror-2026-07
 ```
 
-Pair this with a cron job (or scheduled GitHub Action) to keep an offline
-mirror current with bounded bandwidth.
+Use `--dry-run` to preview which packages are stale without changing
+anything:
+
+```bash
+stout mirror update ./mirror-2026-06 --dry-run
+```
+
+By default every package in the manifest is checked; pass package names
+to check a subset. `--from-brewfile` is accepted by `mirror update` but not
+wired up yet.
+Remove superseded versions from a rebuilt mirror with
+`stout mirror prune` (`--keep` controls how many versions to retain).
+
+Pair this with a cron job (or scheduled GitHub Action) to rebuild,
+verify and swap in the mirror on a schedule.
 
 ---
 
 ## Verification Walkthrough
 
-`stout mirror verify` is exhaustive and is the single command you want in a
-post-deploy validation step:
+`stout mirror verify` checks that the mirror is internally consistent
+with its manifest:
 
-1. Parse `manifest.json` and confirm the generator version matches.
-2. Verify the Ed25519 signature on each index file against the trusted keys.
-3. Walk every bottle / cask listed in the index and confirm:
-    - the file is present at the expected path,
-    - its SHA256 matches the value baked into the signed index,
-    - the file size matches the declared size.
-4. (Optional) verify CVE database integrity when `vulns/` is present.
+1. Confirm `manifest.json` is present and parses.
+2. For every package in the manifest, confirm each listed bottle:
+    - is present at the expected path,
+    - has a SHA256 matching the value recorded in `manifest.json`.
 
-Any failure aborts with a non-zero exit code listing every affected file.
+It does **not** check signatures (signatures cover the upstream index
+files, not the bottles) or file sizes. Pass package names to verify a
+subset instead of everything.
+
+Any failure exits non-zero; pass `-v` to see each affected file.
 This is the right place to gate a deployment: if `stout mirror verify`
 fails, do not flip the load balancer.
 
@@ -410,10 +458,7 @@ Then point clients at the CDN edge:
 
 ```toml
 [index]
-base_url = "https://stout-mirror.cdn.example.com/index"
-
-[mirror]
-url = "https://stout-mirror.cdn.example.com"
+base_url = "https://stout-mirror.cdn.example.com"
 ```
 
 Because every file in the mirror is signed or checksummed, hosting it on

@@ -295,16 +295,14 @@ Uses FTS5 full-text search for fast results.
 
 | Option | Description |
 |--------|-------------|
-| `--desc` | Search in descriptions |
+| `--limit <n>` | Maximum results (default 20) |
 | `--cask` | Search casks only |
 | `--formula` | Search formulas only |
-| `--json` | Output as JSON |
 
 **Examples:**
 
 ```bash
 stout search json
-stout search --desc "image processing"
 stout search --cask browser
 ```
 
@@ -322,16 +320,14 @@ stout info <package>
 
 | Option | Description |
 |--------|-------------|
-| `--json` | Output as JSON |
-| `--installed` | Only show installed packages |
-| `--cask` | Show cask info |
-| `--formula` | Show formula info |
+| `--cask` | Show cask info (if both formula and cask exist) |
+| `--formula` | Show formula info (if both formula and cask exist) |
 
 **Examples:**
 
 ```bash
 stout info jq
-stout info --json python@3.11
+stout info --formula python@3.11
 ```
 
 ---
@@ -747,8 +743,8 @@ stout bundle <command>
 # Install from Brewfile
 stout bundle install
 
-# Create Brewfile
-stout bundle dump > Brewfile
+# Create Brewfile (writes ./Brewfile)
+stout bundle dump
 
 # Check status
 stout bundle check
@@ -860,8 +856,10 @@ stout mirror create ./mirror jq curl wget git
 # Serve on local network
 stout mirror serve ./mirror --port 9000
 
-# Use mirror
-stout --mirror=http://localhost:9000 install jq
+# Use mirror — set the index URL in ~/.stout/config.toml:
+# [index]
+# base_url = "http://localhost:9000"
+stout update
 ```
 
 ---
@@ -971,7 +969,6 @@ These options work with most commands:
 | Option | Description |
 |--------|-------------|
 | `--prefix=<path>` | Use custom prefix |
-| `--mirror=<url>` | Use custom mirror |
 | `--verbose` | Show detailed output |
 | `--quiet` | Suppress output |
 | `--json` | Output as JSON (where supported) |

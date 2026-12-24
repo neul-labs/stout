@@ -264,15 +264,11 @@ parallel_downloads = 8
 
 ### How do I use a mirror?
 
-```bash
-stout --mirror=http://mirror.example.com install jq
-```
-
-Or in config:
+Set the mirror as your index URL in `~/.stout/config.toml`:
 
 ```toml
-[mirror]
-url = "http://mirror.example.com"
+[index]
+base_url = "http://mirror.example.com"
 ```
 
 ---
