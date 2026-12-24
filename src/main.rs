@@ -43,6 +43,7 @@ async fn main() -> Result<()> {
         Command::Update(args) => cli::update::run(args).await,
         Command::Upgrade(args) => cli::upgrade::run(args).await,
         Command::Autoremove(args) => cli::autoremove::run(args).await,
+        Command::Shellenv(args) => cli::shellenv::run(args).await,
         Command::Cleanup(args) => cli::cleanup::run(args).await,
         Command::Deps(args) => cli::deps::run(args).await,
         Command::Uses(args) => cli::uses::run(args).await,

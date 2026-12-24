@@ -3,6 +3,7 @@
 pub mod analytics;
 pub mod audit;
 pub mod autoremove;
+pub mod shellenv;
 pub mod bottle;
 pub mod bundle;
 pub mod cask;
@@ -142,6 +143,9 @@ pub enum Command {
 
     /// Remove unused dependencies
     Autoremove(autoremove::Args),
+
+    /// Print shell initialization code
+    Shellenv(shellenv::Args),
 
     /// Remove old downloads and cache files
     Cleanup(cleanup::Args),
