@@ -21,6 +21,10 @@ pub struct Args {
     #[arg(long)]
     pub force: bool,
 
+    /// Remove even if other installed packages depend on it
+    #[arg(long)]
+    pub ignore_dependencies: bool,
+
     /// Show what would be done without doing it
     #[arg(long)]
     pub dry_run: bool,
@@ -118,7 +122,7 @@ pub async fn run(args: Args) -> Result<()> {
                 &mut installed,
                 &paths,
                 db.as_ref(),
-                args.force,
+                args.force || args.ignore_dependencies,
                 args.dry_run,
             )?;
         } else if is_cask_installed {
@@ -347,6 +351,29 @@ async fn uninstall_cask(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    #[test]
+    fn parses_ignore_dependencies() {
+        let cli = crate::cli::Cli::try_parse_from([
+            "stout",
+            "uninstall",
+            "--ignore-dependencies",
+            "foo",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::cli::Command::Uninstall(args) => {
+                assert!(args.ignore_dependencies);
+                assert_eq!(args.formulas, vec!["foo"]);
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
 }
 
 #[cfg(test)]
