@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Service status is read correctly from `launchctl`.
 - `cleanup` handles package and cask names with hyphens.
 - Version ordering keeps pre-release numbers and no longer treats words as alpha/beta ([#48](https://github.com/neul-labs/stout/pull/48)).
+- Cask DMGs with a software license agreement are detected from the image metadata instead of a mount timer: they fail fast when there is no terminal and prompt interactively when there is one.
 
 ## [0.2.2] - 2026-05-09
 
