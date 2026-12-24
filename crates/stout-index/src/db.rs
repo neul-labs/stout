@@ -305,7 +305,7 @@ impl Database {
         let pattern_prefix = format!("{}%", name);
         let pattern_contains = format!("%{}%", name);
 
-        let names = stmt
+        let initial = stmt
             .query_map(
                 params![
                     pattern_prefix,
@@ -315,9 +315,15 @@ impl Database {
                 ],
                 |row| row.get(0),
             )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        Ok(names)
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        if initial.len() >= limit {
+            return Ok(initial);
+        }
+        let mut stmt = self.conn.prepare("SELECT name FROM formulas")?;
+        let all = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(rank_similar(name, initial, all, limit))
     }
 
     // ==================== Cask methods ====================
@@ -446,7 +452,7 @@ impl Database {
         let pattern_prefix = format!("{}%", token);
         let pattern_contains = format!("%{}%", token);
 
-        let tokens = stmt
+        let initial = stmt
             .query_map(
                 params![
                     pattern_prefix,
@@ -457,9 +463,15 @@ impl Database {
                 ],
                 |row| row.get(0),
             )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        Ok(tokens)
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        if initial.len() >= limit {
+            return Ok(initial);
+        }
+        let mut stmt = self.conn.prepare("SELECT token FROM casks")?;
+        let all = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(rank_similar(token, initial, all, limit))
     }
 
     /// Search both formulas and casks
@@ -714,4 +726,26 @@ impl<'a> Transaction<'a> {
         self.tx.commit()?;
         Ok(())
     }
+}
+
+fn rank_similar(query: &str, initial: Vec<String>, all: Vec<String>, limit: usize) -> Vec<String> {
+    let max_distance = (query.len() / 3).clamp(1, 3);
+    let mut candidates: Vec<(usize, String)> = all
+        .into_iter()
+        .filter_map(|name| {
+            let distance = strsim::levenshtein(query, &name);
+            (distance <= max_distance).then_some((distance, name))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.len().cmp(&b.1.len())));
+    let mut result = initial;
+    for (_, name) in candidates {
+        if result.len() >= limit {
+            break;
+        }
+        if !result.contains(&name) {
+            result.push(name);
+        }
+    }
+    result
 }
