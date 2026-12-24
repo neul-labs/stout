@@ -3,6 +3,7 @@
 pub mod analytics;
 pub mod audit;
 pub mod autoremove;
+pub mod names;
 pub mod bottle;
 pub mod bundle;
 pub mod cask;
@@ -142,6 +143,12 @@ pub enum Command {
 
     /// Remove unused dependencies
     Autoremove(autoremove::Args),
+
+    /// List every available formula
+    Formulae(names::Args),
+
+    /// List every available cask
+    Casks(names::Args),
 
     /// Remove old downloads and cache files
     Cleanup(cleanup::Args),

@@ -320,6 +320,25 @@ impl Database {
         Ok(names)
     }
 
+
+    /// Return every formula name, sorted.
+    pub fn all_formula_names(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT name FROM formulas ORDER BY name")?;
+        let names = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(names)
+    }
+
+    /// Return every cask token, sorted.
+    pub fn all_cask_names(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT token FROM casks ORDER BY token")?;
+        let names = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(names)
+    }
+
     // ==================== Cask methods ====================
 
     /// Get the cask count
