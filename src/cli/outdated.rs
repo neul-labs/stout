@@ -291,7 +291,20 @@ pub async fn run(args: Args) -> Result<()> {
         }
     }
 
+    let code = exit_code(!args.formulas.is_empty(), outdated.len());
+    if code != 0 {
+        std::process::exit(code);
+    }
+
     Ok(())
+}
+
+fn exit_code(named: bool, outdated_count: usize) -> i32 {
+    if named && outdated_count > 0 {
+        1
+    } else {
+        0
+    }
 }
 
 /// Get remote HEAD SHA without cloning (uses git ls-remote)
@@ -314,4 +327,17 @@ fn get_remote_head_sha(url: &str, branch: &Option<String>) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("No SHA in git ls-remote output"))?;
 
     Ok(sha.to_string())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::exit_code;
+
+    #[test]
+    fn outdated_exit_code() {
+        assert_eq!(exit_code(false, 3), 0);
+        assert_eq!(exit_code(true, 0), 0);
+        assert_eq!(exit_code(true, 1), 1);
+    }
 }
