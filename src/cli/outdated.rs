@@ -329,7 +329,6 @@ fn get_remote_head_sha(url: &str, branch: &Option<String>) -> Result<String> {
     Ok(sha.to_string())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::exit_code;
