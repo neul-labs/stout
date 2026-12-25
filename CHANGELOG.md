@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Timestamps use `jiff` for UTC instead of 30-day-month arithmetic ([#43](https://github.com/neul-labs/stout/pull/43)).
 
 ### Fixed
+- Report failed crate uploads, skip verified published versions on retries, and use trusted publishing for crates.io and npm (#30).
 - Problems caused by running stout with `sudo`.
 - `upgrade` syncs state first to prevent drift, and no longer detects cask upgrades twice.
 - `upgrade` and `reinstall` overwrite links and report conflicts.
