@@ -25,6 +25,12 @@ fn similar_formula_suggestions_include_typos() {
     }
     tx.commit().unwrap();
 
-    assert!(db.find_similar("jqq", 3).unwrap().contains(&"jq".to_string()));
-    assert!(db.find_similar("ripgrp", 3).unwrap().contains(&"ripgrep".to_string()));
+    assert!(db
+        .find_similar("jqq", 3)
+        .unwrap()
+        .contains(&"jq".to_string()));
+    assert!(db
+        .find_similar("ripgrp", 3)
+        .unwrap()
+        .contains(&"ripgrep".to_string()));
 }
