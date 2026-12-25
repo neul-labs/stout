@@ -3,7 +3,6 @@
 pub mod analytics;
 pub mod audit;
 pub mod autoremove;
-pub mod shellenv;
 pub mod bottle;
 pub mod bundle;
 pub mod cask;
@@ -30,6 +29,7 @@ pub mod reinstall;
 pub mod rollback;
 pub mod search;
 pub mod services;
+pub mod shellenv;
 pub mod snapshot;
 pub mod switch;
 pub mod sync;
