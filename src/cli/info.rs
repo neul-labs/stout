@@ -204,13 +204,17 @@ fn display_formula_info(formula: &Formula, paths: &Paths, db: &Database) -> Resu
             .count();
 
         println!("\n{}:", style("Dependents").cyan());
-        let (shown, rest) = select_dependents(&dependents, 10, |name| {
-            installed_pkgs.is_installed(name)
-        });
+        let (shown, rest) =
+            select_dependents(&dependents, 10, |name| installed_pkgs.is_installed(name));
         let total = dependents.len();
         for (idx, dep) in shown.iter().enumerate() {
             let label = format!("({})", dep.dep_type.as_str());
-            print_dependent(dep, rest == 0 && idx == shown.len() - 1, &installed_pkgs, &label);
+            print_dependent(
+                dep,
+                rest == 0 && idx == shown.len() - 1,
+                &installed_pkgs,
+                &label,
+            );
         }
         if rest > 0 {
             println!(
@@ -492,7 +496,10 @@ mod tests {
     fn installed_dependents_are_shown_first_and_capped() {
         let deps = vec![dep("a"), dep("b"), dep("c"), dep("d")];
         let (shown, rest) = select_dependents(&deps, 2, |name| name == "d");
-        assert_eq!(shown.iter().map(|d| d.formula.as_str()).collect::<Vec<_>>(), vec!["d", "a"]);
+        assert_eq!(
+            shown.iter().map(|d| d.formula.as_str()).collect::<Vec<_>>(),
+            vec!["d", "a"]
+        );
         assert_eq!(rest, 2);
     }
 }
