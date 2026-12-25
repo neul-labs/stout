@@ -185,7 +185,6 @@ pub async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-
 fn collect_deps(formula: &stout_index::Formula, args: &Args) -> Vec<String> {
     let mut deps: Vec<String> = Vec::new();
     deps.extend(formula.runtime_deps().iter().cloned());
