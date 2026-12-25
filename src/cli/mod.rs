@@ -18,6 +18,7 @@ pub mod home;
 pub mod import;
 pub mod info;
 pub mod install;
+pub mod leaves;
 pub mod link;
 pub mod list;
 pub mod lock;
@@ -142,6 +143,9 @@ pub enum Command {
 
     /// Remove unused dependencies
     Autoremove(autoremove::Args),
+
+    /// List installed packages that nothing else depends on
+    Leaves(leaves::Args),
 
     /// Remove old downloads and cache files
     Cleanup(cleanup::Args),

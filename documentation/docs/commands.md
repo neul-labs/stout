@@ -1022,6 +1022,10 @@ machine-friendly status reporting.
 
 ---
 
+## `stout leaves`
+
+Lists installed formulae that no other installed formula depends on. Use `--installed-on-request` (`-r`) or `--installed-as-dependency` (`-p`) to filter by how each package was installed.
+
 ## Generating Help Pages Offline
 
 The binary ships its own help text. For scripted documentation or man pages:
