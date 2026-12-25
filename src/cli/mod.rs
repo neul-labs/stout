@@ -3,7 +3,6 @@
 pub mod analytics;
 pub mod audit;
 pub mod autoremove;
-pub mod missing;
 pub mod bottle;
 pub mod bundle;
 pub mod cask;
@@ -23,6 +22,7 @@ pub mod link;
 pub mod list;
 pub mod lock;
 pub mod mirror;
+pub mod missing;
 pub mod outdated;
 pub mod pin;
 pub mod prefix;

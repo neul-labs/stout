@@ -70,7 +70,13 @@ mod tests {
             .iter()
             .map(|(n, p)| (n.clone(), p.clone()))
             .collect();
-        assert_eq!(find_missing(&packages, &[]), vec![("b".to_string(), vec!["c".to_string()])]);
-        assert_eq!(find_missing(&packages, &["a".to_string()]), Vec::<(String, Vec<String>)>::new());
+        assert_eq!(
+            find_missing(&packages, &[]),
+            vec![("b".to_string(), vec!["c".to_string()])]
+        );
+        assert_eq!(
+            find_missing(&packages, &["a".to_string()]),
+            Vec::<(String, Vec<String>)>::new()
+        );
     }
 }
