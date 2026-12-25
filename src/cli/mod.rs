@@ -3,7 +3,6 @@
 pub mod analytics;
 pub mod audit;
 pub mod autoremove;
-pub mod leaves;
 pub mod bottle;
 pub mod bundle;
 pub mod cask;
@@ -19,6 +18,7 @@ pub mod home;
 pub mod import;
 pub mod info;
 pub mod install;
+pub mod leaves;
 pub mod link;
 pub mod list;
 pub mod lock;

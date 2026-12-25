@@ -2,8 +2,8 @@
 
 use anyhow::Result;
 use clap::Args as ClapArgs;
-use stout_state::{InstalledPackage, InstalledPackages, Paths};
 use std::collections::HashSet;
+use stout_state::{InstalledPackage, InstalledPackages, Paths};
 
 #[derive(ClapArgs)]
 pub struct Args {
