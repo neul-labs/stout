@@ -59,7 +59,12 @@ pub async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-fn db_homepage(db: &Database, name: &str, formula_only: bool, cask_only: bool) -> Result<Option<String>> {
+fn db_homepage(
+    db: &Database,
+    name: &str,
+    formula_only: bool,
+    cask_only: bool,
+) -> Result<Option<String>> {
     if !cask_only {
         if let Some(formula) = db.get_formula(name)? {
             return Ok(formula.homepage);
