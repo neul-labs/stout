@@ -359,13 +359,9 @@ mod tests {
 
     #[test]
     fn parses_ignore_dependencies() {
-        let cli = crate::cli::Cli::try_parse_from([
-            "stout",
-            "uninstall",
-            "--ignore-dependencies",
-            "foo",
-        ])
-        .unwrap();
+        let cli =
+            crate::cli::Cli::try_parse_from(["stout", "uninstall", "--ignore-dependencies", "foo"])
+                .unwrap();
         match cli.command {
             crate::cli::Command::Uninstall(args) => {
                 assert!(args.ignore_dependencies);
