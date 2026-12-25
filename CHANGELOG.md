@@ -9,11 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `stout leaves`.
+- `stout uninstall --ignore-dependencies`.
+- `stout deps` accepts several formulae and `--union`.
 - Tap formula support in `install`, `info` and `tap add`, with a Ruby formula parser in `stout-index`.
 - `--overwrite` for linking, and detection of broken same-package symlinks.
 - `--zap` warns that it does not yet remove preferences, caches or support files ([#42](https://github.com/neul-labs/stout/pull/42)).
 
 ### Changed
+- `stout outdated <names>` exits 1 when a named formula is outdated, as in Homebrew.
+- Better "did you mean" suggestions for misspelled names.
 - `doctor` scanning and auto-fix are consolidated and also run during `upgrade`.
 - `update` skips downloading the index when it is already up to date.
 - Cask installs say which app needs administrator privileges and cache `sudo` for the session.
