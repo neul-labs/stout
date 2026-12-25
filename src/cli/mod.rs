@@ -3,7 +3,6 @@
 pub mod analytics;
 pub mod audit;
 pub mod autoremove;
-pub mod desc;
 pub mod bottle;
 pub mod bundle;
 pub mod cask;
@@ -12,6 +11,7 @@ pub mod completions;
 pub mod config;
 pub mod create;
 pub mod deps;
+pub mod desc;
 pub mod doctor;
 pub mod first_run;
 pub mod history;
