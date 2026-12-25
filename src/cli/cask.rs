@@ -154,6 +154,7 @@ pub async fn run(args: Args) -> Result<()> {
             let uninstall_args = crate::cli::uninstall::Args {
                 formulas: a.casks,
                 force: a.force,
+                ignore_dependencies: false,
                 dry_run: false,
                 cask: true,
                 formula: false,

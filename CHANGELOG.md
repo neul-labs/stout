@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `stout uninstall --ignore-dependencies`.
 - `stout deps` accepts several formulae and `--union`.
 - Tap formula support in `install`, `info` and `tap add`, with a Ruby formula parser in `stout-index`.
 - `--overwrite` for linking, and detection of broken same-package symlinks.
