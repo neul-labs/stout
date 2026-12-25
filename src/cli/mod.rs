@@ -249,14 +249,68 @@ mod tests {
     #[test]
     fn command_aliases_parse() {
         for (alias, matches) in [
-            ("ls", matches!(Cli::try_parse_from(["stout", "ls"]).unwrap().command, Command::List(_))),
-            ("rm", matches!(Cli::try_parse_from(["stout", "rm", "foo"]).unwrap().command, Command::Uninstall(_))),
-            ("remove", matches!(Cli::try_parse_from(["stout", "remove", "foo"]).unwrap().command, Command::Uninstall(_))),
-            ("abv", matches!(Cli::try_parse_from(["stout", "abv", "foo"]).unwrap().command, Command::Info(_))),
-            ("dr", matches!(Cli::try_parse_from(["stout", "dr"]).unwrap().command, Command::Doctor(_))),
-            ("up", matches!(Cli::try_parse_from(["stout", "up"]).unwrap().command, Command::Update(_))),
-            ("ln", matches!(Cli::try_parse_from(["stout", "ln", "foo"]).unwrap().command, Command::Link(_))),
-            ("homepage", matches!(Cli::try_parse_from(["stout", "homepage", "foo"]).unwrap().command, Command::Home(_))),
+            (
+                "ls",
+                matches!(
+                    Cli::try_parse_from(["stout", "ls"]).unwrap().command,
+                    Command::List(_)
+                ),
+            ),
+            (
+                "rm",
+                matches!(
+                    Cli::try_parse_from(["stout", "rm", "foo"]).unwrap().command,
+                    Command::Uninstall(_)
+                ),
+            ),
+            (
+                "remove",
+                matches!(
+                    Cli::try_parse_from(["stout", "remove", "foo"])
+                        .unwrap()
+                        .command,
+                    Command::Uninstall(_)
+                ),
+            ),
+            (
+                "abv",
+                matches!(
+                    Cli::try_parse_from(["stout", "abv", "foo"])
+                        .unwrap()
+                        .command,
+                    Command::Info(_)
+                ),
+            ),
+            (
+                "dr",
+                matches!(
+                    Cli::try_parse_from(["stout", "dr"]).unwrap().command,
+                    Command::Doctor(_)
+                ),
+            ),
+            (
+                "up",
+                matches!(
+                    Cli::try_parse_from(["stout", "up"]).unwrap().command,
+                    Command::Update(_)
+                ),
+            ),
+            (
+                "ln",
+                matches!(
+                    Cli::try_parse_from(["stout", "ln", "foo"]).unwrap().command,
+                    Command::Link(_)
+                ),
+            ),
+            (
+                "homepage",
+                matches!(
+                    Cli::try_parse_from(["stout", "homepage", "foo"])
+                        .unwrap()
+                        .command,
+                    Command::Home(_)
+                ),
+            ),
         ] {
             assert!(matches, "alias {alias} did not map to the expected command");
         }
