@@ -19,8 +19,8 @@ pub enum OutputFormat {
 
 #[derive(ClapArgs)]
 pub struct Args {
-    /// Formula to show dependencies for
-    pub formula: String,
+    /// Formulae to show dependencies for
+    pub formula: Vec<String>,
 
     /// Show dependencies as a tree
     #[arg(long)]
@@ -61,6 +61,10 @@ pub struct Args {
     /// Show the dependency count
     #[arg(long, short = 'n')]
     pub count: bool,
+
+    /// Show the union of dependencies for multiple formulae
+    #[arg(long)]
+    pub union: bool,
 }
 
 /// JSON output structure for dependencies
@@ -104,37 +108,22 @@ pub async fn run(args: Args) -> Result<()> {
         &paths.stout_dir,
         config.security.to_security_policy(),
     )?;
-    let formula = sync
-        .fetch_formula_cached(&args.formula, None)
-        .await
-        .context(format!("Formula '{}' not found", args.formula))?;
+    if args.formula.is_empty() {
+        bail!("At least one formula is required");
+    }
 
     let installed = InstalledPackages::load(&paths)?;
+    let mut per_formula: Vec<Vec<String>> = Vec::new();
 
-    // Collect dependencies based on flags
-    let mut deps: Vec<String> = Vec::new();
-
-    // Runtime dependencies (always included)
-    deps.extend(formula.runtime_deps().iter().cloned());
-
-    // Build dependencies
-    if args.all || args.include_build {
-        deps.extend(formula.build_deps().iter().cloned());
+    for name in &args.formula {
+        let formula = sync
+            .fetch_formula_cached(name, None)
+            .await
+            .context(format!("Formula '{}' not found", name))?;
+        per_formula.push(collect_deps(&formula, &args));
     }
 
-    // Test dependencies
-    if args.all || args.include_test {
-        deps.extend(formula.test_deps().iter().cloned());
-    }
-
-    // Optional dependencies
-    if args.all || args.include_optional {
-        deps.extend(formula.optional_deps().iter().cloned());
-    }
-
-    // Remove duplicates while preserving order
-    let mut seen = HashSet::new();
-    deps.retain(|d| seen.insert(d.clone()));
+    let mut deps = combine_deps(&per_formula, args.union);
 
     // Filter to installed only if requested
     if args.installed {
@@ -157,10 +146,14 @@ pub async fn run(args: Args) -> Result<()> {
         args.format.unwrap_or(OutputFormat::List)
     };
 
+    if args.formula.len() > 1 && matches!(format, OutputFormat::Tree | OutputFormat::Graph) {
+        bail!("Tree and graph output support only one formula");
+    }
+
     if deps.is_empty() && !matches!(format, OutputFormat::Json) {
         println!(
             "{} has no dependencies{}",
-            style(&args.formula).cyan(),
+            style(args.formula.join(", ")).cyan(),
             if args.installed { " installed" } else { "" }
         );
         return Ok(());
@@ -168,14 +161,14 @@ pub async fn run(args: Args) -> Result<()> {
 
     match format {
         OutputFormat::Tree => {
-            println!("{}", style(&args.formula).cyan().bold());
+            println!("{}", style(&args.formula[0]).cyan().bold());
             print_dep_tree(&sync, &installed, &deps, 1, &mut HashSet::new()).await?;
         }
         OutputFormat::Graph => {
-            print_dot_graph(&args.formula, &sync, &deps, &installed).await?;
+            print_dot_graph(&args.formula[0], &sync, &deps, &installed).await?;
         }
         OutputFormat::Json => {
-            print_json(&args.formula, &sync, &deps, &installed).await?;
+            print_json(&args.formula.join(", "), &sync, &deps, &installed).await?;
         }
         OutputFormat::List => {
             for dep in &deps {
@@ -190,6 +183,46 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn collect_deps(formula: &stout_index::Formula, args: &Args) -> Vec<String> {
+    let mut deps: Vec<String> = Vec::new();
+    deps.extend(formula.runtime_deps().iter().cloned());
+    if args.all || args.include_build {
+        deps.extend(formula.build_deps().iter().cloned());
+    }
+    if args.all || args.include_test {
+        deps.extend(formula.test_deps().iter().cloned());
+    }
+    if args.all || args.include_optional {
+        deps.extend(formula.optional_deps().iter().cloned());
+    }
+    let mut seen = HashSet::new();
+    deps.retain(|d| seen.insert(d.clone()));
+    deps
+}
+
+fn combine_deps(lists: &[Vec<String>], union: bool) -> Vec<String> {
+    if lists.len() == 1 {
+        return lists[0].clone();
+    }
+    if union {
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        for list in lists {
+            for dep in list {
+                if seen.insert(dep.clone()) {
+                    result.push(dep.clone());
+                }
+            }
+        }
+        return result;
+    }
+    lists[0]
+        .iter()
+        .filter(|dep| lists[1..].iter().all(|list| list.contains(dep)))
+        .cloned()
+        .collect()
 }
 
 /// Print dependencies in DOT graph format
@@ -390,4 +423,20 @@ async fn print_dep_tree_with_indent(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::combine_deps;
+
+    fn list(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn combines_dep_lists_with_intersection_and_union() {
+        let lists = vec![list(&["a", "b", "c"]), list(&["b", "c", "d"])];
+        assert_eq!(combine_deps(&lists, false), list(&["b", "c"]));
+        assert_eq!(combine_deps(&lists, true), list(&["a", "b", "c", "d"]));
+    }
 }
