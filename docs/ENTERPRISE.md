@@ -574,76 +574,29 @@ CMD ["./start.sh"]
 
 ## Audit Logging
 
-Track package operations for compliance and debugging.
-
-### Enable Audit Logging
-
-**~/.stout/config.toml:**
-```toml
-[audit]
-enabled = true
-log_file = "/var/log/stout/audit.log"
-log_format = "json"  # or "text"
-include_user = true
-include_timestamp = true
-```
-
-### Log Format
-
-**JSON format:**
-```json
-{
-  "timestamp": "2024-11-27T12:00:00Z",
-  "user": "developer",
-  "action": "install",
-  "packages": ["jq@1.7.1"],
-  "success": true,
-  "duration_ms": 1234,
-  "source": "bottle"
-}
-```
-
-### Centralized Logging
-
-Send logs to your SIEM or log aggregator:
-
-```bash
-# Syslog
-logger -t stout "$(cat /var/log/stout/audit.log)"
-
-# Fluent Bit / Fluentd
-# Configure to tail /var/log/stout/audit.log
-
-# Datadog
-# Use the Datadog agent with log collection
-```
+stout does not currently ship an operation audit log or an `[audit]` config
+section; `stout audit` audits installed packages for known vulnerabilities. An
+audit log for operations is tracked separately.
 
 ## Compliance
 
-### SOC 2
+stout is a local package manager and helps teams keep installations
+reproducible and controlled, but it does not claim SOC 2, HIPAA, FedRAMP or FIPS
+certification. What it provides today:
 
-stout supports SOC 2 compliance through:
+- **Lock files**: `stout lock` records exact versions for reproducible
+  environments, and `stout snapshot` captures installed state.
+- **Private hosting / offline mirrors**: `stout mirror` hosts and installs from
+  local mirrors with no external network access; `stout prefix` manages
+  separate installation prefixes.
+- **Signing**: `security.require_signature`, `security.allow_unsigned`,
+  `security.max_signature_age` and `security.additional_trusted_keys` in
+  `~/.stout/config.toml` control verification; FIPS validation is not claimed.
+- **History and rollback**: `stout history` shows version history and
+  `stout rollback` returns to a previous version.
 
-1. **Access controls**: Package installation requires appropriate permissions
-2. **Audit trails**: All operations logged with timestamps and users
-3. **Change management**: Version control via lock files
-4. **Vulnerability management**: Built-in `stout audit` command
-
-### HIPAA
-
-For HIPAA-regulated environments:
-
-1. **Air-gapped operation**: No external network access required
-2. **Encrypted storage**: Compatible with encrypted filesystems
-3. **Access logging**: Track who installed what and when
-
-### FedRAMP
-
-Federal deployments can use:
-
-1. **Private hosting**: No dependency on external services
-2. **Custom signing**: Own cryptographic keys
-3. **FIPS compliance**: Uses standard cryptographic algorithms
+These features help with regulatory requirements, but compliance depends on
+your overall deployment and processes.
 
 ## Performance at Scale
 
@@ -658,13 +611,6 @@ mount -t nfs cache-server:/stout-cache /opt/stout-cache
 export STOUT_CACHE_DIR=/opt/stout-cache
 ```
 
-**Redis Cache for Metadata:**
-```toml
-[cache]
-backend = "redis"
-redis_url = "redis://cache-server:6379/0"
-```
-
 ### Parallel Operations
 
 ```bash
@@ -677,33 +623,20 @@ stout install -s --jobs=16 large-package
 
 ### Monitoring
 
-Export metrics for monitoring:
-
-```bash
-# Prometheus metrics endpoint
-stout metrics serve --port 9090
-
-# Metrics available:
-# - stout_packages_installed
-# - stout_cache_hit_ratio
-# - stout_download_duration_seconds
-# - stout_install_duration_seconds
-```
+There is no Prometheus metrics endpoint or `stout metrics` command yet. Use
+`stout doctor` for environment checks and `stout history` / `stout config show`
+to inspect state.
 
 ## Quick Reference
 
 ### Environment Variables
 
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `STOUT_PREFIX` | Installation prefix | `/opt/homebrew` |
-| `STOUT_CACHE_DIR` | Cache directory | `~/.stout/cache` |
-| `STOUT_CONFIG` | Config file path | `~/.stout/config.toml` |
-| `STOUT_INDEX_URL` | Index URL override | (from config) |
-| `STOUT_GITHUB_TOKEN` | GitHub auth token | (none) |
-| `STOUT_SIGNING_KEY` | Signing key (CI) | (none) |
-| `STOUT_LOG_LEVEL` | Log verbosity | `info` |
-| `STOUT_NO_COLOR` | Disable colors | `false` |
+| Variable | Description |
+|----------|-------------|
+| `STOUT_PREFIX` | Installation prefix (also `--prefix`) |
+| `STOUT_DIR` | stout data directory |
+| `STOUT_CACHE` | Cache directory |
+| `STOUT_VERBOSE` | Enable verbose output |
 
 ### CLI Flags for Enterprise
 
