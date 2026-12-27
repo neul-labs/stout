@@ -237,3 +237,7 @@ pub enum Command {
     /// Manage multiple installation prefixes
     Prefix(prefix::Args),
 }
+
+/// Serializes tests that temporarily override the `HOME` environment variable.
+#[cfg(test)]
+pub(crate) static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
