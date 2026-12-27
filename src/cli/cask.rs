@@ -184,6 +184,7 @@ pub async fn run(args: Args) -> Result<()> {
         CaskCommand::List(a) => {
             eprintln!("  stout list --cask");
             let list_args = crate::cli::list::Args {
+                formulas: Vec::new(),
                 versions: a.versions,
                 paths: false,
                 source: None,

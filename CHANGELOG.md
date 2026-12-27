@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `stout leaves`.
+- `stout list <formula>...` lists the files of each keg, `stout list --versions <formula>...` prints `name version`, and both exit 1 when a named formula is not installed, as in Homebrew.
 - `stout uninstall --ignore-dependencies`.
 - `stout deps` accepts several formulae and `--union`.
 - Tap formula support in `install`, `info` and `tap add`, with a Ruby formula parser in `stout-index`.
