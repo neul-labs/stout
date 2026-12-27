@@ -205,42 +205,43 @@ fn display_formula_info(formula: &Formula, paths: &Paths, db: &Database) -> Resu
 
         println!("\n{}:", style("Dependents").cyan());
 
-        // Group by type: runtime/recommended first, then build, then others
-        let mut runtime_deps: Vec<&stout_index::Dependent> = Vec::new();
-        let mut build_deps: Vec<&stout_index::Dependent> = Vec::new();
-        let mut other_deps: Vec<&stout_index::Dependent> = Vec::new();
-
-        for dep in &dependents {
-            match dep.dep_type {
-                stout_index::DependencyType::Runtime | stout_index::DependencyType::Recommended => {
-                    runtime_deps.push(dep)
-                }
-                stout_index::DependencyType::Build => build_deps.push(dep),
-                _ => other_deps.push(dep),
-            }
-        }
-
         let total = dependents.len();
-        let mut idx = 0;
-        for dep in &runtime_deps {
-            print_dependent(dep, idx == total - 1, &installed_pkgs, "(runtime)");
-            idx += 1;
+        let (shown, hidden) = select_dependents(
+            &dependents,
+            |name| installed_pkgs.is_installed(name),
+            DEPENDENTS_SHOWN,
+        );
+        for (i, dep) in shown.iter().enumerate() {
+            let label = match dep.dep_type {
+                stout_index::DependencyType::Runtime | stout_index::DependencyType::Recommended => {
+                    "(runtime)".to_string()
+                }
+                stout_index::DependencyType::Build => "(build)".to_string(),
+                _ => format!("({})", dep.dep_type.as_str()),
+            };
+            print_dependent(
+                dep,
+                hidden == 0 && i + 1 == shown.len(),
+                &installed_pkgs,
+                &label,
+            );
         }
-        for dep in &build_deps {
-            print_dependent(dep, idx == total - 1, &installed_pkgs, "(build)");
-            idx += 1;
-        }
-        for dep in &other_deps {
-            let label = format!("({})", dep.dep_type.as_str());
-            print_dependent(dep, idx == total - 1, &installed_pkgs, &label);
-            idx += 1;
+        if hidden > 0 {
+            println!(
+                "  └── {}",
+                style(format!(
+                    "... and {} more (stout uses {})",
+                    hidden, formula.name
+                ))
+                .dim()
+            );
         }
 
         println!(
             "  {} {}/{} installed",
             style("→").dim(),
             installed_count,
-            dependents.len()
+            total
         );
     }
 
@@ -289,6 +290,31 @@ fn display_formula_info(formula: &Formula, paths: &Paths, db: &Database) -> Resu
 
     println!();
     Ok(())
+}
+
+/// How many dependents `stout info` lists before pointing to `stout uses`.
+const DEPENDENTS_SHOWN: usize = 10;
+
+/// The dependents to list: installed ones first, then runtime/recommended, build and the
+/// others, each group in index order, at most `cap`. Also returns how many were left out.
+fn select_dependents(
+    dependents: &[stout_index::Dependent],
+    is_installed: impl Fn(&str) -> bool,
+    cap: usize,
+) -> (Vec<&stout_index::Dependent>, usize) {
+    let rank = |dep: &stout_index::Dependent| {
+        let group = match dep.dep_type {
+            stout_index::DependencyType::Runtime | stout_index::DependencyType::Recommended => 0,
+            stout_index::DependencyType::Build => 1,
+            _ => 2,
+        };
+        (!is_installed(&dep.formula), group)
+    };
+    let mut ordered: Vec<&stout_index::Dependent> = dependents.iter().collect();
+    ordered.sort_by_key(|dep| rank(dep)); // stable: index order inside a group
+    let hidden = ordered.len().saturating_sub(cap);
+    ordered.truncate(cap);
+    (ordered, hidden)
 }
 
 fn print_dependent(
@@ -477,4 +503,42 @@ async fn show_cask_info(
 
     println!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_dependents;
+    use stout_index::{DependencyType, Dependent};
+
+    fn dep(name: &str, dep_type: DependencyType) -> Dependent {
+        Dependent {
+            formula: name.to_string(),
+            dep_type,
+        }
+    }
+
+    #[test]
+    fn installed_dependents_come_first_and_the_rest_is_counted() {
+        let all = vec![
+            dep("a-build", DependencyType::Build),
+            dep("b-runtime", DependencyType::Runtime),
+            dep("c-installed-build", DependencyType::Build),
+            dep("d-test", DependencyType::Test),
+            dep("e-installed-runtime", DependencyType::Runtime),
+        ];
+        let installed = |name: &str| name.contains("installed");
+
+        let (shown, hidden) = select_dependents(&all, installed, 3);
+        let names: Vec<&str> = shown.iter().map(|d| d.formula.as_str()).collect();
+        assert_eq!(
+            names,
+            ["e-installed-runtime", "c-installed-build", "b-runtime"]
+        );
+        assert_eq!(hidden, 2);
+
+        let (shown, hidden) = select_dependents(&all, installed, 10);
+        assert_eq!(shown.len(), 5);
+        assert_eq!(hidden, 0);
+        assert_eq!(shown[4].formula, "d-test");
+    }
 }
