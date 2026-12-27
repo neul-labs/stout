@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `stout formulae` and `stout casks`.
 - `stout leaves`.
 - `stout uninstall --ignore-dependencies`.
 - `stout deps` accepts several formulae and `--union`.
