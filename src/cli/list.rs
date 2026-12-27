@@ -73,7 +73,9 @@ pub async fn run(args: Args) -> Result<()> {
     Ok(())
 }
 
-/// Every file and symlink below a keg, sorted, without following symlinked folders.
+/// Every file and symlink below a keg, sorted, without following symlinked folders. The
+/// bookkeeping at the keg root (`INSTALL_RECEIPT.json` and `.brew`) is not listed, as in
+/// `brew list`.
 fn keg_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
@@ -83,6 +85,14 @@ fn keg_files(dir: &Path) -> Vec<PathBuf> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            if folder == dir
+                && matches!(
+                    entry.file_name().to_str(),
+                    Some("INSTALL_RECEIPT.json" | ".brew")
+                )
+            {
+                continue;
+            }
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => pending.push(path),
                 Ok(_) => files.push(path),
@@ -327,7 +337,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn keg_files_lists_every_file_and_symlink_sorted() {
+    fn keg_files_lists_user_files_and_symlinks_sorted() {
         let root = std::env::temp_dir().join(format!("stout-list-keg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("bin")).unwrap();
@@ -335,6 +345,10 @@ mod tests {
         fs::write(root.join("bin/jq"), "").unwrap();
         fs::write(root.join("share/man/man1/jq.1"), "").unwrap();
         fs::write(root.join("INSTALL_RECEIPT.json"), "{}").unwrap();
+        fs::create_dir_all(root.join(".brew")).unwrap();
+        fs::write(root.join(".brew/jq.rb"), "").unwrap();
+        // only the root's bookkeeping is hidden, not a file of the same name further down
+        fs::write(root.join("share/INSTALL_RECEIPT.json"), "").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("jq", root.join("bin/jaq")).unwrap();
 
@@ -342,9 +356,13 @@ mod tests {
             .iter()
             .map(|p| p.strip_prefix(&root).unwrap().display().to_string())
             .collect();
-        let mut expected = vec!["INSTALL_RECEIPT.json", "bin/jq", "share/man/man1/jq.1"];
+        let mut expected = vec![
+            "bin/jq",
+            "share/INSTALL_RECEIPT.json",
+            "share/man/man1/jq.1",
+        ];
         if cfg!(unix) {
-            expected.insert(1, "bin/jaq");
+            expected.insert(0, "bin/jaq");
         }
         assert_eq!(files, expected);
         assert!(keg_files(&root.join("missing")).is_empty());
