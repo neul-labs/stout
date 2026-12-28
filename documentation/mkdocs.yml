@@ -58,6 +58,7 @@ nav:
       - Quick Start: quickstart.md
   - User Guide:
       - Commands: commands.md
+      - Homebrew compatibility: brew-compatibility.md
       - Configuration: configuration.md
       - Casks (Applications): casks.md
   - Advanced:
