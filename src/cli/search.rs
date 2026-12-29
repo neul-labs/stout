@@ -46,7 +46,10 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Search formulas
     if search_formulas {
-        let results = db.search(&args.query, args.limit)?;
+        let (results, truncated) = truncate(
+            db.search(&args.query, args.limit.saturating_add(1))?,
+            args.limit,
+        );
 
         if !results.is_empty() {
             found_any = true;
@@ -72,12 +75,26 @@ pub async fn run(args: Args) -> Result<()> {
                     width_ver = max_ver_len,
                 );
             }
+
+            if truncated {
+                println!(
+                    "  {}",
+                    style(format!(
+                        "(showing first {}, use --limit to see more)",
+                        results.len()
+                    ))
+                    .dim()
+                );
+            }
         }
     }
 
     // Search casks
     if search_casks {
-        let cask_results = db.search_casks(&args.query, args.limit)?;
+        let (cask_results, casks_truncated) = truncate(
+            db.search_casks(&args.query, args.limit.saturating_add(1))?,
+            args.limit,
+        );
 
         if !cask_results.is_empty() {
             found_any = true;
@@ -115,6 +132,17 @@ pub async fn run(args: Args) -> Result<()> {
                     width_ver = max_ver_len,
                 );
             }
+
+            if casks_truncated {
+                println!(
+                    "  {}",
+                    style(format!(
+                        "(showing first {}, use --limit to see more)",
+                        cask_results.len()
+                    ))
+                    .dim()
+                );
+            }
         }
     }
 
@@ -129,4 +157,38 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Keep at most `limit` of the `limit + 1` rows fetched, and say whether
+/// there was at least one more match than the limit shows.
+fn truncate<T>(mut results: Vec<T>, limit: usize) -> (Vec<T>, bool) {
+    let truncated = results.len() > limit;
+    results.truncate(limit);
+    (results, truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn truncate_reports_when_results_were_cut_off() {
+        // Fetched limit + 1 and got them all: there is more to see.
+        let (shown, truncated) = truncate(vec![1, 2, 3], 2);
+        assert_eq!(shown, vec![1, 2]);
+        assert!(truncated);
+
+        // Exactly the limit came back: nothing was cut off.
+        let (shown, truncated) = truncate(vec![1, 2], 2);
+        assert_eq!(shown, vec![1, 2]);
+        assert!(!truncated);
+
+        // Fewer than the limit, and none at all.
+        let (shown, truncated) = truncate(vec![1], 2);
+        assert_eq!(shown, vec![1]);
+        assert!(!truncated);
+        let (shown, truncated) = truncate(Vec::<i32>::new(), 2);
+        assert!(shown.is_empty());
+        assert!(!truncated);
+    }
 }
