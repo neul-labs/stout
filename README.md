@@ -52,6 +52,8 @@ This will:
 - Install to `~/.local/bin` (or `/usr/local/bin` if writable)
 - Add to your PATH if needed
 
+On Linux, the gnu builds need glibc 2.39+. On x86_64 systems with older glibc (such as Ubuntu 22.04 or Debian 12) or musl, the installer automatically picks the static musl build. On aarch64 with older glibc, build from source with `cargo install stout`.
+
 #### Installation Options
 
 ```bash
@@ -92,8 +94,11 @@ Download pre-built binaries from the [releases page](https://github.com/neul-lab
 |----------|-------------|----------|
 | macOS | Apple Silicon (M1/M2/M3) | `stout-aarch64-apple-darwin.tar.gz` |
 | macOS | Intel | `stout-x86_64-apple-darwin.tar.gz` |
-| Linux | x86_64 | `stout-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux | ARM64 | `stout-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux | x86_64 (glibc 2.39+) | `stout-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux | x86_64 (musl, static) | `stout-x86_64-unknown-linux-musl.tar.gz` |
+| Linux | ARM64 (glibc 2.39+) | `stout-aarch64-unknown-linux-gnu.tar.gz` |
+
+The static musl build works on older distributions such as Ubuntu 22.04 and Debian 12, and the installer selects it automatically. For ARM64 on glibc older than 2.39, use `cargo install stout`.
 
 ```bash
 # Example for macOS ARM
