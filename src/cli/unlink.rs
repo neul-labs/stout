@@ -24,7 +24,10 @@ pub async fn run(args: Args) -> Result<()> {
         .get(&args.formula)
         .ok_or_else(|| anyhow::anyhow!("Formula '{}' is not installed", args.formula))?;
 
-    let install_path = paths.cellar.join(&args.formula).join(&pkg.version);
+    // Kegs are named `<version>_<revision>` and tap-qualified state keys live
+    // under a basename Cellar directory.
+    let keg_version = stout_state::installed_version_string(&pkg.version, pkg.revision);
+    let install_path = paths.package_path_for_state_key(&args.formula, &keg_version)?;
 
     if !install_path.exists() {
         bail!("Cellar path does not exist: {}", install_path.display());
@@ -34,7 +37,7 @@ pub async fn run(args: Args) -> Result<()> {
         "{} Unlinking {} {}",
         style("==>").blue().bold(),
         style(&args.formula).cyan(),
-        style(&pkg.version).dim()
+        style(&keg_version).dim()
     );
 
     if args.dry_run {
@@ -42,6 +45,7 @@ pub async fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
+    let _operation_lock = super::lock_prefix(&paths).await?;
     let unlinked = unlink_package(&install_path, &paths.prefix)?;
 
     if unlinked.is_empty() {

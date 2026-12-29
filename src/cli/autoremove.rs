@@ -19,7 +19,13 @@ pub struct Args {
 
 pub async fn run(args: Args) -> Result<()> {
     let paths = Paths::default();
-    let mut installed = InstalledPackages::load(&paths)?;
+
+    // Take the prefix operation lock before snapshotting state: the orphan
+    // set must not be computed from a snapshot a concurrent install is about
+    // to make stale (it could add a dependent of a package we remove).
+    let _operation_lock = super::lock_prefix(&paths).await?;
+
+    let installed = InstalledPackages::load(&paths)?;
 
     println!("\n{}...", style("Checking for unused dependencies").cyan());
 
@@ -99,11 +105,15 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Remove orphaned packages
     let mut removed_count = 0;
+    let mut removed_names: Vec<String> = Vec::new();
     for name in &orphans {
         let pkg = installed
             .get(name)
             .with_context(|| format!("package '{}' was in orphan list but not found", name))?;
-        let install_path = paths.cellar.join(name).join(&pkg.version);
+        // Revisioned kegs are named `<version>_<revision>` and tap-qualified
+        // state keys live under a basename Cellar directory.
+        let install_version = stout_state::installed_version_string(&pkg.version, pkg.revision);
+        let install_path = paths.package_path_for_state_key(name, &install_version)?;
 
         // Unlink from prefix
         if install_path.exists() {
@@ -122,7 +132,7 @@ pub async fn run(args: Args) -> Result<()> {
             }
 
             // Remove parent dir if empty
-            let parent = paths.cellar.join(name);
+            let parent = install_path.parent().unwrap_or(&paths.cellar).to_path_buf();
             if parent
                 .read_dir()
                 .map(|mut d| d.next().is_none())
@@ -132,15 +142,20 @@ pub async fn run(args: Args) -> Result<()> {
             }
         }
 
-        // Remove from installed state
-        installed.remove(name);
+        removed_names.push(name.clone());
         removed_count += 1;
 
         println!("  {} Removed {}", style("✓").green(), name);
     }
 
-    // Save updated state
-    installed.save(&paths)?;
+    // Persist removals atomically against the latest state.
+    if !removed_names.is_empty() {
+        InstalledPackages::update(&paths, |installed| {
+            for name in &removed_names {
+                installed.remove(name);
+            }
+        })?;
+    }
 
     println!(
         "\n{} Removed {} unused dependency{}",

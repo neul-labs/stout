@@ -37,6 +37,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     let paths = Paths::default();
     paths.ensure_dirs()?;
+    let _operation_lock = super::lock_prefix(&paths).await?;
     let config = Config::load(&paths)?;
 
     let db = Database::open(paths.index_db())
@@ -87,8 +88,11 @@ pub async fn run(args: Args) -> Result<()> {
         // Determine reinstall type
         let reinstall_as_head = args.head || (old_pkg.is_head_install() && !args.build_from_source);
 
-        // Unlink old version
-        let old_install_path = paths.cellar.join(name).join(&old_pkg.version);
+        // Unlink old version. Kegs are named `<version>_<revision>` and
+        // tap-qualified state keys live under a basename Cellar directory.
+        let old_keg_version =
+            stout_state::installed_version_string(&old_pkg.version, old_pkg.revision);
+        let old_install_path = paths.package_path_for_state_key(name, &old_keg_version)?;
         if old_install_path.exists() {
             println!("  {} Unlinking old version...", style("•").dim());
             let _ = unlink_package(&old_install_path, &paths.prefix);
@@ -304,14 +308,12 @@ pub async fn run(args: Args) -> Result<()> {
         if reinstall_as_head {
             // HEAD install - state already updated in the HEAD build branch
         } else {
-            // Stable install - preserve requested status
-            // Use installed_version which includes revision suffix
-            installed.add(
-                name,
-                &installed_version,
-                formula.revision,
-                old_pkg.requested,
-            );
+            // Stable install - preserve requested status. State stores the
+            // bare version plus the revision separately, so split the keg name
+            // (`25.8.1_1`) rather than embedding the suffix twice.
+            let (new_version, new_revision) =
+                stout_state::split_version_revision(&installed_version);
+            installed.add(name, &new_version, new_revision, old_pkg.requested);
             // Store bottle SHA256 for future reinstall optimization
             if let Some(bottle) = formula.bottle_for_platform(&platform) {
                 if let Some(pkg) = installed.packages.get_mut(name) {
@@ -320,8 +322,9 @@ pub async fn run(args: Args) -> Result<()> {
             }
         }
 
-        // Remove old version from cellar if different
-        if old_pkg.version != installed_version && old_install_path.exists() {
+        // Remove old version from cellar if different. Compare keg names: the
+        // state version is bare while `installed_version` carries `_N`.
+        if old_keg_version != installed_version && old_install_path.exists() {
             let _ = std::fs::remove_dir_all(&old_install_path);
         }
 

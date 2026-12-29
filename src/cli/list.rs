@@ -144,7 +144,10 @@ fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
 
     for (name, pkg) in &packages {
         if args.paths {
-            let path = paths.package_path(name, &pkg.version);
+            // The keg directory uses the installed (`_N`) version name and,
+            // for tap formulas, a basename directory, not the state key.
+            let keg_version = stout_state::installed_version_string(&pkg.version, pkg.revision);
+            let path = paths.package_path_for_state_key(name, &keg_version)?;
             println!(
                 "  {:<width$}  {}",
                 style(name).green(),

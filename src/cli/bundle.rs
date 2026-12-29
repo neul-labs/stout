@@ -229,6 +229,8 @@ async fn run_install(brewfile_path: &Path, args: InstallArgs) -> Result<()> {
         return Ok(());
     }
 
+    let _operation_lock = super::lock_prefix(&paths).await?;
+
     // Install formulas
     if !formulas_to_install.is_empty() {
         println!("\n{}...", style("Installing formulas").cyan());

@@ -17,6 +17,7 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     let paths = Paths::default();
+    let _operation_lock = super::lock_prefix(&paths).await?;
     let mut installed = InstalledPackages::load(&paths)?;
 
     let mut unpinned_count = 0;

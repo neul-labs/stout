@@ -6,7 +6,7 @@ use console::style;
 use stout_cask::InstalledCasks;
 use stout_install::cask_scan::scan_caskroom;
 use stout_install::cellar::{scan_cellar, scan_cellar_package};
-use stout_state::{InstalledPackages, Paths};
+use stout_state::{installed_version_string, split_version_revision, InstalledPackages, Paths};
 
 use crate::cli::import::{import_cellar_package, timestamp_now_iso};
 
@@ -56,8 +56,9 @@ pub enum DriftChange {
 pub async fn run(args: Args) -> Result<()> {
     let paths = Paths::default();
     paths.ensure_dirs()?;
+    let _operation_lock = super::lock_prefix(&paths).await?;
 
-    let mut installed = InstalledPackages::load(&paths)?;
+    let mut installed = InstalledPackages::load_stored(&paths)?;
 
     // First-run import prompt
     super::first_run::check_first_run_import(&mut installed, &paths)?;
@@ -122,10 +123,12 @@ pub fn detect_drift(installed: &InstalledPackages, paths: &Paths) -> Result<Vec<
                 });
             }
             Some(state_pkg) => {
-                if state_pkg.version != pkg.version {
+                let installed_version =
+                    installed_version_string(&state_pkg.version, state_pkg.revision);
+                if installed_version != pkg.version {
                     changes.push(DriftChange::FormulaVersionChanged {
                         name: pkg.name.clone(),
-                        old_version: state_pkg.version.clone(),
+                        old_version: installed_version,
                         new_version: pkg.version.clone(),
                     });
                 }
@@ -315,10 +318,11 @@ pub fn apply_changes(
                         continue;
                     }
                     let now = timestamp_now_iso();
+                    let (bare, revision) = split_version_revision(new_version);
                     installed.add_imported(
                         name,
-                        new_version,
-                        0,
+                        &bare,
+                        revision,
                         pkg.requested,
                         "brew",
                         &now,
@@ -390,7 +394,8 @@ pub fn apply_changes(
 /// Run sync in auto-apply mode (for use within stout update).
 /// Prints informational output but doesn't prompt.
 pub async fn run_auto_sync(paths: &Paths) -> Result<usize> {
-    let mut installed = InstalledPackages::load(paths)?;
+    let _operation_lock = super::lock_prefix(paths).await?;
+    let mut installed = InstalledPackages::load_stored(paths)?;
     let changes = detect_drift(&installed, paths)?;
 
     if changes.is_empty() {
@@ -411,7 +416,8 @@ pub async fn run_auto_sync(paths: &Paths) -> Result<usize> {
 /// Unlike `run_auto_sync`, this does not print any output — the caller
 /// controls formatting. Returns a vec of human-readable change descriptions.
 pub async fn fix_drift(paths: &Paths) -> Result<Vec<String>> {
-    let mut installed = InstalledPackages::load(paths)?;
+    let _operation_lock = super::lock_prefix(paths).await?;
+    let mut installed = InstalledPackages::load_stored(paths)?;
     let changes = detect_drift(&installed, paths)?;
 
     if changes.is_empty() {

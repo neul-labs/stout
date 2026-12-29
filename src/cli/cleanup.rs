@@ -39,6 +39,9 @@ pub struct Args {
 
 pub async fn run(args: Args) -> Result<()> {
     let paths = Paths::default();
+    // Removing kegs and prefix-only files must not interleave with an install
+    // or upgrade that is extracting or linking the same keg.
+    let _operation_lock = super::lock_prefix(&paths).await?;
     let installed = InstalledPackages::load(&paths)?;
     let mut total_freed: u64 = 0;
     let mut items_removed: usize = 0;
@@ -449,8 +452,15 @@ fn scrub_old_versions(paths: &Paths, formulas: &[String], dry_run: bool) -> Resu
             continue;
         }
 
-        // Get the current installed version
-        let current_version = installed.get(&pkg_name).map(|p| p.version.clone());
+        // Get the current installed keg name. State stores the bare version
+        // plus revision separately while the Cellar directory is
+        // `<version>_<revision>`, so compare against the composed name.
+        // Match tap-qualified state keys (`user/tap/wget`) by their basename
+        // Cellar directory as well.
+        let current_version = installed
+            .iter()
+            .find(|(key, _)| stout_state::cellar_dir_name(key) == pkg_name)
+            .map(|(_, p)| stout_state::installed_version_string(&p.version, p.revision));
 
         // List all versions in cellar
         let pkg_dir = entry.path();

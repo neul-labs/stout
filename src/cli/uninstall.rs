@@ -102,7 +102,9 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     let paths = Paths::default();
+    let _operation_lock = super::lock_prefix(&paths).await?;
     let mut installed = InstalledPackages::load(&paths)?;
+    let names_before: std::collections::HashSet<String> = installed.names().cloned().collect();
     let cask_state_path = paths.stout_dir.join("casks.json");
     let db = Database::open(paths.index_db()).ok();
 
@@ -133,7 +135,15 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     if !args.dry_run {
-        installed.save(&paths)?;
+        let names_after: std::collections::HashSet<String> = installed.names().cloned().collect();
+        let removed: Vec<String> = names_before.difference(&names_after).cloned().collect();
+        if !removed.is_empty() {
+            InstalledPackages::update(&paths, |fresh| {
+                for name in &removed {
+                    fresh.remove(name);
+                }
+            })?;
+        }
     }
 
     Ok(())
@@ -191,7 +201,7 @@ fn uninstall_formula(
                         style(format!("Uninstalling {} {}", name, cellar_pkg.version)).cyan()
                     );
 
-                    let install_path = paths.package_path(name, &cellar_pkg.version);
+                    let install_path = paths.package_path(name, &cellar_pkg.version)?;
                     services::stop_package_service(name, &install_path);
                     let _ = unlink_package(&install_path, &paths.prefix);
                     let _ = remove_package(&paths.cellar, name, &cellar_pkg.version);
@@ -219,8 +229,14 @@ fn uninstall_formula(
         }
     };
 
+    // Cellar kegs for revisioned formulas are named `<version>_<revision>`,
+    // and tap-qualified state keys (`user/tap/wget`) live under a basename
+    // Cellar directory.
+    let installed_version = stout_state::installed_version_string(&pkg.version, pkg.revision);
+    let cellar_name = stout_state::cellar_dir_name(name);
+
     // Targeted sync: check if already removed from Cellar externally
-    let install_path = paths.package_path(name, &pkg.version);
+    let install_path = paths.package_path(cellar_name, &installed_version)?;
     if !install_path.exists() {
         // Package was removed externally — clean up state
         installed.remove(name);
@@ -228,7 +244,7 @@ fn uninstall_formula(
             "  {} {} {} {}",
             style("✓").green(),
             name,
-            pkg.version,
+            installed_version,
             style("(already removed from Cellar, cleaned up state)").dim()
         );
         return Ok(());
@@ -261,14 +277,14 @@ fn uninstall_formula(
         println!(
             "Would uninstall {} {}",
             style(name).green(),
-            style(&pkg.version).dim()
+            style(&installed_version).dim()
         );
         return Ok(());
     }
 
     println!(
         "{}...",
-        style(format!("Uninstalling {} {}", name, pkg.version)).cyan()
+        style(format!("Uninstalling {} {}", name, installed_version)).cyan()
     );
 
     // Stop service if one is running
@@ -278,12 +294,12 @@ fn uninstall_formula(
     unlink_package(&install_path, &paths.prefix)?;
 
     // Remove from Cellar
-    remove_package(&paths.cellar, name, &pkg.version)?;
+    remove_package(&paths.cellar, cellar_name, &installed_version)?;
 
     // Update state
     installed.remove(name);
 
-    println!("  {} {} {}", style("✓").green(), name, pkg.version);
+    println!("  {} {} {}", style("✓").green(), name, installed_version);
     Ok(())
 }
 

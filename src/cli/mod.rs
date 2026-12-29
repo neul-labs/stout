@@ -44,7 +44,43 @@ pub mod uses;
 pub mod why;
 
 use clap::{Parser, Subcommand};
+use console::style;
 use std::path::PathBuf;
+
+/// Acquire the prefix-wide mutation lock.
+///
+/// Commands that install, remove, link or otherwise mutate the Cellar hold
+/// this guard for their whole run so two stout processes cannot interleave
+/// keg extraction, linking, removal or state updates. The lock path depends
+/// only on the prefix, never on whether the prefix already exists: creating
+/// the prefix directory on demand (instead of switching lock files once the
+/// prefix appears) keeps two concurrent first-time installs serialised.
+///
+/// If the prefix cannot be created or written (for example a root-owned
+/// `/opt/homebrew` without Homebrew installed), fall back to the state
+/// directory so state-only commands such as `pin` still work; any command
+/// that actually mutates the prefix will fail on its own permission check.
+pub async fn lock_prefix(
+    paths: &stout_state::Paths,
+) -> anyhow::Result<Option<stout_state::StateLock>> {
+    let target = paths.operation_lock();
+    match stout_state::StateLock::acquire_async(&target).await {
+        Ok(lock) => Ok(Some(lock)),
+        Err(stout_state::Error::Io(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!(
+                "{} cannot lock {} ({}); falling back to a per-user lock, so concurrent runs sharing this prefix may not be serialised",
+                style("warning:").yellow().bold(),
+                target.display(),
+                err
+            );
+            paths.ensure_dirs()?;
+            let fallback = paths.stout_dir.join(".stout-operation");
+            let lock = stout_state::StateLock::acquire_async(&fallback).await?;
+            Ok(Some(lock))
+        }
+        Err(err) => Err(err.into()),
+    }
+}
 
 /// Detect the current platform string for bottle selection.
 pub fn detect_platform() -> String {

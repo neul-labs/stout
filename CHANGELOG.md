@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Better "did you mean" suggestions for misspelled names.
 - `doctor` scanning and auto-fix are consolidated and also run during `upgrade`.
 - `update` skips downloading the index when it is already up to date.
+- Package history keeps the latest 100 entries per package and prunes older ones when a new event is recorded.
+- `installed.toml` is a cache over the Cellar: it is reconciled against the kegs on disk on load, so kegs added or removed outside stout appear without `sync`, while pins and bottle hashes are preserved.
 - Cask installs say which app needs administrator privileges and cache `sudo` for the session.
 - Timestamps use `jiff` for UTC instead of 30-day-month arithmetic ([#43](https://github.com/neul-labs/stout/pull/43)).
 

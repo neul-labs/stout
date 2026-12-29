@@ -35,19 +35,19 @@ pub enum TapCommand {
 
 pub async fn run(args: Args) -> Result<()> {
     let paths = Paths::default();
-    let mut tap_manager = TapManager::load(&paths)?;
+    let tap_manager = TapManager::load(&paths)?;
 
     match args.command {
         Some(TapCommand::Add { name, url }) => {
-            add_tap(&mut tap_manager, &paths, &name, url.as_deref()).await
+            add_tap(&tap_manager, &paths, &name, url.as_deref()).await
         }
-        Some(TapCommand::Remove { name }) => remove_tap(&mut tap_manager, &paths, &name),
+        Some(TapCommand::Remove { name }) => remove_tap(&tap_manager, &paths, &name),
         Some(TapCommand::List) | None => list_taps(&tap_manager),
     }
 }
 
 async fn add_tap(
-    manager: &mut TapManager,
+    manager: &TapManager,
     paths: &Paths,
     name: &str,
     custom_url: Option<&str>,
@@ -114,8 +114,7 @@ async fn add_tap(
                 pinned: false,
             };
 
-            manager.add(tap);
-            manager.save(paths)?;
+            TapManager::update(paths, |manager| manager.add(tap))?;
 
             println!("\n{} Added tap '{}'", style("✓").green(), tap_name);
             println!("  {}: {}", style("URL").dim(), url);
@@ -140,7 +139,7 @@ async fn add_tap(
     Ok(())
 }
 
-fn remove_tap(manager: &mut TapManager, paths: &Paths, name: &str) -> Result<()> {
+fn remove_tap(manager: &TapManager, paths: &Paths, name: &str) -> Result<()> {
     if manager.get(name).is_none() {
         bail!("Tap '{}' is not installed", name);
     }
@@ -150,8 +149,7 @@ fn remove_tap(manager: &mut TapManager, paths: &Paths, name: &str) -> Result<()>
         bail!("Cannot remove the core tap");
     }
 
-    manager.remove(name);
-    manager.save(paths)?;
+    TapManager::update(paths, |manager| manager.remove(name))?;
 
     println!("{} Removed tap '{}'", style("✓").green(), name);
 

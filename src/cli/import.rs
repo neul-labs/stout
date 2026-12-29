@@ -30,8 +30,13 @@ pub struct Args {
 pub async fn run(args: Args) -> Result<()> {
     let paths = Paths::default();
     paths.ensure_dirs()?;
+    let _operation_lock = if args.dry_run {
+        None
+    } else {
+        super::lock_prefix(&paths).await?
+    };
 
-    let mut installed = InstalledPackages::load(&paths)?;
+    let mut installed = InstalledPackages::load_stored(&paths)?;
 
     println!("\n{}...", style("Scanning Homebrew").cyan());
 
@@ -242,10 +247,11 @@ pub fn import_cellar_package(installed: &mut InstalledPackages, pkg: &CellarPack
         }
     };
 
+    let (version, revision) = stout_state::split_version_revision(&pkg.version);
     installed.add_imported(
         &pkg.name,
-        &pkg.version,
-        0, // revision not available from Cellar scan
+        &version,
+        revision,
         requested,
         installed_by,
         &installed_at,

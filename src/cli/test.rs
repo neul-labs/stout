@@ -70,7 +70,11 @@ pub async fn run(args: Args) -> Result<()> {
         let pkg_info = installed
             .get(name)
             .with_context(|| format!("package '{}' is installed but not found in state", name))?;
-        let install_path = paths.cellar.join(name).join(&pkg_info.version);
+        // Kegs are named `<version>_<revision>` and tap-qualified state keys
+        // live under a basename Cellar directory.
+        let keg_version =
+            stout_state::installed_version_string(&pkg_info.version, pkg_info.revision);
+        let install_path = paths.package_path_for_state_key(name, &keg_version)?;
 
         if !install_path.exists() {
             println!(
