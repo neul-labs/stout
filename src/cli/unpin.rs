@@ -96,6 +96,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn reports_missing_package_but_still_unpins_installed_ones() {
         let _guard = lock_home();
         let home = test_home("unpin");
