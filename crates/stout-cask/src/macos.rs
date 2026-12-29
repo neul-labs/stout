@@ -470,110 +470,94 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
         .stderr(std::process::Stdio::null())
         .output();
 
-    // Phase 1: Try mounting quietly (stdout suppressed). Most DMGs mount
-    // without interaction and the disk info output is noisy.
-    let mut child = Command::new("hdiutil")
-        .args([
-            "attach",
-            "-nobrowse",
-            "-readonly",
-            "-noverify",
-            "-mountpoint",
-        ])
-        .arg(&mount_point)
-        .arg(dmg_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| Error::CommandFailed {
-            cmd: "hdiutil attach".to_string(),
-            message: e.to_string(),
-        })?;
+    // An SLA-licensed DMG makes `hdiutil attach` block on an interactive
+    // license prompt. Detect that from the image's own metadata up front
+    // instead of guessing from elapsed time: a large but promptless DMG must
+    // never be killed and retried just because it took longer than a few
+    // seconds.
+    let has_sla = dmg_has_license_agreement(dmg_path);
 
-    const SLA_DETECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     const ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-    let start = std::time::Instant::now();
 
-    // Wait for quiet mount to complete, or detect SLA prompt
+    let mut child = if has_sla {
+        // SLA-licensed DMG — the attach needs a response to the license
+        // prompt. Without a terminal, fail immediately instead of blocking
+        // until the attach timeout.
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            return Err(Error::MountFailed(format!(
+                "{} contains a software license agreement; run stout \
+                 interactively to accept it",
+                dmg_path.display()
+            )));
+        }
+        eprintln!(
+            "  {} Interactive license agreement detected — \
+             please respond to the prompt below.",
+            console::style("⚠").yellow()
+        );
+
+        Command::new("hdiutil")
+            .args([
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-noverify",
+                "-mountpoint",
+            ])
+            .arg(&mount_point)
+            .arg(dmg_path)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            // Inherit rather than pipe: the license prompt goes to stderr and
+            // must be visible, and an unread pipe would deadlock `hdiutil`
+            // once the 64 KiB buffer fills.
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .map_err(|e| Error::CommandFailed {
+                cmd: "hdiutil attach".to_string(),
+                message: e.to_string(),
+            })?
+    } else {
+        // Mount quietly (stdout suppressed). Most DMGs mount without
+        // interaction and the disk info output is noisy.
+        Command::new("hdiutil")
+            .args([
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-noverify",
+                "-mountpoint",
+            ])
+            .arg(&mount_point)
+            .arg(dmg_path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| Error::CommandFailed {
+                cmd: "hdiutil attach".to_string(),
+                message: e.to_string(),
+            })?
+    };
+
+    let start = std::time::Instant::now();
     let status = loop {
         match child.try_wait().map_err(|e| Error::CommandFailed {
             cmd: "hdiutil attach".to_string(),
             message: e.to_string(),
         })? {
-            Some(s) => break Some(s),
+            Some(s) => break s,
             None => {
                 if start.elapsed() >= ATTACH_TIMEOUT {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(Error::MountFailed(format!(
-                        "hdiutil attach timed out after {}s \
-                         (license agreement or security dialog may be blocking)",
+                        "hdiutil attach timed out after {}s",
                         ATTACH_TIMEOUT.as_secs()
                     )));
                 }
-                if start.elapsed() >= SLA_DETECT_TIMEOUT {
-                    // Likely an SLA prompt — kill and retry interactively
-                    break None;
-                }
                 std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        }
-    };
-
-    let status = match status {
-        Some(s) => s,
-        None => {
-            // Phase 2: SLA-licensed DMG detected — retry with interactive
-            // stdout so the user can see and respond to the license prompt.
-            let _ = child.kill();
-            let _ = child.wait();
-
-            eprintln!(
-                "  {} Interactive license agreement detected — \
-                 please respond to the prompt below.",
-                console::style("⚠").yellow()
-            );
-
-            let mut child = Command::new("hdiutil")
-                .args([
-                    "attach",
-                    "-nobrowse",
-                    "-readonly",
-                    "-noverify",
-                    "-mountpoint",
-                ])
-                .arg(&mount_point)
-                .arg(dmg_path)
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::inherit())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| Error::CommandFailed {
-                    cmd: "hdiutil attach".to_string(),
-                    message: e.to_string(),
-                })?;
-
-            let sla_start = std::time::Instant::now();
-            loop {
-                match child.try_wait().map_err(|e| Error::CommandFailed {
-                    cmd: "hdiutil attach".to_string(),
-                    message: e.to_string(),
-                })? {
-                    Some(s) => break s,
-                    None => {
-                        if sla_start.elapsed() >= ATTACH_TIMEOUT {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err(Error::MountFailed(format!(
-                                "hdiutil attach timed out after {}s \
-                                 (license agreement or security dialog may be blocking)",
-                                ATTACH_TIMEOUT.as_secs()
-                            )));
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                }
             }
         }
     };
@@ -585,6 +569,40 @@ fn mount_dmg(dmg_path: &Path) -> Result<PathBuf> {
     }
 
     Ok(mount_point)
+}
+
+/// Whether the DMG's own metadata declares a software license agreement (SLA).
+///
+/// `hdiutil imageinfo -plist` only reads image metadata and never attaches, so
+/// it cannot trigger the prompt we are trying to predict.
+fn dmg_has_license_agreement(dmg_path: &Path) -> bool {
+    let output = Command::new("hdiutil")
+        .args(["imageinfo", "-plist"])
+        .arg(dmg_path)
+        .stdin(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            crate::plist::plist_bool(&stdout, "Software License Agreement").unwrap_or(false)
+        }
+        Ok(out) => {
+            debug!(
+                "hdiutil imageinfo failed for {} with {}; assuming no license agreement",
+                dmg_path.display(),
+                out.status
+            );
+            false
+        }
+        Err(e) => {
+            debug!(
+                "hdiutil imageinfo failed for {}: {}; assuming no license agreement",
+                dmg_path.display(),
+                e
+            );
+            false
+        }
+    }
 }
 
 /// Unmount a DMG
