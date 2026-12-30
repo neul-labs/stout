@@ -44,7 +44,7 @@ pub struct InstallArgs {
     pub dry_run: bool,
 
     /// Force reinstall even if already installed
-    #[arg(long, short)]
+    #[arg(long)]
     pub force: bool,
 
     /// Skip taps
@@ -63,7 +63,7 @@ pub struct InstallArgs {
 #[derive(ClapArgs)]
 pub struct DumpArgs {
     /// Force overwrite existing Brewfile
-    #[arg(long, short)]
+    #[arg(long)]
     pub force: bool,
 
     /// Include dependencies (not just requested packages)
@@ -100,7 +100,7 @@ pub struct CleanupArgs {
     pub dry_run: bool,
 
     /// Force removal
-    #[arg(long, short)]
+    #[arg(long)]
     pub force: bool,
 }
 

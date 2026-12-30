@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Timestamps use `jiff` for UTC instead of 30-day-month arithmetic ([#43](https://github.com/neul-labs/stout/pull/43)).
 
 ### Fixed
+- `stout bundle dump` and other commands no longer panic in debug builds on short flags that clash with global ones: `bundle dump`, `bundle install` and `bundle cleanup` drop `-f` for `--force` (`-f` stays `--file`), and `list --versions`, `cask list --versions` and `rollback --version` drop `-v` (`-v` stays `--verbose`). A test runs clap's `debug_assert` on the whole CLI ([#147](https://github.com/neul-labs/stout/issues/147)).
 - Problems caused by running stout with `sudo`.
 - `upgrade` syncs state first to prevent drift, and no longer detects cask upgrades twice.
 - `upgrade` and `reinstall` overwrite links and report conflicts.
