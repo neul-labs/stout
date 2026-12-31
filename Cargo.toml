@@ -10,6 +10,7 @@ members = [
     "crates/stout-bundle",
     "crates/stout-audit",
     "crates/stout-mirror",
+    "crates/stout-util",
 ]
 
 [workspace.package]
@@ -30,6 +31,7 @@ stout-cask = { version = "0.3.0", path = "crates/stout-cask" }
 stout-bundle = { version = "0.3.0", path = "crates/stout-bundle" }
 stout-audit = { version = "0.3.0", path = "crates/stout-audit" }
 stout-mirror = { version = "0.3.0", path = "crates/stout-mirror" }
+stout-util = { version = "0.3.0", path = "crates/stout-util" }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -50,6 +52,7 @@ rusqlite = { version = "0.40", features = ["bundled", "backup"] }
 
 # HTTP
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "gzip", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # Compression
 zstd = "0.13"
@@ -90,6 +93,7 @@ num_cpus = "1.17"
 memchr = "2"
 rayon = "1"
 jiff = "0.2"
+tempfile = "3"
 
 [package]
 name = "stout"
