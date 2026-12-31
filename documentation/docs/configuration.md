@@ -21,37 +21,25 @@ Stout creates a default configuration on first run.
 # Base URL for the package index
 base_url = "https://raw.githubusercontent.com/neul-labs/stout-index/main"
 
-# Automatically check for index updates
+# Accepted but not yet used (see "Index Settings" below);
+# the index is refreshed by `stout update`
 auto_update = true
-
-# Minimum seconds between auto-updates (default: 30 minutes)
 update_interval = 1800
 
 [install]
-# Path to the Cellar (where packages are installed)
+# Accepted but not yet used (see "Installation Settings" below);
+# the prefix comes from --prefix / STOUT_PREFIX / platform defaults
 cellar = "/opt/homebrew/Cellar"
-
-# Path to the prefix (where symlinks are created)
 prefix = "/opt/homebrew"
 
 # Number of parallel downloads (1-8)
 parallel_downloads = 4
 
-# Default behavior for building from source
-build_from_source = false
-
 [cache]
-# Maximum cache size (bytes or human-readable)
+# Enforced at the start of install (see "Cache Settings" below)
 max_size = "2GB"
-
-# Formula cache TTL in seconds (default: 1 day)
 formula_ttl = 86400
-
-# Download cache TTL in seconds (default: 7 days)
 download_ttl = 604800
-
-# Cache directory (default: ~/.stout/cache)
-# directory = "~/.stout/cache"
 
 [security]
 # Require Ed25519 signatures on index updates
@@ -63,22 +51,13 @@ allow_unsigned = false
 # Maximum age for signatures in seconds (default: 7 days)
 max_signature_age = 604800
 
-# Custom trusted public keys (in addition to built-in)
-# trusted_keys = ["base64-encoded-public-key"]
+# Additional trusted Ed25519 public keys, hex-encoded
+# (the default stout-index key is always trusted)
+# additional_trusted_keys = ["<hex-encoded-public-key>"]
 
 [analytics]
 # Enable anonymous usage analytics
 enabled = false
-
-[output]
-# Enable colored output
-color = true
-
-# Show progress bars
-progress = true
-
-# Verbosity level: "quiet", "normal", "verbose"
-verbosity = "normal"
 ```
 
 ---
@@ -102,6 +81,11 @@ update_interval = 1800
 | `auto_update` | Check for updates automatically | `true` |
 | `update_interval` | Seconds between auto-updates | `1800` (30 min) |
 
+!!! note "Accepted but not yet used"
+    `auto_update` and `update_interval` are parsed and validated, but
+    nothing reads them yet. The index is refreshed by `stout update`,
+    which skips the download when its own freshness check passes.
+
 **Private Index:**
 
 For enterprise use, point to your private index:
@@ -119,28 +103,23 @@ Configure package installation behavior.
 
 ```toml
 [install]
-cellar = "/opt/homebrew/Cellar"
-prefix = "/opt/homebrew"
 parallel_downloads = 4
-build_from_source = false
 ```
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `cellar` | Where packages are installed | `/opt/homebrew/Cellar` |
-| `prefix` | Where symlinks are created | `/opt/homebrew` |
 | `parallel_downloads` | Concurrent download count | `4` |
-| `build_from_source` | Build instead of using bottles | `false` |
+
+!!! note "`cellar` and `prefix` are accepted but not yet used"
+    stout resolves the prefix and Cellar from the built-in platform
+    defaults, the global `--prefix` flag or `STOUT_PREFIX` — never from
+    `config.toml`. The `[install] cellar` and `[install] prefix` keys are
+    parsed but nothing reads them.
 
 **Linux Paths:**
 
-On Linux, the defaults are typically:
-
-```toml
-[install]
-cellar = "/home/linuxbrew/.linuxbrew/Cellar"
-prefix = "/home/linuxbrew/.linuxbrew"
-```
+On Linux, the built-in default prefix is `/home/linuxbrew/.linuxbrew`
+(override it with `--prefix` or `STOUT_PREFIX`).
 
 ---
 
@@ -161,11 +140,15 @@ download_ttl = 604800
 | `formula_ttl` | Formula cache lifetime (seconds) | `86400` (1 day) |
 | `download_ttl` | Download cache lifetime (seconds) | `604800` (7 days) |
 
+!!! note "Enforced on install"
+    `stout install` removes formula cache entries in `~/.stout/formulas` and
+    downloads in `~/.stout/downloads` past their TTL, then trims downloads to
+    `max_size` (oldest first). `--dry-run` skips cleanup. Use
+    `stout cleanup --prune=<days>` for a manual sweep.
+
 **Size Format:**
 
 Use human-readable sizes: `500MB`, `2GB`, `10GB`. Units are binary (1 KB = 1024 B) and case-insensitive.
-
-stout applies these settings at the start of every `stout install`: formula cache entries in `~/.stout/formulas` and downloads in `~/.stout/downloads` older than their TTL are removed, then the download cache is trimmed to `max_size`, oldest files first (`--dry-run` leaves the cache untouched). `stout cleanup --prune=<days>` remains the manual sweep.
 
 ---
 
@@ -182,12 +165,17 @@ max_signature_age = 604800
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| `require_signature` | Require Ed25519 signatures | `true` |
-| `allow_unsigned` | Allow unsigned packages | `false` |
+| `require_signature` | Require Ed25519 signatures | `false` |
+| `allow_unsigned` | Allow unsigned packages | `true` |
 | `max_signature_age` | Max signature age (seconds) | `604800` (7 days) |
 
+!!! note "Defaults Will Tighten"
+    Signature verification defaults are currently permissive because the index
+    is not signed yet. `require_signature` will default to `true` and
+    `allow_unsigned` to `false` once signing lands.
+
 !!! warning "Security Recommendation"
-    Keep `require_signature = true` and `allow_unsigned = false` for production use.
+    Set `require_signature = true` and `allow_unsigned = false` explicitly for production use.
 
 **Custom Trusted Keys:**
 
@@ -195,8 +183,8 @@ Add additional trusted public keys:
 
 ```toml
 [security]
-trusted_keys = [
-    "your-base64-encoded-ed25519-public-key"
+additional_trusted_keys = [
+    "your-hex-encoded-ed25519-public-key"
 ]
 ```
 
@@ -204,26 +192,10 @@ trusted_keys = [
 
 ### Output Settings
 
-Control terminal output.
-
-```toml
-[output]
-color = true
-progress = true
-verbosity = "normal"
-```
-
-| Setting | Description | Default |
-|---------|-------------|---------|
-| `color` | Colored output | `true` |
-| `progress` | Show progress bars | `true` |
-| `verbosity` | Output level | `"normal"` |
-
-**Verbosity Levels:**
-
-- `quiet` - Only errors
-- `normal` - Standard output
-- `verbose` - Detailed output
+There is no `[output]` table. Verbosity is controlled per command (e.g.
+`--verbose` on commands that support it, `STOUT_VERBOSE` for `stout mirror`)
+and via `RUST_LOG`; color follows the terminal and the `NO_COLOR`
+environment variable.
 
 ---
 
@@ -234,31 +206,13 @@ Stout respects these environment variables:
 | Variable | Description |
 |----------|-------------|
 | `STOUT_PREFIX` | Override default prefix |
-| `STOUT_CELLAR` | Override Cellar location |
-| `STOUT_CACHE_DIR` | Override cache directory |
-| `STOUT_CONFIG` | Custom config file path |
-| `STOUT_INDEX_URL` | Override index URL |
-| `STOUT_MIRROR` | Use a mirror for packages |
-| `STOUT_NO_COLOR` | Disable colored output |
-| `STOUT_VERBOSE` | Enable verbose output |
-| `STOUT_QUIET` | Enable quiet mode |
+| `STOUT_VERBOSE` | Enable verbose output for `stout mirror` |
+| `RUST_LOG` | Log filter for tracing, e.g. `stout=debug` |
 
-Environment variables override config file settings.
-
----
-
-## Per-Project Configuration
-
-Create a `.stout.toml` in your project directory for project-specific settings:
-
-```toml
-# .stout.toml
-[install]
-prefix = "./.stout"
-cellar = "./.stout/Cellar"
-```
-
-Stout checks for `.stout.toml` in the current directory and parent directories.
+Only `STOUT_PREFIX` is read for every command (it is the `env` behind the
+global `--prefix` flag); `STOUT_VERBOSE` is specific to `stout mirror`.
+Command-line flags and the config file cover the rest — stout does not read
+`STOUT_CONFIG`, `STOUT_INDEX_URL`, `STOUT_MIRROR` or similar overrides.
 
 ---
 
@@ -273,8 +227,11 @@ stout config
 Show configuration file location:
 
 ```bash
-stout config --path
+stout config
 ```
+
+The `CONFIG_FILE` line of the output is the path of the loaded config
+file (plain `stout config` takes no flags).
 
 ---
 
@@ -289,36 +246,20 @@ stout config --path
 ### Development Setup
 
 ```toml
-[output]
-verbosity = "verbose"
-progress = true
-
-[cache]
-max_size = "5GB"
+[install]
+parallel_downloads = 8
 ```
 
 ### CI/CD Environment
 
 ```toml
-[output]
-color = false
-progress = false
-verbosity = "quiet"
-
 [analytics]
 enabled = false
-
-[index]
-auto_update = false
 ```
 
 ### Air-Gapped Environment
 
 ```toml
-[index]
-base_url = "file:///mnt/mirror/stout-index"
-auto_update = false
-
 [security]
 require_signature = true
 ```
@@ -328,12 +269,11 @@ require_signature = true
 ```toml
 [index]
 base_url = "https://packages.internal.company.com/stout-index"
-update_interval = 3600
 
 [security]
 require_signature = true
-trusted_keys = [
-    "your-company-public-key-base64"
+additional_trusted_keys = [
+    "your-company-public-key-hex"
 ]
 ```
 
@@ -345,31 +285,34 @@ When the same setting is defined in multiple places, stout resolves it in
 the following order, with later sources overriding earlier ones:
 
 1. Compiled-in defaults
-2. `~/.stout/config.toml` (or the path in `STOUT_CONFIG`)
-3. Nearest `.stout.toml` walking up from the current directory
-4. Environment variables (`STOUT_*`)
-5. Command-line flags (`--prefix`, `--mirror`, `--verbose`, ...)
+2. `~/.stout/config.toml`
+3. Environment variables (`STOUT_PREFIX`)
+4. Command-line flags (`--prefix`, `--verbose`, ...)
 
 This mirrors the precedence rules used by `clap` with the `env` feature
 enabled in `Cargo.toml`, so flag parity is automatic for any setting the
 binary exposes both as a flag and an env var.
 
+Note that `config.toml` never contributes a prefix or Cellar: those
+resolve only from the compiled-in defaults, `STOUT_PREFIX` and `--prefix`.
+
 ---
 
-## Inspecting Effective Settings
+## Inspecting Current Settings
 
-`stout config` prints the merged configuration after applying every layer
-above, which is the quickest way to verify what the binary is actually
-using at runtime:
+`stout config` prints the paths stout is using (prefix, Cellar, cache,
+index database, config file), the configured index URL, and system
+information — useful when diagnosing enterprise rollouts that depend on
+a private index:
 
 ```bash
-stout config            # human-readable summary
-stout config --path     # location of the loaded config file
+stout config            # human-readable summary; CONFIG_FILE shows the
+                        # location of the loaded config file
 ```
 
-The output includes the resolved prefix, cellar, cache directory, index
-URL, signature policy, and the list of trusted public keys — useful when
-diagnosing enterprise rollouts that depend on a private index.
+Note that this is a report of paths and config values, not a merged
+view of every setting: `[security]` policy and trusted keys are not
+printed.
 
 ---
 
@@ -380,13 +323,17 @@ By default, stout keeps everything under `~/.stout/`:
 ```
 ~/.stout/
 ├── config.toml         # user configuration (this file)
-├── state.db            # SQLite state: installed packages, pins, history
-├── cache/
-│   ├── index/          # downloaded SQLite index + signature
-│   ├── bottles/        # cached bottle tarballs (TTL: download_ttl)
-│   └── formula/        # individual formula JSON (TTL: formula_ttl)
-└── logs/               # optional audit log target
+├── index.db            # SQLite package index
+├── manifest.json       # index manifest
+├── casks.json          # installed cask state
+├── downloads/          # cached bottle tarballs
+├── formulas/           # individual formula JSON
+└── state/
+    ├── installed.toml  # installed formulas and pins
+    └── history.json    # command history
 ```
 
-Override the cache directory with `STOUT_CACHE_DIR` or by adding
-`directory = "..."` under the `[cache]` table.
+The cache location is fixed under `~/.stout/`. The `[cache]` keys
+(`max_size`, `formula_ttl`, `download_ttl`) are enforced at the start of
+every `stout install`; use `stout cleanup --prune=<days>` to remove old
+downloads manually.

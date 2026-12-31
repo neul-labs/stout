@@ -48,7 +48,7 @@ Host your own package index for internal packages or to control available softwa
    base_url = "https://packages.internal.company.com/stout-index"
 
    [security]
-   trusted_keys = ["your-public-key-base64"]
+   additional_trusted_keys = ["your-hex-encoded-ed25519-public-key"]
    ```
 
 ### Self-Signed Index
@@ -60,15 +60,15 @@ For internal use, you can generate and trust your own signing keys:
 openssl genpkey -algorithm ED25519 -out private.pem
 openssl pkey -in private.pem -pubout -out public.pem
 
-# Get base64 public key for config
-cat public.pem | base64 -w0
+# Get hex-encoded public key for config
+openssl pkey -in private.pem -pubout -outform DER | tail -c 32 | xxd -p -c 32
 ```
 
 Add to client configuration:
 
 ```toml
 [security]
-trusted_keys = ["base64-encoded-public-key-here"]
+additional_trusted_keys = ["hex-encoded-public-key-here"]
 ```
 
 ---
@@ -158,14 +158,13 @@ stout mirror serve /mnt/usb/stout-mirror --port 9000
 ```toml
 [index]
 base_url = "http://localhost:9000"
-auto_update = false
 ```
 
-Or use file:// URLs:
-
-```bash
-stout --mirror=file:///mnt/usb/stout-mirror install jq
-```
+`file://` URLs are not supported yet (index fetches go through `reqwest`,
+which only accepts HTTP and HTTPS), so an offline machine must serve the
+mirror over localhost HTTP as above. With `require_signature = true` and
+`allow_unsigned = false`, a non-HTTPS `base_url` is rejected, so a localhost
+HTTP mirror currently needs `allow_unsigned = true` (or HTTPS).
 
 ### Verify Mirror Integrity
 
@@ -230,7 +229,9 @@ Cache the stout directory for faster CI:
 # GitHub Actions
 - uses: actions/cache@v3
   with:
-    path: ~/.stout/cache
+    path: |
+      ~/.stout/downloads
+      ~/.stout/formulas
     key: stout-${{ hashFiles('Brewfile.lock') }}
 ```
 
@@ -240,83 +241,17 @@ Cache the stout directory for faster CI:
 stout --quiet bundle install
 ```
 
-Or in configuration:
-
-```toml
-[output]
-color = false
-progress = false
-verbosity = "quiet"
-```
+Output is controlled per invocation with `--quiet` / `--verbose`; there is
+no configuration file equivalent.
 
 ---
 
-## Audit Logging
+## Planned: Audit Logging
 
-Track package operations for compliance.
-
-### Enable Audit Logging
-
-```toml
-[audit]
-enabled = true
-log_path = "/var/log/stout/audit.log"
-```
-
-### Log Format
-
-```json
-{
-  "timestamp": "2024-01-15T10:30:00Z",
-  "action": "install",
-  "package": "jq",
-  "version": "1.7.1",
-  "user": "developer",
-  "success": true
-}
-```
-
-### Integration with SIEM
-
-Forward logs to your security information and event management system:
-
-```bash
-# Example: Forward to syslog
-tail -f /var/log/stout/audit.log | logger -t stout
-```
-
----
-
-## Approved Package Lists
-
-Restrict which packages can be installed.
-
-### Configuration
-
-```toml
-[policy]
-# Only allow these packages
-allowed_packages = [
-    "git",
-    "node@20",
-    "python@3.11",
-    "jq",
-]
-
-# Or block specific packages
-blocked_packages = [
-    "dangerous-package",
-]
-```
-
-### Enforcement
-
-Attempts to install non-approved packages fail:
-
-```bash
-$ stout install unapproved-pkg
-Error: Package 'unapproved-pkg' is not in the approved list
-```
+stout does not yet write an audit log. An opt-in JSON-lines audit log of
+install, upgrade, uninstall and rollback operations is planned — see
+[issue #55](https://github.com/neul-labs/stout/issues/55). Today,
+`stout history` records installed package versions over time.
 
 ---
 
@@ -324,17 +259,16 @@ Error: Package 'unapproved-pkg' is not in the approved list
 
 ### Centralized Management
 
-1. Host private index
+1. Host a private index
 2. Distribute configuration via configuration management (Ansible, Puppet, Chef)
-3. Use approved package lists
-4. Enable audit logging
+3. Pin versions with lock files (`stout lock`)
+4. Verify installs in CI with `stout doctor` and `stout audit`
 
 ### Decentralized with Standards
 
-1. Provide base configuration template
+1. Provide a base configuration template
 2. Allow project-specific prefixes
 3. Require lock files for production
-4. Audit via CI/CD pipelines
 
 ---
 
@@ -358,8 +292,8 @@ A typical CI shape for fleet-wide rollouts:
 
 ```bash
 # Once, on a maintainer's machine — commit Brewfile + stout.lock together
-stout bundle dump > Brewfile
-stout lock generate > stout.lock
+stout bundle dump          # writes ./Brewfile
+stout lock generate        # writes ./stout.lock
 git add Brewfile stout.lock && git commit -m "Pin dev environment"
 ```
 
@@ -377,52 +311,6 @@ the lockfile so availability never depends on upstream Homebrew.
 
 ---
 
-## Policy Enforcement Surface
-
-The `[policy]` table is enforced inside `stout-resolve` before the resolver
-even contacts the network, so blocked packages fail fast and never appear in
-caches or mirrors. Enforcement covers:
-
-- Explicit installs (`stout install`)
-- Transitive dependencies pulled in by an allowed package
-- `stout bundle install` and `stout lock install`
-- Mirror creation (`stout mirror create` refuses to bundle blocked packages)
-
-Combine `allowed_packages` (whitelist) and `blocked_packages` (blacklist)
-as needed; the whitelist takes precedence when both are present.
-
----
-
-## Centralised Audit Logging
-
-When `[audit] enabled = true` is set, every state-changing operation
-appends a JSON line to the configured log path. The schema is stable:
-
-```json
-{
-  "timestamp": "2026-06-05T12:00:00Z",
-  "action": "install",
-  "package": "jq",
-  "version": "1.7.1",
-  "user": "developer",
-  "prefix": "/opt/homebrew",
-  "success": true,
-  "duration_ms": 412
-}
-```
-
-Pipe it into journald, syslog, Splunk, or any line-oriented SIEM:
-
-```bash
-# Forward to journald
-tail -F /var/log/stout/audit.log | systemd-cat -t stout
-
-# Forward to a syslog collector
-tail -F /var/log/stout/audit.log | logger -t stout -n collector.internal -P 514
-```
-
----
-
 ## Rolling Out via Configuration Management
 
 For Ansible-style fleets, ship the binary and a templated `config.toml`:
@@ -436,17 +324,14 @@ For Ansible-style fleets, ship the binary and a templated `config.toml`:
     STOUT_INSTALL_DIR: "/usr/local/bin"
     STOUT_NO_MODIFY_PATH: "1"
 
-- name: Drop org config
+- name: Drop per-user config
   ansible.builtin.template:
     src: stout-config.toml.j2
-    dest: "/etc/stout/config.toml"
+    dest: "{{ ansible_env.HOME }}/.stout/config.toml"
     mode: "0644"
-
-- name: Point users at it
-  ansible.builtin.lineinfile:
-    path: /etc/environment
-    line: 'STOUT_CONFIG=/etc/stout/config.toml'
 ```
 
-`STOUT_CONFIG` overrides the per-user config path, which makes it easy to
-ship one organisation-wide policy file without touching every home directory.
+There is no system-wide config path: stout always reads
+`~/.stout/config.toml`, so a fleet policy is deployed into each user's home
+directory (or provisioned by a login script) rather than pointed at with an
+environment variable.

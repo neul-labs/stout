@@ -76,8 +76,10 @@ Network connectivity issue.
 # Check connectivity
 curl -I https://raw.githubusercontent.com/neul-labs/stout-index/main/index.json
 
-# Use a mirror if available
-stout --mirror=http://internal-mirror.company.com update
+# Use a mirror if available — ~/.stout/config.toml:
+# [index]
+# base_url = "http://internal-mirror.company.com"
+stout update
 ```
 
 ### "Index too old"

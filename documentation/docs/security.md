@@ -118,8 +118,8 @@ allow_unsigned = false
 # Maximum signature age in seconds
 max_signature_age = 604800
 
-# Additional trusted public keys
-trusted_keys = []
+# Additional trusted public keys (hex-encoded Ed25519)
+additional_trusted_keys = []
 ```
 
 ### Recommended Settings
@@ -145,7 +145,7 @@ max_signature_age = 604800
 Stout trusts:
 
 1. The embedded Neul Labs public key
-2. Any additional keys in `trusted_keys` configuration
+2. Any additional keys in `additional_trusted_keys` configuration
 3. HTTPS certificates from standard CA roots
 
 ### Custom Trust (Enterprise)
@@ -154,8 +154,8 @@ For private indexes, add your organization's public key:
 
 ```toml
 [security]
-trusted_keys = [
-    "your-base64-encoded-ed25519-public-key"
+additional_trusted_keys = [
+    "your-hex-encoded-ed25519-public-key"
 ]
 ```
 
