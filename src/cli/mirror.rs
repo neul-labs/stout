@@ -5,10 +5,12 @@ use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use humansize::{format_size, BINARY};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use stout_index::Database;
 use stout_mirror::{
-    create_mirror, detect_platform, serve_mirror, MirrorConfig, MirrorManifest, ServeConfig,
+    brewfile_packages, create_mirror, detect_platform, serve_mirror, MirrorConfig, MirrorManifest,
+    ServeConfig,
 };
 use stout_state::Paths;
 
@@ -40,7 +42,7 @@ pub enum MirrorCommand {
         output: PathBuf,
 
         /// Packages to include
-        #[arg(required_unless_present = "all_installed")]
+        #[arg(required_unless_present_any = ["all_installed", "brewfile"])]
         packages: Vec<String>,
 
         /// Include all installed packages
@@ -220,6 +222,18 @@ pub async fn run(args: Args) -> Result<()> {
     }
 }
 
+/// Formula list for a create run: positional packages plus the Brewfile's
+/// `brew` entries, each name once, in first-seen order.
+fn create_packages(packages: Vec<String>, brewfile: Option<&Path>) -> Result<Vec<String>> {
+    let mut names = packages;
+    if let Some(path) = brewfile {
+        names.extend(brewfile_packages(path)?);
+    }
+    let mut seen = HashSet::new();
+    names.retain(|name| seen.insert(name.clone()));
+    Ok(names)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_create(
     output: PathBuf,
@@ -246,9 +260,18 @@ async fn run_create(
         }
     }
 
-    if pkgs.is_empty() && casks.is_empty() && linux_apps.is_empty() {
-        bail!("No packages specified. Use --all-installed or provide package names.");
+    if pkgs.is_empty() && casks.is_empty() && linux_apps.is_empty() && brewfile.is_none() {
+        bail!(
+            "No packages specified. Use --all-installed, --from-brewfile or provide package names."
+        );
     }
+
+    // The Brewfile's formula entries are part of the package set: they are
+    // folded in (once per name) before the summary line and the dry-run
+    // listing, and create_mirror gets the combined list so the file is not
+    // read twice.
+    let pkgs = create_packages(pkgs, brewfile.as_deref())?;
+    let brewfile: Option<PathBuf> = None;
 
     // Determine platforms
     let target_platforms = if all_platforms {
@@ -805,4 +828,60 @@ async fn run_verify(path: PathBuf, packages: Vec<String>, verbose: bool) -> Resu
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create_packages;
+    use crate::cli::mirror::MirrorCommand;
+    use crate::cli::{Cli, Command};
+    use clap::Parser;
+    use std::path::PathBuf;
+
+    #[test]
+    fn create_takes_its_packages_from_a_brewfile_alone() {
+        let cli = Cli::try_parse_from([
+            "stout",
+            "mirror",
+            "create",
+            "./mirror",
+            "--from-brewfile",
+            "./Brewfile",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Command::Mirror(args) => match args.command {
+                MirrorCommand::Create {
+                    output,
+                    packages,
+                    brewfile,
+                    ..
+                } => {
+                    assert_eq!(output, PathBuf::from("./mirror"));
+                    assert_eq!(brewfile, Some(PathBuf::from("./Brewfile")));
+                    assert!(packages.is_empty());
+                }
+                _ => panic!("unexpected mirror subcommand"),
+            },
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn a_formula_given_as_a_package_and_in_the_brewfile_counts_once() {
+        let path = std::env::temp_dir().join(format!("stout-brewfile-{}", std::process::id()));
+        std::fs::write(&path, "brew \"jq\"\n").unwrap();
+
+        let packages = create_packages(vec!["jq".to_string()], Some(path.as_path())).unwrap();
+
+        // One entry: "Formulas: 1" and a single "  - jq" line in --dry-run.
+        assert_eq!(packages, vec!["jq".to_string()]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn create_without_a_package_source_is_rejected() {
+        assert!(Cli::try_parse_from(["stout", "mirror", "create", "./mirror"]).is_err());
+    }
 }
