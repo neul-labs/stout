@@ -35,6 +35,11 @@ impl DownloadCache {
         &self.cache_dir
     }
 
+    /// Directory the cached bottles are written to
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.cache_dir.join("downloads")
+    }
+
     /// Get the path for a cached bottle
     pub fn bottle_path(&self, name: &str, version: &str, platform: &str) -> Result<PathBuf> {
         validate_name(name)?;
@@ -42,8 +47,7 @@ impl DownloadCache {
         validate_name(platform)?;
 
         Ok(self
-            .cache_dir
-            .join("downloads")
+            .downloads_dir()
             .join(format!("{}-{}-{}.tar.gz", name, version, platform)))
     }
 
@@ -94,7 +98,7 @@ impl DownloadCache {
 
     /// Get total cache size in bytes
     pub fn cache_size(&self) -> Result<u64> {
-        let downloads_dir = self.cache_dir.join("downloads");
+        let downloads_dir = self.downloads_dir();
         if !downloads_dir.exists() {
             return Ok(0);
         }
@@ -112,7 +116,7 @@ impl DownloadCache {
 
     /// Clean old cache entries
     pub fn clean(&self, max_age_secs: u64) -> Result<u64> {
-        let downloads_dir = self.cache_dir.join("downloads");
+        let downloads_dir = self.downloads_dir();
         if !downloads_dir.exists() {
             return Ok(0);
         }

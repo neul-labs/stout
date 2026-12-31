@@ -2,10 +2,10 @@
 //!
 //! `max_size`, `formula_ttl` and `download_ttl` are enforced here: entries older
 //! than their TTL are removed, then the download cache is trimmed to `max_size`,
-//! oldest files first.
+//! oldest files first. The caller passes the directories stout writes to
+//! (`<stout_dir>/downloads` and `<stout_dir>/formulas`).
 
 use crate::config::CacheConfig;
-use crate::paths::Paths;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -51,34 +51,26 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Enforce the `[cache]` settings against the cache directories.
+/// Enforce the `[cache]` settings against a downloads directory and a formula
+/// cache directory.
 ///
-/// 1. Files in the formula cache older than `formula_ttl` seconds are removed.
-/// 2. Files in the download cache older than `download_ttl` seconds are removed.
-/// 3. If the download cache is still larger than `max_size`, the oldest files
-///    are removed until it fits. An unparseable `max_size` skips this step.
+/// 1. Files in `formulas_dir` older than `formula_ttl` seconds are removed.
+/// 2. Files in `downloads_dir` older than `download_ttl` seconds are removed.
+/// 3. If `downloads_dir` is still larger than `max_size`, the oldest files are
+///    removed until it fits. An unparseable `max_size` skips this step.
 ///
-/// Missing cache directories are treated as empty.
+/// Missing directories are treated as empty.
 pub fn enforce_cache_limits(
-    paths: &Paths,
+    downloads_dir: &Path,
+    formulas_dir: &Path,
     cache: &CacheConfig,
     now_secs: u64,
 ) -> io::Result<CacheTrim> {
     let mut trim = CacheTrim::default();
-    expire_older_than(
-        &paths.formula_cache(),
-        cache.formula_ttl,
-        now_secs,
-        &mut trim,
-    )?;
-    expire_older_than(
-        &paths.download_cache(),
-        cache.download_ttl,
-        now_secs,
-        &mut trim,
-    )?;
+    expire_older_than(formulas_dir, cache.formula_ttl, now_secs, &mut trim)?;
+    expire_older_than(downloads_dir, cache.download_ttl, now_secs, &mut trim)?;
     if let Some(max_bytes) = parse_size(&cache.max_size) {
-        trim_to_size(&paths.download_cache(), max_bytes, &mut trim)?;
+        trim_to_size(downloads_dir, max_bytes, &mut trim)?;
     }
     Ok(trim)
 }
@@ -177,11 +169,13 @@ mod tests {
         }
     }
 
-    fn cache_paths(dir: &Path) -> Paths {
-        let paths = Paths::new(dir.join("stout"), dir.join("prefix"));
-        fs::create_dir_all(paths.formula_cache()).unwrap();
-        fs::create_dir_all(paths.download_cache()).unwrap();
-        paths
+    /// The two cache directories, created under `dir`.
+    fn cache_dirs(dir: &Path) -> (PathBuf, PathBuf) {
+        let downloads = dir.join("downloads");
+        let formulas = dir.join("formulas");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(&formulas).unwrap();
+        (downloads, formulas)
     }
 
     fn cache_config(max_size: &str, formula_ttl: u64, download_ttl: u64) -> CacheConfig {
@@ -207,57 +201,78 @@ mod tests {
     #[test]
     fn expired_entries_are_removed_by_ttl() {
         let tmp = tempdir().unwrap();
-        let paths = cache_paths(tmp.path());
-        write_file(&paths.formula_cache().join("old.json"), 10, 2 * 86_400);
-        write_file(&paths.formula_cache().join("new.json"), 10, 60);
-        write_file(&paths.download_cache().join("old.tar.gz"), 20, 8 * 86_400);
-        write_file(&paths.download_cache().join("new.tar.gz"), 20, 60);
+        let (downloads, formulas) = cache_dirs(tmp.path());
+        write_file(&formulas.join("old.json"), 10, 2 * 86_400);
+        write_file(&formulas.join("new.json"), 10, 60);
+        write_file(&downloads.join("old.tar.gz"), 20, 8 * 86_400);
+        write_file(&downloads.join("new.tar.gz"), 20, 60);
 
-        let trim = enforce_cache_limits(&paths, &cache_config("2GB", 86_400, 604_800), now_secs())
-            .unwrap();
+        let trim = enforce_cache_limits(
+            &downloads,
+            &formulas,
+            &cache_config("2GB", 86_400, 604_800),
+            now_secs(),
+        )
+        .unwrap();
 
         assert_eq!(trim.removed_files, 2);
         assert_eq!(trim.freed_bytes, 30);
-        assert!(!paths.formula_cache().join("old.json").exists());
-        assert!(paths.formula_cache().join("new.json").exists());
-        assert!(!paths.download_cache().join("old.tar.gz").exists());
-        assert!(paths.download_cache().join("new.tar.gz").exists());
+        assert!(!formulas.join("old.json").exists());
+        assert!(formulas.join("new.json").exists());
+        assert!(!downloads.join("old.tar.gz").exists());
+        assert!(downloads.join("new.tar.gz").exists());
     }
 
     #[test]
     fn downloads_are_trimmed_to_max_size_oldest_first() {
         let tmp = tempdir().unwrap();
-        let paths = cache_paths(tmp.path());
-        write_file(&paths.download_cache().join("oldest.bin"), 60, 3 * 60);
-        write_file(&paths.download_cache().join("middle.bin"), 60, 2 * 60);
-        write_file(&paths.download_cache().join("newest.bin"), 60, 60);
+        let (downloads, formulas) = cache_dirs(tmp.path());
+        write_file(&downloads.join("oldest.bin"), 60, 3 * 60);
+        write_file(&downloads.join("middle.bin"), 60, 2 * 60);
+        write_file(&downloads.join("newest.bin"), 60, 60);
 
         // 180 bytes over a 100-byte budget: the two oldest files go.
-        let trim = enforce_cache_limits(&paths, &cache_config("100B", 86_400, 604_800), now_secs())
-            .unwrap();
+        let trim = enforce_cache_limits(
+            &downloads,
+            &formulas,
+            &cache_config("100B", 86_400, 604_800),
+            now_secs(),
+        )
+        .unwrap();
 
         assert_eq!(trim.removed_files, 2);
         assert_eq!(trim.freed_bytes, 120);
-        assert!(!paths.download_cache().join("oldest.bin").exists());
-        assert!(!paths.download_cache().join("middle.bin").exists());
-        assert!(paths.download_cache().join("newest.bin").exists());
+        assert!(!downloads.join("oldest.bin").exists());
+        assert!(!downloads.join("middle.bin").exists());
+        assert!(downloads.join("newest.bin").exists());
     }
 
     #[test]
     fn cache_within_limits_and_missing_directories_are_left_alone() {
         let tmp = tempdir().unwrap();
-        let paths = Paths::new(tmp.path().join("stout"), tmp.path().join("prefix"));
+        let missing_downloads = tmp.path().join("downloads");
+        let missing_formulas = tmp.path().join("formulas");
 
         // Neither cache directory exists yet.
-        let trim = enforce_cache_limits(&paths, &cache_config("2GB", 86_400, 604_800), now_secs())
-            .unwrap();
+        let trim = enforce_cache_limits(
+            &missing_downloads,
+            &missing_formulas,
+            &cache_config("2GB", 86_400, 604_800),
+            now_secs(),
+        )
+        .unwrap();
         assert_eq!(trim, CacheTrim::default());
 
-        let paths = cache_paths(tmp.path());
-        write_file(&paths.download_cache().join("fresh.bin"), 10, 0);
-        let trim = enforce_cache_limits(&paths, &cache_config("2GB", 86_400, 604_800), now_secs())
-            .unwrap();
+        let (downloads, formulas) = cache_dirs(tmp.path());
+        write_file(&downloads.join("fresh.bin"), 10, 0);
+        let trim = enforce_cache_limits(
+            &downloads,
+            &formulas,
+            &cache_config("2GB", 86_400, 604_800),
+            now_secs(),
+        )
+        .unwrap();
         assert_eq!(trim, CacheTrim::default());
-        assert!(paths.download_cache().join("fresh.bin").exists());
+        assert!(downloads.join("fresh.bin").exists());
     }
 }
