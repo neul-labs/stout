@@ -8,6 +8,7 @@
 //! - Package history tracking (history.json)
 //! - Directory paths and defaults
 
+pub mod cache;
 mod config;
 mod error;
 mod history;
@@ -20,7 +21,7 @@ pub mod timestamp;
 #[cfg(test)]
 mod tests;
 
-pub use config::{Config, SyncConfig};
+pub use config::{CacheConfig, Config, SyncConfig};
 pub use error::{Error, Result};
 pub use history::{HistoryAction, HistoryEntry, PackageHistory};
 pub use installed::{InstalledPackage, InstalledPackages};

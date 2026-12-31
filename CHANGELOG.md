@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Problems caused by running stout with `sudo`.
+- `[cache]` `max_size`, `formula_ttl` and `download_ttl` are enforced: a trim at the start of `stout install` removes expired formula and download cache entries and trims the download cache to `max_size`, oldest files first (#151).
 - `upgrade` syncs state first to prevent drift, and no longer detects cask upgrades twice.
 - `upgrade` and `reinstall` overwrite links and report conflicts.
 - Service status is read correctly from `launchctl`.

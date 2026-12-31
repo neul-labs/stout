@@ -88,6 +88,25 @@ pub async fn run(args: Args) -> Result<()> {
 
     let config = Config::load(&paths)?;
 
+    // Enforce `[cache]` before this run downloads anything: expire formula and
+    // download cache entries past their TTL, then trim the download cache to
+    // `max_size`. A failure here must not block the install.
+    match stout_state::cache::enforce_cache_limits(
+        &paths,
+        &config.cache,
+        stout_state::cache::now_secs(),
+    ) {
+        Ok(trim) if trim.removed_files > 0 => {
+            tracing::debug!(
+                files = trim.removed_files,
+                bytes = trim.freed_bytes,
+                "trimmed cache"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => tracing::warn!("cache trim failed: {err}"),
+    }
+
     // Open database
     let db = Database::open(paths.index_db())
         .context("Failed to open index. Run 'stout update' first.")?;
