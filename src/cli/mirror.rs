@@ -5,6 +5,7 @@ use clap::{Args as ClapArgs, Subcommand};
 use console::style;
 use humansize::{format_size, BINARY};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use stout_index::Database;
 use stout_mirror::{
@@ -221,12 +222,24 @@ pub async fn run(args: Args) -> Result<()> {
     }
 }
 
+/// Formula list for a create run: positional packages plus the Brewfile's
+/// `brew` entries, each name once, in first-seen order.
+fn create_packages(packages: Vec<String>, brewfile: Option<&Path>) -> Result<Vec<String>> {
+    let mut names = packages;
+    if let Some(path) = brewfile {
+        names.extend(brewfile_packages(path)?);
+    }
+    let mut seen = HashSet::new();
+    names.retain(|name| seen.insert(name.clone()));
+    Ok(names)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_create(
     output: PathBuf,
     packages: Vec<String>,
     all_installed: bool,
-    mut brewfile: Option<PathBuf>,
+    brewfile: Option<PathBuf>,
     casks: Vec<String>,
     linux_apps: Vec<String>,
     platforms: Vec<String>,
@@ -253,13 +266,12 @@ async fn run_create(
         );
     }
 
-    // The Brewfile's formula entries are part of the package set: they count
-    // in the summary line and the dry-run listing, and create_mirror gets the
-    // combined list so the file is not read twice.
-    if let Some(path) = &brewfile {
-        pkgs.extend(brewfile_packages(path)?);
-        brewfile = None;
-    }
+    // The Brewfile's formula entries are part of the package set: they are
+    // folded in (once per name) before the summary line and the dry-run
+    // listing, and create_mirror gets the combined list so the file is not
+    // read twice.
+    let pkgs = create_packages(pkgs, brewfile.as_deref())?;
+    let brewfile: Option<PathBuf> = None;
 
     // Determine platforms
     let target_platforms = if all_platforms {
@@ -820,6 +832,7 @@ async fn run_verify(path: PathBuf, packages: Vec<String>, verbose: bool) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use super::create_packages;
     use crate::cli::mirror::MirrorCommand;
     use crate::cli::{Cli, Command};
     use clap::Parser;
@@ -853,6 +866,18 @@ mod tests {
             },
             _ => panic!("unexpected command"),
         }
+    }
+
+    #[test]
+    fn a_formula_given_as_a_package_and_in_the_brewfile_counts_once() {
+        let path = std::env::temp_dir().join(format!("stout-brewfile-{}", std::process::id()));
+        std::fs::write(&path, "brew \"jq\"\n").unwrap();
+
+        let packages = create_packages(vec!["jq".to_string()], Some(path.as_path())).unwrap();
+
+        // One entry: "Formulas: 1" and a single "  - jq" line in --dry-run.
+        assert_eq!(packages, vec!["jq".to_string()]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
