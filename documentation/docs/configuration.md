@@ -163,7 +163,9 @@ download_ttl = 604800
 
 **Size Format:**
 
-Use human-readable sizes: `500MB`, `2GB`, `10GB`
+Use human-readable sizes: `500MB`, `2GB`, `10GB`. Units are binary (1 KB = 1024 B) and case-insensitive.
+
+stout applies these settings at the start of every `stout install`: formula cache entries in `~/.stout/formulas` and downloads in `~/.stout/downloads` older than their TTL are removed, then the download cache is trimmed to `max_size`, oldest files first (`--dry-run` leaves the cache untouched). `stout cleanup --prune=<days>` remains the manual sweep.
 
 ---
 
