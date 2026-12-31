@@ -76,23 +76,16 @@ pub struct Args {
     pub appdir: Option<String>,
 }
 
-pub async fn run(args: Args) -> Result<()> {
-    let start = Instant::now();
-
-    if args.formulas.is_empty() {
-        bail!("No packages specified");
+/// Apply the `[cache]` limits before an install: expire formula and download
+/// cache entries past their TTL, then trim the download cache to `max_size`.
+/// A dry run is a preview and must not delete anything; a trim failure must
+/// not block the install.
+fn trim_cache(paths: &Paths, config: &Config, dry_run: bool) {
+    if dry_run {
+        return;
     }
-
-    let paths = Paths::default();
-    paths.ensure_dirs()?;
-
-    let config = Config::load(&paths)?;
-
-    // Enforce `[cache]` before this run downloads anything: expire formula and
-    // download cache entries past their TTL, then trim the download cache to
-    // `max_size`. A failure here must not block the install.
     match stout_state::cache::enforce_cache_limits(
-        &paths,
+        paths,
         &config.cache,
         stout_state::cache::now_secs(),
     ) {
@@ -106,6 +99,23 @@ pub async fn run(args: Args) -> Result<()> {
         Ok(_) => {}
         Err(err) => tracing::warn!("cache trim failed: {err}"),
     }
+}
+
+pub async fn run(args: Args) -> Result<()> {
+    let start = Instant::now();
+
+    if args.formulas.is_empty() {
+        bail!("No packages specified");
+    }
+
+    let paths = Paths::default();
+    paths.ensure_dirs()?;
+
+    let config = Config::load(&paths)?;
+
+    // Enforce `[cache]` before this run downloads anything. A dry run is a
+    // preview and leaves the cache alone.
+    trim_cache(&paths, &config, args.dry_run);
 
     // Open database
     let db = Database::open(paths.index_db())
@@ -1578,5 +1588,47 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / KB as f64)
     } else {
         format!("{} bytes", bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trim_cache;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+    use stout_state::{Config, Paths};
+
+    fn temp_paths(name: &str) -> (PathBuf, Paths) {
+        let root =
+            std::env::temp_dir().join(format!("stout-install-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = Paths::new(root.join("stout"), root.join("prefix"));
+        fs::create_dir_all(paths.download_cache()).unwrap();
+        (root, paths)
+    }
+
+    fn expired_download(paths: &Paths) -> PathBuf {
+        let file = paths.download_cache().join("expired.tar.gz");
+        fs::write(&file, b"old bottle").unwrap();
+        let f = fs::File::options().write(true).open(&file).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(8 * 86_400))
+            .unwrap();
+        file
+    }
+
+    #[test]
+    fn a_dry_run_preview_does_not_delete_expired_cache_files() {
+        let (root, paths) = temp_paths("dry-run");
+        let file = expired_download(&paths);
+        let config = Config::load(&paths).unwrap();
+
+        trim_cache(&paths, &config, true);
+        assert!(file.exists(), "dry run must leave the cache alone");
+
+        trim_cache(&paths, &config, false);
+        assert!(!file.exists(), "a real run trims the expired download");
+
+        let _ = fs::remove_dir_all(root);
     }
 }

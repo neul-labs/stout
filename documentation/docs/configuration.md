@@ -165,7 +165,7 @@ download_ttl = 604800
 
 Use human-readable sizes: `500MB`, `2GB`, `10GB`. Units are binary (1 KB = 1024 B) and case-insensitive.
 
-stout applies these settings at the start of every `stout install`: formula and download cache entries older than their TTL are removed, then the download cache is trimmed to `max_size`, oldest files first. `stout cleanup --prune=<days>` remains the manual sweep.
+stout applies these settings at the start of every `stout install`: formula and download cache entries older than their TTL are removed, then the download cache is trimmed to `max_size`, oldest files first (`--dry-run` leaves the cache untouched). `stout cleanup --prune=<days>` remains the manual sweep.
 
 ---
 
