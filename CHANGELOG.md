@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Problems caused by running stout with `sudo`.
+- `stout mirror create --from-brewfile <path>` reads the Brewfile's formula entries, and `PACKAGES` is optional when it is given.
 - `upgrade` syncs state first to prevent drift, and no longer detects cask upgrades twice.
 - `upgrade` and `reinstall` overwrite links and report conflicts.
 - Service status is read correctly from `launchctl`.

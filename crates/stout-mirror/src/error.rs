@@ -34,6 +34,9 @@ pub enum Error {
     #[error("Index error: {0}")]
     Index(#[from] stout_index::Error),
 
+    #[error("Brewfile error: {0}")]
+    Brewfile(#[from] stout_bundle::Error),
+
     #[error("Mirror manifest error: {0}")]
     Manifest(String),
 

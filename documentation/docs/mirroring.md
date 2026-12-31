@@ -40,6 +40,16 @@ stout mirror create ./mirror python@3.11
 # Includes: python@3.11, openssl, readline, sqlite, xz, etc.
 ```
 
+### From a Brewfile
+
+Create a mirror from the `brew` entries in a Brewfile (the file `brew bundle` uses):
+
+```bash
+stout mirror create ./mirror --from-brewfile ./Brewfile
+```
+
+`PACKAGES` is optional when `--from-brewfile` is given, and the Brewfile's formulas join any you list on the command line. `cask` entries are read but not mirrored — mirrors do not carry casks yet — and stout warns when a Brewfile contains casks.
+
 ### Large Mirror
 
 Create a comprehensive development mirror:
