@@ -226,7 +226,7 @@ async fn run_create(
     output: PathBuf,
     packages: Vec<String>,
     all_installed: bool,
-    brewfile: Option<PathBuf>,
+    mut brewfile: Option<PathBuf>,
     casks: Vec<String>,
     linux_apps: Vec<String>,
     platforms: Vec<String>,
@@ -253,12 +253,12 @@ async fn run_create(
         );
     }
 
-    // The mirror crate reads the Brewfile at create time; the dry-run listing
-    // needs the same formula names up front.
-    if dry_run {
-        if let Some(path) = &brewfile {
-            pkgs.extend(brewfile_packages(path)?);
-        }
+    // The Brewfile's formula entries are part of the package set: they count
+    // in the summary line and the dry-run listing, and create_mirror gets the
+    // combined list so the file is not read twice.
+    if let Some(path) = &brewfile {
+        pkgs.extend(brewfile_packages(path)?);
+        brewfile = None;
     }
 
     // Determine platforms
@@ -816,4 +816,47 @@ async fn run_verify(path: PathBuf, packages: Vec<String>, verbose: bool) -> Resu
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cli::mirror::MirrorCommand;
+    use crate::cli::{Cli, Command};
+    use clap::Parser;
+    use std::path::PathBuf;
+
+    #[test]
+    fn create_takes_its_packages_from_a_brewfile_alone() {
+        let cli = Cli::try_parse_from([
+            "stout",
+            "mirror",
+            "create",
+            "./mirror",
+            "--from-brewfile",
+            "./Brewfile",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Command::Mirror(args) => match args.command {
+                MirrorCommand::Create {
+                    output,
+                    packages,
+                    brewfile,
+                    ..
+                } => {
+                    assert_eq!(output, PathBuf::from("./mirror"));
+                    assert_eq!(brewfile, Some(PathBuf::from("./Brewfile")));
+                    assert!(packages.is_empty());
+                }
+                _ => panic!("unexpected mirror subcommand"),
+            },
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn create_without_a_package_source_is_rejected() {
+        assert!(Cli::try_parse_from(["stout", "mirror", "create", "./mirror"]).is_err());
+    }
 }

@@ -65,6 +65,11 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
         requested.extend(brewfile_packages(path)?);
     }
 
+    // The CLI lists the Brewfile's entries in `packages` too, so a formula can
+    // arrive twice; keep the package set unique.
+    let mut seen = HashSet::new();
+    requested.retain(|name| seen.insert(name.clone()));
+
     // Resolve packages with dependencies
     let packages = if config.include_deps {
         resolve_with_deps(&requested, db)?
