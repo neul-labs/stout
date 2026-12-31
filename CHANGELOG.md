@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `stout shellenv` prints the shell code that puts stout's prefix on `PATH` (bash, zsh and fish).
 - `stout leaves`.
 - `stout uninstall --ignore-dependencies`.
 - `stout deps` accepts several formulae and `--union`.

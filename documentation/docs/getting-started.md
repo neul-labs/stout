@@ -142,6 +142,30 @@ Stout can generate shell completions for bash, zsh, and fish:
 
 ---
 
+## Shell Setup
+
+To put stout's prefix on your `PATH` in every new shell, the way `brew shellenv` does:
+
+=== "Bash / Zsh"
+
+    ```bash
+    eval "$(stout shellenv)"
+    ```
+
+    Add that line to `~/.bashrc` or `~/.zshrc`.
+
+=== "Fish"
+
+    ```fish
+    stout shellenv fish | source
+    ```
+
+    Add that line to `~/.config/fish/config.fish`.
+
+`stout shellenv` picks the shell from `$SHELL`; pass `bash`, `zsh` or `fish` to choose it explicitly. It prints shell code only, so it is safe to `eval`, and `PATH` is only changed when the prefix is not already on it.
+
+---
+
 ## Verify Installation
 
 Check that stout is installed correctly:
