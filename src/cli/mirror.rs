@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use stout_index::Database;
 use stout_mirror::{
-    create_mirror, detect_platform, serve_mirror, MirrorConfig, MirrorManifest, ServeConfig,
+    brewfile_packages, create_mirror, detect_platform, serve_mirror, MirrorConfig, MirrorManifest,
+    ServeConfig,
 };
 use stout_state::Paths;
 
@@ -40,7 +41,7 @@ pub enum MirrorCommand {
         output: PathBuf,
 
         /// Packages to include
-        #[arg(required_unless_present = "all_installed")]
+        #[arg(required_unless_present_any = ["all_installed", "brewfile"])]
         packages: Vec<String>,
 
         /// Include all installed packages
@@ -246,8 +247,18 @@ async fn run_create(
         }
     }
 
-    if pkgs.is_empty() && casks.is_empty() && linux_apps.is_empty() {
-        bail!("No packages specified. Use --all-installed or provide package names.");
+    if pkgs.is_empty() && casks.is_empty() && linux_apps.is_empty() && brewfile.is_none() {
+        bail!(
+            "No packages specified. Use --all-installed, --from-brewfile or provide package names."
+        );
+    }
+
+    // The mirror crate reads the Brewfile at create time; the dry-run listing
+    // needs the same formula names up front.
+    if dry_run {
+        if let Some(path) = &brewfile {
+            pkgs.extend(brewfile_packages(path)?);
+        }
     }
 
     // Determine platforms

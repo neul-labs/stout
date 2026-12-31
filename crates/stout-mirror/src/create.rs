@@ -5,8 +5,9 @@ use crate::manifest::{BottleInfo, MirrorManifest, PackageInfo};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use stout_bundle::Brewfile;
 use stout_index::{Database, FormulaInfo};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 /// Configuration for creating a mirror
 #[derive(Debug, Clone)]
@@ -57,11 +58,18 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
     // Create directory structure
     create_mirror_dirs(&config.output)?;
 
+    // A Brewfile is a package source too: its formula entries join the
+    // explicit PACKAGES (which become optional when one is given).
+    let mut requested = config.packages.clone();
+    if let Some(path) = &config.brewfile {
+        requested.extend(brewfile_packages(path)?);
+    }
+
     // Resolve packages with dependencies
     let packages = if config.include_deps {
-        resolve_with_deps(&config.packages, db)?
+        resolve_with_deps(&requested, db)?
     } else {
-        config.packages.clone()
+        requested
     };
 
     info!("Mirror will include {} formulas", packages.len());
@@ -154,6 +162,22 @@ pub async fn create_mirror(config: MirrorConfig, db: &Database) -> Result<Mirror
     );
 
     Ok(manifest)
+}
+
+/// Formula names in a Brewfile, in file order.
+///
+/// Cask entries are reported and skipped: the mirror does not carry casks
+/// yet, so they are not part of the formula package set.
+pub fn brewfile_packages(path: &Path) -> Result<Vec<String>> {
+    let brewfile = Brewfile::parse(path)?;
+    if !brewfile.casks.is_empty() {
+        warn!(
+            "Ignoring {} cask entries in {}: casks are not mirrored yet",
+            brewfile.casks.len(),
+            path.display()
+        );
+    }
+    Ok(brewfile.brews.iter().map(|b| b.name.clone()).collect())
 }
 
 /// Create the mirror directory structure
@@ -312,5 +336,119 @@ pub fn detect_platform() -> String {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         "unknown".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn formula(name: &str) -> FormulaInfo {
+        FormulaInfo {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            revision: 0,
+            desc: None,
+            homepage: None,
+            license: None,
+            tap: "homebrew/core".to_string(),
+            deprecated: false,
+            disabled: false,
+            has_bottle: false,
+            json_hash: None,
+        }
+    }
+
+    fn seeded_db(names: &[&str]) -> Database {
+        let mut db = Database::open_memory().unwrap();
+        {
+            let tx = db.transaction().unwrap();
+            for name in names {
+                tx.upsert_formula(&formula(name)).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        db
+    }
+
+    fn brewfile(dir: &Path, body: &str) -> PathBuf {
+        let path = dir.join("Brewfile");
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn brewfile_packages_reads_the_brew_entries_in_file_order() {
+        let tmp = tempdir().unwrap();
+        let path = brewfile(
+            tmp.path(),
+            "brew \"jq\"\nbrew \"ripgrep\"\ncask \"firefox\"\n",
+        );
+
+        assert_eq!(brewfile_packages(&path).unwrap(), ["jq", "ripgrep"]);
+    }
+
+    #[test]
+    fn brewfile_packages_reports_a_missing_file_as_a_brewfile_error() {
+        let tmp = tempdir().unwrap();
+
+        let err = brewfile_packages(&tmp.path().join("missing")).unwrap_err();
+
+        assert!(matches!(err, Error::Brewfile(_)), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn create_mirror_takes_its_packages_from_a_brewfile() {
+        let tmp = tempdir().unwrap();
+        let path = brewfile(
+            tmp.path(),
+            "brew \"jq\"\nbrew \"ripgrep\"\ncask \"firefox\"\n",
+        );
+
+        let db = seeded_db(&["jq", "ripgrep"]);
+
+        let manifest = create_mirror(
+            MirrorConfig {
+                output: tmp.path().join("mirror"),
+                brewfile: Some(path),
+                include_deps: false,
+                ..MirrorConfig::default()
+            },
+            &db,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(manifest.formulas.count, 2);
+        assert!(manifest.formulas.packages.contains_key("jq"));
+        assert!(manifest.formulas.packages.contains_key("ripgrep"));
+        assert!(!manifest.formulas.packages.contains_key("firefox"));
+    }
+
+    #[tokio::test]
+    async fn create_mirror_adds_the_brewfile_to_explicit_packages() {
+        let tmp = tempdir().unwrap();
+        let path = brewfile(tmp.path(), "brew \"ripgrep\"\n");
+
+        let db = seeded_db(&["jq", "ripgrep"]);
+
+        let manifest = create_mirror(
+            MirrorConfig {
+                output: tmp.path().join("mirror"),
+                packages: vec!["jq".to_string()],
+                brewfile: Some(path),
+                include_deps: false,
+                ..MirrorConfig::default()
+            },
+            &db,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(manifest.formulas.count, 2);
+        assert!(manifest.formulas.packages.contains_key("jq"));
+        assert!(manifest.formulas.packages.contains_key("ripgrep"));
     }
 }
