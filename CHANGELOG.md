@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Docs: a Homebrew compatibility page ([#75](https://github.com/neul-labs/stout/issues/75)).
 - `stout leaves`.
 - `stout uninstall --ignore-dependencies`.
 - `stout deps` accepts several formulae and `--union`.
