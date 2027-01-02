@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Timestamps use `jiff` for UTC instead of 30-day-month arithmetic ([#43](https://github.com/neul-labs/stout/pull/43)).
 
 ### Fixed
+- `stout pin`/`unpin` exit 1 when a package is not installed.
 - Problems caused by running stout with `sudo`.
 - `[cache]` `max_size`, `formula_ttl` and `download_ttl` are enforced: a trim at the start of `stout install` removes expired formula and download cache entries and trims the download cache to `max_size`, oldest files first (#151).
 - `stout mirror create --from-brewfile <path>` reads the Brewfile's formula entries, and `PACKAGES` is optional when it is given.
