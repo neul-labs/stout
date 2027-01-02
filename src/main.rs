@@ -60,6 +60,7 @@ async fn main() -> Result<()> {
         Command::Tap(args) => cli::tap::run(args).await,
         Command::Lock(args) => cli::lock::run(args).await,
         Command::Services(args) => cli::services::run(args).await,
+        Command::Shellenv(args) => cli::shellenv::run(args).await,
         Command::Doctor(args) => cli::doctor::run(args).await,
         Command::Config(args) => cli::config::run(args).await,
         Command::Completions(args) => cli::completions::run(args).await,

@@ -30,6 +30,7 @@ pub mod reinstall;
 pub mod rollback;
 pub mod search;
 pub mod services;
+pub mod shellenv;
 pub mod snapshot;
 pub mod switch;
 pub mod sync;
@@ -230,6 +231,9 @@ pub enum Command {
 
     /// Manage background services
     Services(services::Args),
+
+    /// Print the shell setup for stout's prefix (eval "$(stout shellenv)")
+    Shellenv(shellenv::Args),
 
     /// Check system health
     Doctor(doctor::Args),
