@@ -368,94 +368,93 @@ jobs:
     name: Publish to crates.io
     needs: release
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-
-      - name: Publish crates
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: |
-          # Publish crates in dependency order
-          # Wait between publishes to allow crates.io to index
-
-          echo "Publishing stout-index..."
-          cargo publish -p stout-index --allow-dirty || echo "stout-index may already be published"
-          sleep 30
-
-          echo "Publishing stout-state..."
-          cargo publish -p stout-state --allow-dirty || echo "stout-state may already be published"
-          sleep 30
-
-          echo "Publishing stout-resolve..."
-          cargo publish -p stout-resolve --allow-dirty || echo "stout-resolve may already be published"
-          sleep 30
-
-          echo "Publishing stout-fetch..."
-          cargo publish -p stout-fetch --allow-dirty || echo "stout-fetch may already be published"
-          sleep 30
-
-          echo "Publishing stout-install..."
-          cargo publish -p stout-install --allow-dirty || echo "stout-install may already be published"
-          sleep 30
-
-          echo "Publishing stout-cask..."
-          cargo publish -p stout-cask --allow-dirty || echo "stout-cask may already be published"
-          sleep 30
-
-          echo "Publishing stout-bundle..."
-          cargo publish -p stout-bundle --allow-dirty || echo "stout-bundle may already be published"
-          sleep 30
-
-          echo "Publishing stout-audit..."
-          cargo publish -p stout-audit --allow-dirty || echo "stout-audit may already be published"
-          sleep 30
-
-          echo "Publishing stout-mirror..."
-          cargo publish -p stout-mirror --allow-dirty || echo "stout-mirror may already be published"
-          sleep 30
-
-          echo "Publishing stout..."
-          cargo publish --allow-dirty || echo "stout may already be published"
-
-  # Publish to npm (with OIDC provenance)
-  publish-npm:
-    name: Publish to npm
-    needs: release
-    runs-on: ubuntu-latest
+    environment: crates-io
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '20'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Update package version
-        working-directory: packaging/npm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - name: Check workspace against the release tag
         run: |
-          VERSION=${GITHUB_REF#refs/tags/v}
-          npm version $VERSION --no-git-tag-version --allow-same-version
-
-      - name: Copy LICENSE and README
-        working-directory: packaging/npm
-        run: cp ../../LICENSE .
-
-      - name: Publish to npm with provenance
-        working-directory: packaging/npm
-        run: npm publish --provenance --access public
+          VERSION=${GITHUB_REF_NAME#v}
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -e --arg version "$VERSION" '
+              ([.packages[].name] | sort) == ["stout","stout-audit","stout-bundle",
+                "stout-cask","stout-fetch","stout-index","stout-install","stout-mirror",
+                "stout-resolve","stout-state"] and
+              all(.packages[]; .version == $version)'
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
+        id: auth
+      - name: Publish in dependency order
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          for crate in stout-index stout-state stout-resolve stout-fetch stout-install \
+                       stout-cask stout-bundle stout-audit stout-mirror stout; do
+            # Keep registry queries below one per second, including on retries.
+            sleep 1
+            info="$RUNNER_TEMP/$crate.json"
+            status=$(curl -sS -A 'stout-release (github.com/neul-labs/stout)' \
+              --max-time 30 -o "$info" -w '%{http_code}' \
+              "https://crates.io/api/v1/crates/$crate/$version")
+            case "$status" in
+              200)
+                jq -e --arg name "$crate" --arg version "$version" \
+                  '.version | .crate == $name and .num == $version and .yanked == false' "$info"
+                echo "Already published: $crate $version"
+                ;;
+              404) cargo publish --registry crates-io --locked -p "$crate" ;;
+              *) echo "::error::Failed to check $crate $version: HTTP $status"; exit 1 ;;
+            esac
+          done
+
+  publish-npm:
+    name: Publish to npm
+    needs: release
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Publish stout-pkg with npm trusted publishing
+        working-directory: packaging/npm
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          test "$(node -p 'require("./package.json").name')" = stout-pkg
+          npm version "$version" --no-git-tag-version --allow-same-version --ignore-scripts
+          test "$(node -p 'require("./package.json").version')" = "$version"
+          cp ../../LICENSE .
+          info="$RUNNER_TEMP/npm.json"
+          status=$(curl -sS --max-time 30 -o "$info" -w '%{http_code}' \
+            "https://registry.npmjs.org/stout-pkg/$version")
+          case "$status" in
+            200)
+              jq -e --arg version "$version" '.name == "stout-pkg" and .version == $version' "$info"
+              echo "Already published: stout-pkg $version"
+              ;;
+            404)
+              channel=latest
+              case "$version" in *-*) channel=next ;; esac
+              npm publish --access public --ignore-scripts --tag "$channel"
+              ;;
+            *) echo "::error::Failed to check stout-pkg $version: HTTP $status"; exit 1 ;;
+          esac
 
   # Publish to PyPI (with OIDC Trusted Publishing)
   publish-pypi:
