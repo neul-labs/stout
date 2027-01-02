@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--zap` warns that it does not yet remove preferences, caches or support files ([#42](https://github.com/neul-labs/stout/pull/42)).
 
 ### Changed
+- `stout search` says when results were truncated by `--limit`.
 - `stout outdated <names>` exits 1 when a named formula is outdated, as in Homebrew.
 - Better "did you mean" suggestions for misspelled names.
 - `doctor` scanning and auto-fix are consolidated and also run during `upgrade`.
