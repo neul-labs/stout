@@ -32,32 +32,55 @@ pub struct InstalledCasks {
     pub casks: HashMap<String, InstalledCask>,
 }
 
+impl stout_state::StateData for InstalledCasks {
+    type Context = ();
+}
+
+fn state_error(err: stout_state::Error) -> Error {
+    Error::State(format!("Failed to access casks file: {err}"))
+}
+
 impl InstalledCasks {
-    /// Load installed casks from file
-    pub fn load(path: &Path) -> Result<Self> {
-        if path.exists() {
-            let contents = std::fs::read_to_string(path)
-                .map_err(|e| Error::State(format!("Failed to read casks file: {}", e)))?;
-            let casks: InstalledCasks = serde_json::from_str(&contents)
-                .map_err(|e| Error::State(format!("Failed to parse casks file: {}", e)))?;
-            Ok(casks)
-        } else {
-            Ok(Self::default())
-        }
+    fn file(path: &Path) -> stout_state::StateFile<Self> {
+        stout_state::StateFile::new(
+            path.to_path_buf(),
+            stout_state::Format::Json,
+            stout_state::Privacy::Shared,
+        )
     }
 
-    /// Save installed casks to file
-    pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| Error::State(format!("Failed to create directory: {}", e)))?;
-        }
+    /// Load installed casks from file
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::file(path).load(&()).map_err(state_error)
+    }
 
-        let contents = serde_json::to_string_pretty(self)
-            .map_err(|e| Error::State(format!("Failed to serialize casks: {}", e)))?;
-        std::fs::write(path, contents)
-            .map_err(|e| Error::State(format!("Failed to write casks file: {}", e)))?;
-        Ok(())
+    /// Save installed casks to file.
+    ///
+    /// Writes atomically through [`stout_state::write_atomic`] while holding
+    /// the state lock for the duration of the write.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        Self::file(path).save(self, &()).map_err(state_error)
+    }
+
+    /// Atomically load, mutate and save the cask state while holding the state
+    /// lock for the whole cycle.
+    pub fn update<F>(path: &Path, f: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        Self::file(path).update(&(), f).map_err(state_error)
+    }
+
+    /// Fallible [`update`](Self::update); nothing is written when `f` fails.
+    pub fn update_with<F, T>(path: &Path, f: F) -> Result<(Self, T)>
+    where
+        F: FnOnce(&mut Self) -> Result<T>,
+    {
+        Self::file(path)
+            .update_with(&(), |state| {
+                f(state).map_err(|e| stout_state::Error::State(e.to_string()))
+            })
+            .map_err(state_error)
     }
 
     /// Add an installed cask
@@ -114,5 +137,42 @@ mod tests {
     fn now_timestamp_is_iso8601_utc() {
         let now = now_timestamp();
         assert!(stout_state::timestamp::is_iso8601_utc(&now), "{now}");
+    }
+
+    #[test]
+    fn save_is_atomic_locked_and_update_round_trips() {
+        let dir =
+            std::env::temp_dir().join(format!("stout-cask-state-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("casks.json");
+
+        let mut casks = InstalledCasks::default();
+        casks.add(
+            "iterm2",
+            InstalledCask {
+                version: "3.5".to_string(),
+                installed_at: "2026-01-01T00:00:00Z".to_string(),
+                artifact_path: std::path::PathBuf::from("/Applications/iTerm.app"),
+                auto_updates: false,
+                artifacts: Vec::new(),
+            },
+        );
+        casks.save(&path).unwrap();
+        assert!(InstalledCasks::load(&path).unwrap().is_installed("iterm2"));
+
+        // The write lock must be released once `save` returns.
+        let lock =
+            stout_state::StateLock::acquire_timeout(&path, std::time::Duration::from_millis(100));
+        assert!(lock.is_ok());
+        drop(lock);
+
+        InstalledCasks::update(&path, |casks| {
+            casks.remove("iterm2");
+        })
+        .unwrap();
+        assert!(!InstalledCasks::load(&path).unwrap().is_installed("iterm2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

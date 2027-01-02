@@ -76,7 +76,7 @@ humansize = "2"
 humantime = "2"
 
 # Paths
-dirs = "6"
+dirs = "7"
 
 # Error handling
 thiserror = "2"
@@ -94,6 +94,7 @@ memchr = "2"
 rayon = "1"
 jiff = "0.2"
 tempfile = "3"
+libc = "0.2"
 
 [package]
 name = "stout"
@@ -112,6 +113,9 @@ readme = "README.md"
 [[bin]]
 name = "stout"
 path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dependencies]
 stout-index.workspace = true

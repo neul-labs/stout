@@ -33,10 +33,12 @@ pub async fn run(args: Args) -> Result<()> {
             args.formula
         )
     })?;
-    let current_version = &current.version;
+    let current_version = stout_state::installed_version_string(&current.version, current.revision);
+    let (target_version, target_revision) = stout_state::split_version_revision(&args.version);
 
-    // Check if target version is in cellar
-    let available_versions = paths.installed_versions(&args.formula);
+    // Check if target version is in cellar. Tap formulae are tracked under a
+    // tap-qualified state key but installed into `Cellar/<basename>`.
+    let available_versions = paths.installed_versions(stout_state::cellar_dir_name(&args.formula));
 
     if available_versions.is_empty() {
         bail!("No versions of {} found in Cellar", args.formula);
@@ -51,7 +53,7 @@ pub async fn run(args: Args) -> Result<()> {
         println!();
         println!("Available versions in Cellar:");
         for v in &available_versions {
-            let marker = if v == current_version {
+            let marker = if v == &current_version {
                 style("*").green().bold().to_string()
             } else {
                 " ".to_string()
@@ -61,7 +63,7 @@ pub async fn run(args: Args) -> Result<()> {
         bail!("Version {} not found", args.version);
     }
 
-    if args.version == *current_version {
+    if args.version == current_version {
         println!(
             "{} is already at version {}",
             style(&args.formula).cyan(),
@@ -74,7 +76,7 @@ pub async fn run(args: Args) -> Result<()> {
         "{} Switching {} {} -> {}",
         style("==>").blue().bold(),
         style(&args.formula).cyan().bold(),
-        style(current_version).dim(),
+        style(&current_version).dim(),
         style(&args.version).green()
     );
 
@@ -84,31 +86,42 @@ pub async fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
+    let _operation_lock = super::lock_prefix(&paths).await?;
+
     // Switch symlinks to the target version
     switch_version(&args.formula, &args.version, &paths)?;
 
-    // Update installed state
-    let mut installed = InstalledPackages::load(&paths)?;
-    let pkg = installed.get(&args.formula).ok_or_else(|| {
-        anyhow::anyhow!(
-            "package '{}' is installed but not found in state",
-            args.formula
-        )
+    // Update installed state atomically
+    InstalledPackages::update(&paths, |installed| {
+        let requested = installed
+            .get(&args.formula)
+            .map(|pkg| pkg.requested)
+            .unwrap_or(true);
+        installed.set_installed_version(&args.formula, &target_version, target_revision, requested);
     })?;
-    let requested = pkg.requested;
-    let deps = pkg.dependencies.clone();
-    installed.add_with_deps(&args.formula, &args.version, 0, requested, deps);
-    installed.save(&paths)?;
 
-    // Record history
-    let mut history = PackageHistory::load(&paths)?;
-    // Determine if this is upgrade or downgrade
-    if version_cmp(&args.version, current_version) > 0 {
-        history.record_upgrade(&args.formula, &args.version, 0, current_version, 0);
-    } else {
-        history.record_downgrade(&args.formula, &args.version, 0, current_version, 0);
-    }
-    history.save(&paths)?;
+    // Record history atomically
+    let is_upgrade = stout_state::compare_versions(&args.version, &current_version)
+        == std::cmp::Ordering::Greater;
+    PackageHistory::update(&paths, |history| {
+        if is_upgrade {
+            history.record_upgrade(
+                &args.formula,
+                &target_version,
+                target_revision,
+                &current_version,
+                current.revision,
+            );
+        } else {
+            history.record_downgrade(
+                &args.formula,
+                &target_version,
+                target_revision,
+                &current_version,
+                current.revision,
+            );
+        }
+    })?;
 
     println!(
         "{} Switched {} to version {}",
@@ -122,7 +135,8 @@ pub async fn run(args: Args) -> Result<()> {
 
 /// Switch symlinks to a different version
 fn switch_version(name: &str, version: &str, paths: &Paths) -> Result<()> {
-    let pkg_path = paths.package_path(name, version);
+    // Tap-qualified state keys live under a basename Cellar directory.
+    let pkg_path = paths.package_path_for_state_key(name, version)?;
     if !pkg_path.exists() {
         bail!("Package path does not exist: {}", pkg_path.display());
     }
@@ -177,30 +191,69 @@ fn switch_version(name: &str, version: &str, paths: &Paths) -> Result<()> {
         }
     }
 
+    // Keep the stable opt link pointing at the switched version; state
+    // reconciliation picks the linked version from it. The link lives in
+    // `opt/<basename>` with a Cellar target, so a tap-qualified state key must
+    // not be used verbatim: its parent directories do not exist.
+    #[cfg(unix)]
+    {
+        let cellar_name = stout_state::cellar_dir_name(name);
+        let opt_dir = paths.prefix.join("opt");
+        std::fs::create_dir_all(&opt_dir)?;
+        let opt_link = opt_dir.join(cellar_name);
+        let target = std::path::Path::new("..")
+            .join("Cellar")
+            .join(cellar_name)
+            .join(version);
+        if opt_link.symlink_metadata().is_ok() {
+            std::fs::remove_file(&opt_link)?;
+        }
+        std::os::unix::fs::symlink(&target, &opt_link)?;
+    }
+
     Ok(())
 }
 
-/// Simple version comparison (returns -1, 0, or 1)
-fn version_cmp(a: &str, b: &str) -> i32 {
-    let parse_parts = |v: &str| -> Vec<u64> {
-        v.split(|c: char| !c.is_ascii_digit())
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| s.parse().ok())
-            .collect()
-    };
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
 
-    let parts_a = parse_parts(a);
-    let parts_b = parse_parts(b);
+    /// Scratch prefix that removes itself, so the test needs no tempdir crate.
+    struct TempPrefix(PathBuf);
 
-    for i in 0..parts_a.len().max(parts_b.len()) {
-        let pa = parts_a.get(i).copied().unwrap_or(0);
-        let pb = parts_b.get(i).copied().unwrap_or(0);
-        if pa < pb {
-            return -1;
-        }
-        if pa > pb {
-            return 1;
+    impl TempPrefix {
+        fn new(tag: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("stout-switch-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
         }
     }
-    0
+
+    impl Drop for TempPrefix {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn switch_version_links_a_tap_key_under_its_basename() {
+        let tmp = TempPrefix::new("tap");
+        let prefix = tmp.0.join("prefix");
+        std::fs::create_dir_all(prefix.join("Cellar/wget/1.24.4/bin")).unwrap();
+        std::fs::write(prefix.join("Cellar/wget/1.24.4/bin/wget"), b"#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        let paths = Paths::new(tmp.0.join("stout"), prefix.clone());
+
+        switch_version("user/tap/wget", "1.24.4", &paths).unwrap();
+
+        assert_eq!(
+            std::fs::read_link(prefix.join("opt/wget")).unwrap(),
+            std::path::Path::new("../Cellar/wget/1.24.4")
+        );
+        assert!(prefix.join("bin/wget").is_symlink());
+        assert!(!prefix.join("opt/user").exists());
+    }
 }

@@ -53,15 +53,17 @@ pub async fn run(args: Args) -> Result<()> {
     let start = Instant::now();
     let paths = Paths::default();
     paths.ensure_dirs()?;
+    let _operation_lock = super::lock_prefix(&paths).await?;
 
     let config = Config::load(&paths)?;
 
     // Sync state with Cellar/Caskroom before upgrading
     // This removes orphaned entries that would otherwise accumulate
     println!("\n{}...", style("Reconciling state").cyan());
-    let sync_changes = crate::cli::sync::detect_drift(&InstalledPackages::load(&paths)?, &paths)?;
+    let sync_changes =
+        crate::cli::sync::detect_drift(&InstalledPackages::load_stored(&paths)?, &paths)?;
     if !sync_changes.is_empty() {
-        let mut installed = InstalledPackages::load(&paths)?;
+        let mut installed = InstalledPackages::load_stored(&paths)?;
         match crate::cli::sync::apply_changes(&mut installed, &sync_changes, &paths, false) {
             Ok(count) if count > 0 => {
                 installed.save(&paths)?;
@@ -107,7 +109,7 @@ pub async fn run(args: Args) -> Result<()> {
     // Reopen database after potential update
     let db = Database::open(paths.index_db()).context("Failed to open index after update")?;
 
-    let mut installed = InstalledPackages::load(&paths)?;
+    let mut installed = InstalledPackages::load_stored(&paths)?;
 
     println!("\n{}...", style("Checking for updates").cyan());
 
@@ -138,8 +140,10 @@ pub async fn run(args: Args) -> Result<()> {
             if pkg.pinned && args.formulas.is_empty() {
                 // Check if there's actually an update available before reporting
                 if let Some(info) = db.get_formula(&name)? {
-                    let installed_ver = effective_version(&pkg.version, pkg.revision);
-                    let index_ver = effective_version(&info.version, info.revision);
+                    let installed_ver =
+                        stout_state::installed_version_string(&pkg.version, pkg.revision);
+                    let index_ver =
+                        stout_state::installed_version_string(&info.version, info.revision);
                     if compare_versions(&installed_ver, &index_ver) == Ordering::Less {
                         pinned_skipped.push(name.clone());
                     }
@@ -155,8 +159,8 @@ pub async fn run(args: Args) -> Result<()> {
             // Only mark as upgradable if installed version is strictly less than current.
             // Incorporate revision into the comparison so rebuilds (e.g. 25.9.0_1) are
             // detected even when the base version string is unchanged.
-            let installed_ver = effective_version(&pkg.version, pkg.revision);
-            let index_ver = effective_version(&info.version, info.revision);
+            let installed_ver = stout_state::installed_version_string(&pkg.version, pkg.revision);
+            let index_ver = stout_state::installed_version_string(&info.version, info.revision);
             if compare_versions(&installed_ver, &index_ver) == Ordering::Less {
                 upgradable.push(UpgradeCandidate {
                     name: name.clone(),
@@ -444,7 +448,8 @@ pub async fn run(args: Args) -> Result<()> {
                 // Verify formula version matches expected version from index.
                 // Compare effective versions (with _N revision suffix) so that
                 // rebuilds of the same base version are handled correctly.
-                let formula_effective = effective_version(&formula.version, formula.revision);
+                let formula_effective =
+                    stout_state::installed_version_string(&formula.version, formula.revision);
                 if formula_effective != candidate.new_version {
                     // Try auto-updating the index once
                     if !index_refreshed {
@@ -476,13 +481,18 @@ pub async fn run(args: Args) -> Result<()> {
                     // Re-fetch with fresh data
                     match sync.fetch_formula(&candidate.name).await {
                         Ok(fresh)
-                            if effective_version(&fresh.version, fresh.revision)
-                                == candidate.new_version
+                            if stout_state::installed_version_string(
+                                &fresh.version,
+                                fresh.revision,
+                            ) == candidate.new_version
                                 || fresh.version != formula.version =>
                         {
                             // Accept the fresh formula — proceed below
                             // (version may have changed, use fresh effective version)
-                            let fresh_version = effective_version(&fresh.version, fresh.revision);
+                            let fresh_version = stout_state::installed_version_string(
+                                &fresh.version,
+                                fresh.revision,
+                            );
                             match fresh.bottle_for_platform(&platform) {
                                 Some(bottle) => {
                                     bottle_specs.push(BottleSpec {
@@ -631,7 +641,9 @@ pub async fn run(args: Args) -> Result<()> {
             }
 
             // Now that extraction succeeded, unlink and remove OLD version
-            let old_install_path = paths.package_path(&candidate.name, &candidate.old_version);
+            // (tap-qualified state keys map to a basename Cellar directory)
+            let cellar_name = stout_state::cellar_dir_name(&candidate.name);
+            let old_install_path = paths.package_path(cellar_name, &candidate.old_version)?;
             if old_install_path.exists() {
                 if let Err(e) = unlink_package(&old_install_path, &paths.prefix) {
                     println!(
@@ -643,12 +655,10 @@ pub async fn run(args: Args) -> Result<()> {
                     had_upgrade_errors = true;
                     affected_packages.push(candidate.name.clone());
                     // Try to clean up the newly extracted version
-                    let _ = remove_package(&paths.cellar, &candidate.name, &candidate.new_version);
+                    let _ = remove_package(&paths.cellar, cellar_name, &candidate.new_version);
                     continue;
                 }
-                if let Err(e) =
-                    remove_package(&paths.cellar, &candidate.name, &candidate.old_version)
-                {
+                if let Err(e) = remove_package(&paths.cellar, cellar_name, &candidate.old_version) {
                     // Non-fatal - old files remain but new version is installed
                     warn!(
                         "Failed to remove old version {} of {}: {}",
@@ -895,6 +905,8 @@ pub async fn run(args: Args) -> Result<()> {
             style("Fixing issues in affected packages").cyan()
         );
 
+        // Reinstall inside the fix-up path takes the prefix lock itself.
+        drop(_operation_lock);
         match crate::cli::doctor::fix_upgrade_issues(affected_packages, &paths, true).await {
             Ok(results) => {
                 if results.placeholders_fixed > 0 {
@@ -953,17 +965,4 @@ fn get_remote_head_sha(url: &str, branch: &Option<String>) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("No SHA in git ls-remote output"))?;
 
     Ok(sha.to_string())
-}
-
-/// Build the effective version string used for comparison, incorporating the
-/// Homebrew revision suffix (`_N`) when revision > 0.
-///
-/// This ensures that a rebuild of the same base version (e.g. `25.9.0_1`)
-/// is correctly detected as newer than the previously installed `25.9.0`.
-fn effective_version(version: &str, revision: u32) -> String {
-    if revision > 0 {
-        format!("{}_{}", version, revision)
-    } else {
-        version.to_string()
-    }
 }

@@ -9,7 +9,7 @@ use std::path::Path;
 use stout_index::Database;
 use stout_install::cellar::scan_cellar;
 use stout_install::{relocate_bottle, scan_unrelocated_files};
-use stout_state::{Config, InstalledPackages, Paths};
+use stout_state::{installed_version_string, Config, InstalledPackages, Paths};
 
 #[derive(ClapArgs)]
 pub struct Args {
@@ -241,7 +241,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     // Check installed state
     print!("  Checking installed packages state... ");
-    match InstalledPackages::load(&paths) {
+    match InstalledPackages::load_stored(&paths) {
         Ok(installed) => {
             println!("{} ({} tracked)", style("✓").green(), installed.count());
         }
@@ -263,7 +263,7 @@ pub async fn run(args: Args) -> Result<()> {
     print!("  Checking for Homebrew drift... ");
     std::io::stdout().flush().ok();
     if let Some(ref cellar_packages) = cellar_packages {
-        match InstalledPackages::load(&paths) {
+        match InstalledPackages::load_stored(&paths) {
             Ok(installed) => {
                 let cellar_names: std::collections::HashSet<&str> =
                     cellar_packages.iter().map(|p| p.name.as_str()).collect();
@@ -275,7 +275,12 @@ pub async fn run(args: Args) -> Result<()> {
                 for pkg in cellar_packages {
                     match installed.get(&pkg.name) {
                         None => added += 1,
-                        Some(state_pkg) if state_pkg.version != pkg.version => changed += 1,
+                        Some(state_pkg)
+                            if installed_version_string(&state_pkg.version, state_pkg.revision)
+                                != pkg.version =>
+                        {
+                            changed += 1
+                        }
                         _ => {}
                     }
                 }

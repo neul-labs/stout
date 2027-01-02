@@ -37,7 +37,7 @@ pub async fn run(args: Args) -> Result<()> {
             args.formula
         )
     })?;
-    let current_version = &current.version;
+    let current_version = stout_state::installed_version_string(&current.version, current.revision);
 
     // Determine target version
     let target_version = if let Some(v) = &args.version {
@@ -50,10 +50,11 @@ pub async fn run(args: Args) -> Result<()> {
                 args.formula
             )
         })?;
-        prev.version.clone()
+        stout_state::installed_version_string(&prev.version, prev.revision)
     };
+    let (target_bare, target_revision) = stout_state::split_version_revision(&target_version);
 
-    if target_version == *current_version {
+    if target_version == current_version {
         println!(
             "{} is already at version {}",
             style(&args.formula).cyan(),
@@ -66,7 +67,7 @@ pub async fn run(args: Args) -> Result<()> {
         "{} Rolling back {} {} -> {}",
         style("==>").blue().bold(),
         style(&args.formula).cyan().bold(),
-        style(current_version).red(),
+        style(&current_version).red(),
         style(&target_version).green()
     );
 
@@ -76,8 +77,10 @@ pub async fn run(args: Args) -> Result<()> {
         return Ok(());
     }
 
+    let _operation_lock = super::lock_prefix(&paths).await?;
+
     // Check if target version is available in cellar (already downloaded)
-    let target_path = paths.package_path(&args.formula, &target_version);
+    let target_path = paths.package_path_for_state_key(&args.formula, &target_version)?;
     if target_path.exists() {
         println!(
             "  {} Found {} in Cellar, switching...",
@@ -88,23 +91,30 @@ pub async fn run(args: Args) -> Result<()> {
         // Switch symlinks to the target version
         switch_version(&args.formula, &target_version, &paths)?;
 
-        // Update installed state
-        let mut installed = InstalledPackages::load(&paths)?;
-        let pkg = installed.get(&args.formula).with_context(|| {
-            format!(
-                "package '{}' is installed but not found in state",
-                args.formula
-            )
+        // Update installed state atomically
+        InstalledPackages::update(&paths, |installed| {
+            let requested = installed
+                .get(&args.formula)
+                .map(|pkg| pkg.requested)
+                .unwrap_or(true);
+            installed.set_installed_version(
+                &args.formula,
+                &target_bare,
+                target_revision,
+                requested,
+            );
         })?;
-        let requested = pkg.requested;
-        let deps = pkg.dependencies.clone();
-        installed.add_with_deps(&args.formula, &target_version, 0, requested, deps);
-        installed.save(&paths)?;
 
-        // Record history
-        let mut history = PackageHistory::load(&paths)?;
-        history.record_downgrade(&args.formula, &target_version, 0, current_version, 0);
-        history.save(&paths)?;
+        // Record history atomically
+        PackageHistory::update(&paths, |history| {
+            history.record_downgrade(
+                &args.formula,
+                &target_bare,
+                target_revision,
+                &current_version,
+                current.revision,
+            );
+        })?;
 
         println!(
             "{} Rolled back {} to {}",
@@ -150,7 +160,8 @@ pub async fn run(args: Args) -> Result<()> {
 
 /// Switch symlinks to a different version
 fn switch_version(name: &str, version: &str, paths: &Paths) -> Result<()> {
-    let pkg_path = paths.package_path(name, version);
+    // Tap-qualified state keys live under a basename Cellar directory.
+    let pkg_path = paths.package_path_for_state_key(name, version)?;
     if !pkg_path.exists() {
         bail!("Package path does not exist: {}", pkg_path.display());
     }
@@ -203,6 +214,26 @@ fn switch_version(name: &str, version: &str, paths: &Paths) -> Result<()> {
                 }
             }
         }
+    }
+
+    // Keep the stable opt link pointing at the switched version; state
+    // reconciliation picks the linked version from it. The link lives in
+    // `opt/<basename>` with a Cellar target, so a tap-qualified state key must
+    // not be used verbatim: its parent directories do not exist.
+    #[cfg(unix)]
+    {
+        let cellar_name = stout_state::cellar_dir_name(name);
+        let opt_dir = paths.prefix.join("opt");
+        std::fs::create_dir_all(&opt_dir)?;
+        let opt_link = opt_dir.join(cellar_name);
+        let target = std::path::Path::new("..")
+            .join("Cellar")
+            .join(cellar_name)
+            .join(version);
+        if opt_link.symlink_metadata().is_ok() {
+            std::fs::remove_file(&opt_link)?;
+        }
+        std::os::unix::fs::symlink(&target, &opt_link)?;
     }
 
     Ok(())

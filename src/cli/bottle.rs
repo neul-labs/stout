@@ -106,8 +106,10 @@ async fn run_create(
         );
     }
 
-    // Get the installed package path
-    let pkg_path = paths.cellar.join(&package).join(&pkg_info.version);
+    // Get the installed package path. Kegs are named `<version>_<revision>`
+    // and tap-qualified state keys live under a basename Cellar directory.
+    let keg_version = stout_state::installed_version_string(&pkg_info.version, pkg_info.revision);
+    let pkg_path = paths.package_path_for_state_key(&package, &keg_version)?;
     if !pkg_path.exists() {
         bail!("Package installation not found at {}", pkg_path.display());
     }

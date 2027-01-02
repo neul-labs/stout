@@ -112,6 +112,7 @@ pub async fn run(args: Args) -> Result<()> {
 
     let paths = Paths::default();
     paths.ensure_dirs()?;
+    let _operation_lock = super::lock_prefix(&paths).await?;
 
     let config = Config::load(&paths)?;
 
@@ -405,8 +406,11 @@ async fn install_tap_formulas(
                     );
                 }
 
-                // Create install directory (use formula_name without tap path)
-                let install_path = paths.cellar.join(formula_name).join(&formula.version);
+                // Create install directory (use formula_name without tap path).
+                // Kegs are named `<version>_<revision>`, matching what state
+                // records (`formula.revision`) and what every reader resolves.
+                let keg_version = stout_state::version_string(&formula.version, formula.revision);
+                let install_path = paths.cellar.join(formula_name).join(&keg_version);
                 std::fs::create_dir_all(&install_path)?;
 
                 // Handle archives that extract to a single top-level directory
@@ -616,8 +620,14 @@ async fn install_formulas(
     let mut stale_packages: Vec<String> = Vec::new();
     for name in &plan.already_installed {
         if let Some(pkg) = installed.get(name) {
-            let install_path = paths.cellar.join(name).join(&pkg.version);
-            if !install_path.exists() {
+            // Revisioned kegs are named `<version>_<revision>` and
+            // tap-qualified state keys live under a basename directory.
+            let install_version = stout_state::installed_version_string(&pkg.version, pkg.revision);
+            let stale = paths
+                .package_path_for_state_key(name, &install_version)
+                .map(|p| !p.exists())
+                .unwrap_or(false);
+            if stale {
                 stale_packages.push(name.clone());
             }
         }
