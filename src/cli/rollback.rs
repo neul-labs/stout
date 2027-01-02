@@ -12,7 +12,7 @@ pub struct Args {
     pub formula: String,
 
     /// Rollback to a specific version (default: previous version)
-    #[arg(long, short = 'v')]
+    #[arg(long)]
     pub version: Option<String>,
 
     /// Dry run - show what would be done

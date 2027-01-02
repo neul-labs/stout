@@ -93,7 +93,7 @@ pub struct SearchArgs {
 #[derive(ClapArgs)]
 pub struct ListArgs {
     /// Show versions
-    #[arg(long, short)]
+    #[arg(long)]
     pub versions: bool,
 
     /// Show JSON output

@@ -435,7 +435,7 @@ Arguments:
   <FORMULA>  Formula to rollback
 
 Options:
-  -v, --version  Rollback to a specific version (default: previous)
+  --version      Rollback to a specific version (default: previous)
   -n, --dry-run  Show what would be done
 ```
 

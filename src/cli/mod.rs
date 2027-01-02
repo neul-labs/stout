@@ -273,3 +273,14 @@ pub enum Command {
     /// Manage multiple installation prefixes
     Prefix(prefix::Args),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_command_is_valid() {
+        Cli::command().debug_assert();
+    }
+}
