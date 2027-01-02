@@ -202,9 +202,15 @@ Use your package manager's uninstall command.
 |----------|-------------|--------|
 | macOS 12+ | x86_64 | Supported |
 | macOS 12+ | arm64 (Apple Silicon) | Supported |
-| Linux (glibc 2.17+) | x86_64 | Supported |
-| Linux (glibc 2.17+) | arm64 | Supported |
+| Linux (glibc 2.39+) | x86_64 | Supported |
+| Linux (glibc < 2.39 or musl) | x86_64 | Supported via the static musl build |
+| Linux (glibc 2.39+) | arm64 | Supported |
+| Linux (glibc < 2.39 or musl) | arm64 | Build from source with `cargo install stout` |
 | Windows | x86_64 | Planned |
+
+The pre-built gnu binaries need glibc 2.39+. On x86_64 systems with older glibc
+(such as Ubuntu 22.04 or Debian 12) or musl, `install.sh` automatically selects
+the static `x86_64-unknown-linux-musl` build.
 
 ---
 
@@ -225,6 +231,7 @@ entry point. It honours a small set of environment variables:
 | `STOUT_INSTALL_DIR` | Override the install directory (default `~/.local/bin`, falls back to `/usr/local/bin` if writable) |
 | `STOUT_VERSION` | Pin a specific release tag instead of `latest` |
 | `STOUT_NO_MODIFY_PATH` | Set to `1` to skip PATH modification of shell rc files |
+| `STOUT_TARGET` | Force a target triple (e.g. `x86_64-unknown-linux-musl`) and skip target detection |
 
 The script detects OS and architecture, downloads the matching tarball from the
 GitHub releases page, verifies the published SHA256 checksum, and unpacks the

@@ -6,6 +6,8 @@
 #   STOUT_INSTALL_DIR - Installation directory (default: ~/.local/bin or /usr/local/bin)
 #   STOUT_VERSION     - Specific version to install (default: latest)
 #   STOUT_NO_MODIFY_PATH - Set to 1 to skip PATH modification
+#   STOUT_TARGET      - Target triple to download, skipping target detection
+#                       (e.g. x86_64-unknown-linux-musl)
 
 set -euo pipefail
 
@@ -21,6 +23,9 @@ BOLD='\033[1m'
 # GitHub repository
 REPO="neul-labs/stout"
 BINARY_NAME="stout"
+
+# Minimum glibc version required by the pre-built linux-gnu binaries
+MIN_GLIBC_VERSION="2.39"
 
 # Print functions
 info() {
@@ -78,6 +83,61 @@ get_target() {
         darwin-aarch64) echo "aarch64-apple-darwin" ;;
         *)              error "Unsupported platform: $os-$arch"; exit 1 ;;
     esac
+}
+
+# Detect the C library on Linux
+# Prints the glibc version (e.g. "2.35"), "musl", or "unknown"
+detect_libc() {
+    local output="" line=""
+    local getconf_re='^glibc ([0-9]+\.[0-9]+)'
+    local ldd_re='^ldd \(.*\) ([0-9]+\.[0-9]+)'
+    local glibc_re='(GLIBC|glibc|GNU libc)[^0-9]*([0-9]+\.[0-9]+)'
+
+    if command_exists getconf; then
+        output=$(getconf GNU_LIBC_VERSION 2>/dev/null) || output=""
+        if [[ "$output" =~ $getconf_re ]]; then
+            echo "${BASH_REMATCH[1]}"
+            return 0
+        fi
+    fi
+
+    if command_exists ldd; then
+        # musl's ldd prints to stderr and exits non-zero
+        output=$(LC_ALL=C ldd --version 2>&1) || true
+        line="${output%%$'\n'*}"
+        case "$line" in
+            *musl*)
+                echo "musl"
+                return 0
+                ;;
+            *uClibc*|*uclibc*) ;;
+            *)
+                if [[ "$line" =~ $ldd_re ]]; then
+                    echo "${BASH_REMATCH[1]}"
+                    return 0
+                elif [[ "$line" =~ $glibc_re ]]; then
+                    echo "${BASH_REMATCH[2]}"
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+
+    echo "unknown"
+}
+
+# Succeed if version $1 is lower than version $2 (MAJOR.MINOR)
+version_lt() {
+    local a_major="${1%%.*}" a_minor="${1#*.}"
+    local b_major="${2%%.*}" b_minor="${2#*.}"
+    a_minor="${a_minor%%.*}"
+    b_minor="${b_minor%%.*}"
+
+    if [ "$a_major" -ne "$b_major" ]; then
+        [ "$a_major" -lt "$b_major" ]
+    else
+        [ "$a_minor" -lt "$b_minor" ]
+    fi
 }
 
 # Get the latest release version from GitHub
@@ -235,17 +295,44 @@ main() {
 
     # Detect platform
     local os arch target
+    local use_cargo_fallback=0
     os=$(detect_os)
     arch=$(detect_arch)
-    target=$(get_target "$os" "$arch")
+
+    if [ -n "${STOUT_TARGET:-}" ]; then
+        target="$STOUT_TARGET"
+    else
+        target=$(get_target "$os" "$arch")
+
+        # Avoid downloading a gnu binary that the system C library cannot run
+        if [ "$os" = "linux" ]; then
+            local libc found=""
+            libc=$(detect_libc)
+            if [ "$libc" = "musl" ]; then
+                found="musl libc found"
+            elif [ "$libc" != "unknown" ] && version_lt "$libc" "$MIN_GLIBC_VERSION"; then
+                found="glibc $libc found"
+            fi
+
+            if [ -n "$found" ]; then
+                if [ "$arch" = "x86_64" ]; then
+                    info "$found; the gnu build needs glibc ${MIN_GLIBC_VERSION}+, using the static musl build"
+                    target="x86_64-unknown-linux-musl"
+                else
+                    warn "$found; the $arch gnu build needs glibc ${MIN_GLIBC_VERSION}+ and no $arch musl build is available"
+                    warn "Build from source with 'cargo install stout' (falling back to cargo install)"
+                    use_cargo_fallback=1
+                fi
+            fi
+        fi
+    fi
 
     info "Detected platform: $os-$arch ($target)"
 
     # Get version
     local version="${STOUT_VERSION:-}"
-    local use_cargo_fallback=0
 
-    if [ -z "$version" ]; then
+    if [ "$use_cargo_fallback" = "0" ] && [ -z "$version" ]; then
         info "Fetching latest version..."
         if ! version=$(get_latest_version 2>/dev/null); then
             warn "Failed to fetch latest version from GitHub releases"
@@ -348,5 +435,7 @@ main() {
     echo ""
 }
 
-# Run main
-main "$@"
+# Run main unless the script is being sourced (e.g. by tests)
+if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+    main "$@"
+fi

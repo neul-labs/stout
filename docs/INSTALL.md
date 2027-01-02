@@ -5,6 +5,7 @@ This guide covers all methods for installing stout.
 ## Requirements
 
 - **Operating System**: macOS (ARM or Intel) or Linux
+- **Linux C library**: The gnu builds need glibc 2.39+ (Ubuntu 24.04+, Debian 13+, Fedora 40+). On x86_64 with older glibc (such as Ubuntu 22.04 or Debian 12) or musl, the installer automatically uses the static musl build. On ARM64 with older glibc or musl, build from source with `cargo install stout`.
 - **Rust**: 1.75+ (for building from source only)
 - **Homebrew**: Optional, but required for installing packages
 
@@ -141,9 +142,11 @@ If you prefer to download manually, get the appropriate binary from the [release
 |----------|-------------|--------|
 | macOS | Apple Silicon (M1/M2/M3) | `stout-aarch64-apple-darwin.tar.gz` |
 | macOS | Intel | `stout-x86_64-apple-darwin.tar.gz` |
-| Linux | x86_64 (glibc) | `stout-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux | x86_64 (musl) | `stout-x86_64-unknown-linux-musl.tar.gz` |
-| Linux | ARM64 | `stout-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux | x86_64 (glibc 2.39+) | `stout-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux | x86_64 (musl, static) | `stout-x86_64-unknown-linux-musl.tar.gz` |
+| Linux | ARM64 (glibc 2.39+) | `stout-aarch64-unknown-linux-gnu.tar.gz` |
+
+Use the static musl build on x86_64 distributions with glibc older than 2.39. For ARM64 on older glibc, use `cargo install stout`.
 
 ```bash
 # Example: macOS Apple Silicon
