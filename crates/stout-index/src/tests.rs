@@ -3,6 +3,7 @@
 use crate::db::Database;
 use crate::formula::{DependencyType, FormulaInfo};
 use crate::query::Query;
+use crate::CaskInfo;
 use tempfile::tempdir;
 
 #[test]
@@ -205,6 +206,58 @@ fn test_database_list_formulas() {
     assert_eq!(page2.len(), 2);
     assert_eq!(page2[0].name, "ccc");
     assert_eq!(page2[1].name, "ddd");
+}
+
+#[test]
+fn test_database_all_formula_and_cask_names() {
+    let tmp = tempdir().unwrap();
+    let db_path = tmp.path().join("names.db");
+    let mut db = Database::open(&db_path).unwrap();
+
+    assert!(db.all_formula_names().unwrap().is_empty());
+    assert!(db.all_cask_names().unwrap().is_empty());
+
+    {
+        let tx = db.transaction().unwrap();
+        for name in ["zlib", "aria2", "curl"] {
+            tx.upsert_formula(&FormulaInfo {
+                name: name.to_string(),
+                version: "1.0.0".to_string(),
+                revision: 0,
+                desc: None,
+                homepage: None,
+                license: None,
+                tap: "homebrew/core".to_string(),
+                deprecated: false,
+                disabled: false,
+                has_bottle: true,
+                json_hash: None,
+            })
+            .unwrap();
+        }
+        for token in ["zed", "alacritty"] {
+            tx.upsert_cask(&CaskInfo {
+                token: token.to_string(),
+                name: Some(token.to_string()),
+                version: "1.0.0".to_string(),
+                desc: None,
+                homepage: None,
+                tap: "homebrew/cask".to_string(),
+                deprecated: false,
+                disabled: false,
+                artifact_type: None,
+                json_hash: None,
+            })
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    assert_eq!(
+        db.all_formula_names().unwrap(),
+        vec!["aria2", "curl", "zlib"]
+    );
+    assert_eq!(db.all_cask_names().unwrap(), vec!["alacritty", "zed"]);
 }
 
 #[test]

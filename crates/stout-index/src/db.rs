@@ -209,6 +209,17 @@ impl Database {
         Ok(formulas)
     }
 
+    /// List all formula names in sorted order.
+    pub fn all_formula_names(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name FROM formulas ORDER BY name")?;
+        let names = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(names)
+    }
+
     /// Get dependencies for a formula
     pub fn get_dependencies(&self, formula: &str) -> Result<Vec<Dependency>> {
         let mut stmt = self
@@ -431,6 +442,17 @@ impl Database {
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(casks)
+    }
+
+    /// List all cask tokens in sorted order.
+    pub fn all_cask_names(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT token FROM casks ORDER BY token")?;
+        let names = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(names)
     }
 
     /// Find similar cask tokens (for "did you mean?" suggestions)

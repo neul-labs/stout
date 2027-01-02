@@ -183,6 +183,12 @@ pub enum Command {
     /// List installed packages that nothing else depends on
     Leaves(leaves::Args),
 
+    /// List all available formula names
+    Formulae,
+
+    /// List all available cask names
+    Casks,
+
     /// Remove old downloads and cache files
     Cleanup(cleanup::Args),
 

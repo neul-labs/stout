@@ -44,6 +44,22 @@ async fn main() -> Result<()> {
         Command::Upgrade(args) => cli::upgrade::run(args).await,
         Command::Autoremove(args) => cli::autoremove::run(args).await,
         Command::Leaves(args) => cli::leaves::run(args).await,
+        Command::Formulae => {
+            let paths = stout_state::Paths::default();
+            let db = stout_index::Database::open(paths.index_db())?;
+            for name in db.all_formula_names()? {
+                println!("{}", name);
+            }
+            Ok(())
+        }
+        Command::Casks => {
+            let paths = stout_state::Paths::default();
+            let db = stout_index::Database::open(paths.index_db())?;
+            for name in db.all_cask_names()? {
+                println!("{}", name);
+            }
+            Ok(())
+        }
         Command::Cleanup(args) => cli::cleanup::run(args).await,
         Command::Deps(args) => cli::deps::run(args).await,
         Command::Uses(args) => cli::uses::run(args).await,
