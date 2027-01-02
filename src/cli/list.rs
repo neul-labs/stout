@@ -3,10 +3,15 @@
 use anyhow::Result;
 use clap::Args as ClapArgs;
 use console::style;
+use std::path::{Path, PathBuf};
 use stout_state::{InstalledPackage, InstalledPackages, Paths};
 
 #[derive(ClapArgs)]
 pub struct Args {
+    /// Formulas to look at: list the files of their kegs, or with --versions their
+    /// versions. Exits 1 when one of them is not installed.
+    pub formulas: Vec<String>,
+
     /// Show versions only
     #[arg(short, long)]
     pub versions: bool,
@@ -47,6 +52,13 @@ pub struct Args {
 pub async fn run(args: Args) -> Result<()> {
     let paths = Paths::default();
 
+    if !args.formulas.is_empty() {
+        if !list_named(&args, &paths)? {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     let show_formulas = !args.cask;
     let show_casks = !args.formula;
 
@@ -59,6 +71,59 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Every file and symlink below a keg, sorted, without following symlinked folders. The
+/// bookkeeping at the keg root (`INSTALL_RECEIPT.json` and `.brew`) is not listed, as in
+/// `brew list`.
+fn keg_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if folder == dir
+                && matches!(
+                    entry.file_name().to_str(),
+                    Some("INSTALL_RECEIPT.json" | ".brew")
+                )
+            {
+                continue;
+            }
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(_) => files.push(path),
+                Err(_) => {}
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// `stout list <formula>...`: the files of each keg, or `name version` with `--versions`, as
+/// `brew list` does. Returns false when a named formula is not installed.
+fn list_named(args: &Args, paths: &Paths) -> Result<bool> {
+    let installed = InstalledPackages::load(paths)?;
+    let mut all_found = true;
+    for name in &args.formulas {
+        let Some(pkg) = installed.get(name) else {
+            eprintln!("Error: No such keg: {}", name);
+            all_found = false;
+            continue;
+        };
+        if args.versions {
+            println!("{} {}", name, pkg.version);
+        } else {
+            for file in keg_files(&paths.package_path(name, &pkg.version)) {
+                println!("{}", file.display());
+            }
+        }
+    }
+    Ok(all_found)
 }
 
 fn list_formulas(args: &Args, paths: &Paths) -> Result<()> {
@@ -267,4 +332,43 @@ fn list_casks(args: &Args, paths: &Paths) -> Result<()> {
 
     println!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keg_files;
+    use std::fs;
+
+    #[test]
+    fn keg_files_lists_user_files_and_symlinks_sorted() {
+        let root = std::env::temp_dir().join(format!("stout-list-keg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("share/man/man1")).unwrap();
+        fs::write(root.join("bin/jq"), "").unwrap();
+        fs::write(root.join("share/man/man1/jq.1"), "").unwrap();
+        fs::write(root.join("INSTALL_RECEIPT.json"), "{}").unwrap();
+        fs::create_dir_all(root.join(".brew")).unwrap();
+        fs::write(root.join(".brew/jq.rb"), "").unwrap();
+        // only the root's bookkeeping is hidden, not a file of the same name further down
+        fs::write(root.join("share/INSTALL_RECEIPT.json"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("jq", root.join("bin/jaq")).unwrap();
+
+        let files: Vec<String> = keg_files(&root)
+            .iter()
+            .map(|p| p.strip_prefix(&root).unwrap().display().to_string())
+            .collect();
+        let mut expected = vec![
+            "bin/jq",
+            "share/INSTALL_RECEIPT.json",
+            "share/man/man1/jq.1",
+        ];
+        if cfg!(unix) {
+            expected.insert(0, "bin/jaq");
+        }
+        assert_eq!(files, expected);
+        assert!(keg_files(&root.join("missing")).is_empty());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
