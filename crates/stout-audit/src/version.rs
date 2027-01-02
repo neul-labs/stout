@@ -29,7 +29,8 @@ pub fn version_affected(
 ///
 /// Returns Ordering::Less if v1 < v2, Equal if v1 == v2, Greater if v1 > v2
 ///
-/// Handles Homebrew revision syntax: `1.24.4_1` means version 1.24.4, revision 1.
+/// Handles Homebrew revision syntax: `1.24.4_1` means version 1.24.4, revision 1,
+/// and cask versions with a build: `4.30.1,1234` means version 4.30.1, build 1234.
 pub fn compare_versions(v1: &str, v2: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
@@ -37,45 +38,67 @@ pub fn compare_versions(v1: &str, v2: &str) -> std::cmp::Ordering {
     let (base1, rev1) = split_revision(v1);
     let (base2, rev2) = split_revision(v2);
 
-    // Parse and compare base versions
-    let parts1 = parse_version(&base1);
-    let parts2 = parse_version(&base2);
-
-    for (p1, p2) in parts1.iter().zip(parts2.iter()) {
-        match p1.cmp(p2) {
+    // Cask versions are `version,build`: the build only matters when the
+    // versions before the comma are equal.
+    let mut fields1 = base1.split(',');
+    let mut fields2 = base2.split(',');
+    loop {
+        let (field1, field2) = match (fields1.next(), fields2.next()) {
+            (None, None) => break,
+            (f1, f2) => (f1.unwrap_or_default(), f2.unwrap_or_default()),
+        };
+        match compare_parts(&parse_version(field1), &parse_version(field2)) {
             Ordering::Equal => continue,
             other => return other,
         }
     }
 
-    // Handle remaining parts after common prefix
-    if parts1.len() != parts2.len() {
-        let (longer, shorter_len, is_v1_longer) = if parts1.len() > parts2.len() {
-            (&parts1, parts2.len(), true)
-        } else {
-            (&parts2, parts1.len(), false)
-        };
-
-        // Check if the extra parts start with a pre-release
-        if let Some(first_extra) = longer.get(shorter_len) {
-            if matches!(first_extra, VersionPart::PreRelease(_)) {
-                return if is_v1_longer {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                };
-            }
-        }
-
-        return if is_v1_longer {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        };
-    }
-
     // Base versions are equal - compare revisions
     rev1.cmp(&rev2)
+}
+
+/// Compare parsed versions, where a missing part counts as zero
+///
+/// So `1.0` equals `1.0.0`, and `1.0-rc1` equals `1.0.0-rc1`.
+fn compare_parts(parts1: &[VersionPart], parts2: &[VersionPart]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    let (mut i, mut j) = (0, 0);
+    loop {
+        let (part1, part2) = (parts1.get(i), parts2.get(j));
+        match (is_numeric(part1), is_numeric(part2)) {
+            // One number has more parts than the other: skip zeros.
+            (true, false) if part1 == Some(&VersionPart::Number(0)) => i += 1,
+            (false, true) if part2 == Some(&VersionPart::Number(0)) => j += 1,
+            (true, false) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            _ => {
+                let order = match (part1, part2) {
+                    (Some(p1), Some(p2)) => p1.cmp(p2),
+                    (Some(VersionPart::PreRelease(_)), None) => Ordering::Less,
+                    (None, Some(VersionPart::PreRelease(_))) => Ordering::Greater,
+                    (Some(_), None) => Ordering::Greater,
+                    (None, Some(_)) => Ordering::Less,
+                    (None, None) => return Ordering::Equal,
+                };
+                if order != Ordering::Equal {
+                    return order;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+}
+
+/// Whether the part belongs to the dotted number, like `1` or the `1w` of
+/// `1.1.1w`, and not the end, a pre-release or a word like `build5`
+fn is_numeric(part: Option<&VersionPart>) -> bool {
+    match part {
+        Some(VersionPart::Number(_)) => true,
+        Some(VersionPart::String(s)) => s.starts_with(|c: char| c.is_ascii_digit()),
+        Some(VersionPart::PreRelease(_)) | None => false,
+    }
 }
 
 /// Split a version string into (base_version, revision)
@@ -289,13 +312,52 @@ mod tests {
 
         assert_eq!(compare_versions("1.0.0", "1.0.1"), Less);
         assert_eq!(compare_versions("1.0.10", "1.0.2"), Greater);
-        assert_eq!(compare_versions("1.0", "1.0.0"), Less);
+        assert_eq!(compare_versions("1.0", "1.0.0"), Equal);
 
         assert_eq!(compare_versions("1.0-alpha", "1.0"), Less);
         assert_eq!(compare_versions("1.0-beta", "1.0-alpha"), Greater);
         assert_eq!(compare_versions("1.0-rc1", "1.0-beta"), Greater);
 
         assert_eq!(compare_versions("v1.0", "1.0"), Equal);
+    }
+
+    #[test]
+    fn test_missing_parts_count_as_zero() {
+        use std::cmp::Ordering::*;
+
+        assert_eq!(compare_versions("1", "1.0.0"), Equal);
+        assert_eq!(compare_versions("1.0", "1.0.1"), Less);
+        assert_eq!(compare_versions("1.0", "1.0.0.1"), Less);
+        assert_eq!(compare_versions("1.0_1", "1.0.0"), Greater);
+
+        assert_eq!(compare_versions("1.0.0-alpha", "1.0"), Less);
+        assert_eq!(compare_versions("1.0-alpha", "1.0.0"), Less);
+        assert_eq!(compare_versions("1.0.0-rc1", "1.0-rc1"), Equal);
+        assert_eq!(compare_versions("1.0.0-rc1", "1.0-rc2"), Less);
+        assert_eq!(compare_versions("1.0-rc2", "1.0.0-rc1"), Greater);
+
+        assert_eq!(compare_versions("1.0.0-build6", "1.0-build5"), Greater);
+        assert_eq!(compare_versions("1.0-build5", "1.0.0"), Greater);
+        assert_eq!(compare_versions("1-build5", "1.0-build5"), Equal);
+        assert_eq!(compare_versions("1-build5", "1.1"), Less);
+        assert_eq!(compare_versions("1.0-build5", "1.0.1"), Less);
+        assert_eq!(compare_versions("1.1.0w", "1.1.0"), Greater);
+        assert_eq!(compare_versions("1.1.0w", "1.1-build5"), Greater);
+    }
+
+    #[test]
+    fn test_cask_versions_with_build() {
+        use std::cmp::Ordering::*;
+
+        assert_eq!(compare_versions("4.30.1,1234", "4.30.2,1000"), Less);
+        assert_eq!(compare_versions("9.0,1", "10.0,1"), Less);
+        assert_eq!(compare_versions("4.30.1,999", "4.30.1,1000"), Less);
+        assert_eq!(compare_versions("4.30.1,1234", "4.30.1,1234"), Equal);
+        assert_eq!(compare_versions("4.30.1", "4.30.1,1234"), Less);
+
+        // The build is not one more part of the version.
+        assert_eq!(compare_versions("4.30,999", "4.30.1,5"), Less);
+        assert_eq!(compare_versions("4.30,6", "4.30.0,5"), Greater);
     }
 
     #[test]
@@ -343,6 +405,11 @@ mod tests {
         assert!(version_in_range("1.0", "1.0, 1.1, 1.2"));
         assert!(version_in_range("1.2", "1.0, 1.1, 1.2"));
         assert!(!version_in_range("1.3", "1.0, 1.1, 1.2"));
+
+        // The comma of a range is not the comma of a cask version.
+        assert!(version_in_range("9.5", ">=9.0,<10.0"));
+        assert!(!version_in_range("10.0.0", ">=9.0,<10.0"));
+        assert!(version_in_range("1.0.0", "1.0,1.1"));
     }
 
     #[test]
